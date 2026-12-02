@@ -84,15 +84,9 @@ PY
 }
 trap collect_results EXIT
 
-# Include new files as well as tracked edits; a dirty worktree still has an exact source identity.
-python3 - "${ROOT_DIR}" "${RUN_DIR}/source-manifest.json" <<'MANIFEST'
-import hashlib, json, pathlib, subprocess, sys
-root, target = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2])
-paths = subprocess.check_output(['git', '-C', str(root), 'ls-files', '-z', '--cached', '--others', '--exclude-standard', '--', 'Sources', 'Tests', 'Scripts', 'project.yml'])
-manifest = {name: hashlib.sha256((root / name).read_bytes()).hexdigest()
-            for name in sorted(set(paths.decode().split('\0'))) if name and (root / name).is_file()}
-target.write_text(json.dumps(manifest, indent=2, sort_keys=True) + '\n')
-MANIFEST
+# Preserve the path -> SHA-256 format, including local package and Xcode inputs.
+python3 "${ROOT_DIR}/Scripts/build-input-manifest.py" \
+    "${ROOT_DIR}" "${RUN_DIR}/source-manifest.json"
 
 {
     printf 'commit=%s\n' "$(git -C "${ROOT_DIR}" rev-parse HEAD)"
