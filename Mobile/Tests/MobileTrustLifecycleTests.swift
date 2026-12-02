@@ -302,7 +302,8 @@ final class MobileTrustLifecycleTests: XCTestCase {
         let broker = MobileHostTrustBroker(store: store)
         let presentation = Self.presentation(blob: "isolated-key")
         let request = Task { try await broker.evaluate(presentation) }
-        for _ in 0..<1000 where broker.pending == nil { await Task.yield() }
+        cleanUpTrustRequest(request, broker: broker)
+        try await waitForTrustState { broker.pending?.presentation == presentation }
         XCTAssertEqual(broker.pending?.presentation, presentation)
         broker.respond(.trustAndStore)
         let decision = try await request.value
@@ -313,10 +314,8 @@ final class MobileTrustLifecycleTests: XCTestCase {
         let reloaded = MobileHostTrustBroker(store: store)
         var remembered: RemoteHostTrustDecision?
         let rememberedRequest = Task { remembered = try await reloaded.evaluate(presentation) }
-        for _ in 0..<1000 {
-            if remembered != nil || reloaded.pending != nil { break }
-            await Task.yield()
-        }
+        cleanUpTrustRequest(rememberedRequest, broker: reloaded)
+        try await waitForTrustState { remembered != nil }
         XCTAssertEqual(remembered, .trustOnce)
         XCTAssertNil(reloaded.pending)
         rememberedRequest.cancel()
@@ -324,7 +323,8 @@ final class MobileTrustLifecycleTests: XCTestCase {
 
         let otherBroker = MobileHostTrustBroker(store: otherStore)
         let otherRequest = Task { try await otherBroker.evaluate(presentation) }
-        for _ in 0..<1000 where otherBroker.pending == nil { await Task.yield() }
+        cleanUpTrustRequest(otherRequest, broker: otherBroker)
+        try await waitForTrustState { otherBroker.pending?.presentation == presentation }
         XCTAssertEqual(otherBroker.pending?.presentation, presentation)
         XCTAssertNil(otherBroker.pending?.oldFingerprint)
         otherBroker.respond(.trustOnce)
@@ -342,7 +342,8 @@ final class MobileTrustLifecycleTests: XCTestCase {
         try otherStore.trust(original.probe)
         let broker = MobileHostTrustBroker(store: store)
         let request = Task { try await broker.evaluate(updated) }
-        for _ in 0..<1000 where broker.pending == nil { await Task.yield() }
+        cleanUpTrustRequest(request, broker: broker)
+        try await waitForTrustState { broker.pending?.presentation == updated }
         XCTAssertEqual(broker.pending?.oldFingerprint, original.fingerprint)
         broker.respond(.trustAndStore)
         let decision = try await request.value
@@ -419,6 +420,32 @@ final class MobileTrustLifecycleTests: XCTestCase {
             let decision = try await second.value
             XCTAssertEqual(decision, .reject)
             XCTAssertNil(broker.pending)
+        }
+    }
+
+    private func waitForTrustState(_ condition: () -> Bool) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(2))
+        while !condition() {
+            guard clock.now < deadline else {
+                throw NSError(
+                    domain: "MobileTrustLifecycleTests",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for host trust state"]
+                )
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    private func cleanUpTrustRequest<Success: Sendable>(
+        _ request: Task<Success, Error>,
+        broker: MobileHostTrustBroker
+    ) {
+        addTeardownBlock {
+            request.cancel()
+            await broker.rejectAll()
+            _ = try? await request.value
         }
     }
 
