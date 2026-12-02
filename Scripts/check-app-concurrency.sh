@@ -5,15 +5,30 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 DERIVED_DATA="${SERVERDASH_DERIVED_DATA:-${ROOT_DIR}/.build/concurrency-gate}"
 LOG_FILE="${SERVERDASH_BUILD_LOG:-${DERIVED_DATA}/build.log}"
+FIRST_PARTY_WARNINGS="${DERIVED_DATA}/first-party-warnings.txt"
 
-"${ROOT_DIR}/Scripts/ensure-rdp-dependencies.sh" --verify-only >/dev/null 2>&1 || \
-    "${ROOT_DIR}/Scripts/ensure-rdp-dependencies.sh" --quiet
+PACKAGE_ARGS=(
+    -skipPackagePluginValidation
+    -onlyUsePackageVersionsFromResolvedFile
+    -disableAutomaticPackageResolution
+)
+if [[ -n "${SERVERDASH_SOURCE_PACKAGES:-}" ]]; then
+    PACKAGE_ARGS+=(-clonedSourcePackagesDirPath "${SERVERDASH_SOURCE_PACKAGES}")
+fi
+if [[ -n "${SERVERDASH_PACKAGE_CACHE:-}" ]]; then
+    PACKAGE_ARGS+=(-packageCachePath "${SERVERDASH_PACKAGE_CACHE}")
+fi
 
 if [[ "${REUSE_BUILD:-0}" != "1" ]]; then
     rm -rf "${DERIVED_DATA}"
 fi
 mkdir -p "${DERIVED_DATA}"
 mkdir -p "$(dirname "${LOG_FILE}")"
+: >"${LOG_FILE}"
+: >"${FIRST_PARTY_WARNINGS}"
+
+"${ROOT_DIR}/Scripts/ensure-rdp-dependencies.sh" --verify-only >/dev/null 2>&1 || \
+    "${ROOT_DIR}/Scripts/ensure-rdp-dependencies.sh" --quiet
 
 set +e
 xcodebuild \
@@ -22,9 +37,7 @@ xcodebuild \
     -configuration Debug \
     -destination "platform=macOS" \
     -derivedDataPath "${DERIVED_DATA}" \
-    -skipPackagePluginValidation \
-    -onlyUsePackageVersionsFromResolvedFile \
-    -disableAutomaticPackageResolution \
+    "${PACKAGE_ARGS[@]}" \
     CODE_SIGNING_ALLOWED=NO \
     COMPILER_INDEX_STORE_ENABLE=NO \
     SWIFT_STRICT_CONCURRENCY=complete \
@@ -39,41 +52,38 @@ if [[ ${BUILD_STATUS} -eq 0 ]]; then
         -configuration Debug \
         -destination "platform=macOS" \
         -derivedDataPath "${DERIVED_DATA}" \
-        -skipPackagePluginValidation \
-        -onlyUsePackageVersionsFromResolvedFile \
-        -disableAutomaticPackageResolution \
+        "${PACKAGE_ARGS[@]}" \
         CODE_SIGNING_ALLOWED=NO \
         COMPILER_INDEX_STORE_ENABLE=NO \
         SWIFT_STRICT_CONCURRENCY=complete \
         build-for-testing >>"${LOG_FILE}" 2>&1
     BUILD_STATUS=$?
 fi
+
+if [[ ${BUILD_STATUS} -eq 0 ]]; then
+    printf '\n=== ServerDashMobile strict build-for-testing ===\n' >>"${LOG_FILE}"
+    xcodebuild \
+        -project "${ROOT_DIR}/ServerDash.xcodeproj" \
+        -scheme ServerDashMobile \
+        -configuration Debug \
+        -destination "generic/platform=iOS Simulator" \
+        -derivedDataPath "${DERIVED_DATA}" \
+        "${PACKAGE_ARGS[@]}" \
+        CODE_SIGNING_ALLOWED=NO \
+        COMPILER_INDEX_STORE_ENABLE=NO \
+        build-for-testing >>"${LOG_FILE}" 2>&1
+    BUILD_STATUS=$?
+fi
 set -e
 
 if [[ ${BUILD_STATUS} -ne 0 ]]; then
-    echo "Strict-concurrency app or Mac QA build failed. Last 80 log lines:" >&2
+    echo "Strict-concurrency app, Mac QA, or mobile build failed. Last 80 log lines:" >&2
     tail -80 "${LOG_FILE}" >&2
     exit ${BUILD_STATUS}
 fi
 
-FIRST_PARTY_WARNINGS="${DERIVED_DATA}/first-party-warnings.txt"
-awk -v root="${ROOT_DIR}/" '
-    index($0, root "Sources/") || index($0, root "Tests/") || index($0, root "MacUITests/") || index($0, root "Native/") {
-        start = index($0, root)
-        relative = substr($0, start + length(root))
-        path = relative
-        sub(/:[0-9]+(:[0-9]+)?: warning:.*/, "", path)
-        if (path ~ /^(Sources|Tests|MacUITests|Native)\/.*\.(swift|m|mm|c|cc|cpp|h)$/ && $0 ~ /: warning:/) {
-            print $0
-        }
-    }
-    /^@__swiftmacro_.*ServerDash.*: warning:/ {
-        print $0
-    }
-    /(^|[[:space:]"])(Sources|Tests|MacUITests|Native)\/[^:]+\.(swift|m|mm|c|cc|cpp|h):[0-9]+(:[0-9]+)?: warning:/ {
-        print $0
-    }
-' "${LOG_FILE}" | sort -u >"${FIRST_PARTY_WARNINGS}"
+python3 "${ROOT_DIR}/Scripts/first-party-warnings.py" \
+    --root "${ROOT_DIR}" "${LOG_FILE}" | sort -u >"${FIRST_PARTY_WARNINGS}"
 
 if [[ -s "${FIRST_PARTY_WARNINGS}" ]]; then
     echo "First-party compiler warnings found:" >&2
