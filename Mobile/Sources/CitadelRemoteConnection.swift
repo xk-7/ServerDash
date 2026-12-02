@@ -398,8 +398,15 @@ private actor CitadelRemoteSession: RemoteSession {
     ) async throws -> any RemoteShellSession {
         guard !closed else { throw RemoteConnectionFailure.sessionClosed }
         let shell = CitadelRemoteShellSession(client: client)
-        try await shell.start(dimensions: dimensions)
-        return shell
+        do {
+            try await shell.start(dimensions: dimensions)
+            try Task.checkCancellation()
+            guard !closed else { throw RemoteConnectionFailure.sessionClosed }
+            return shell
+        } catch {
+            await shell.close()
+            throw error
+        }
     }
 
     func openSFTP() async throws -> any RemoteFileClient {
@@ -414,7 +421,7 @@ private actor CitadelRemoteSession: RemoteSession {
     }
 }
 
-private actor CitadelRemoteShellSession: RemoteShellSession {
+actor CitadelRemoteShellSession: RemoteShellSession {
     nonisolated let events: AsyncThrowingStream<Data, Error>
 
     private let client: SSHClient
@@ -422,6 +429,8 @@ private actor CitadelRemoteShellSession: RemoteShellSession {
     private var writer: TTYStdinWriter?
     private var task: Task<Void, Never>?
     private var closed = false
+    private var started = false
+    private var completion: Result<Void, Error>?
 
     init(client: SSHClient) {
         self.client = client
@@ -430,7 +439,12 @@ private actor CitadelRemoteShellSession: RemoteShellSession {
         continuation = pair.continuation
     }
 
-    func start(dimensions: RemoteShellDimensions) async throws {
+    func start(
+        dimensions: RemoteShellDimensions,
+        beforeInstallingWriter: @escaping @Sendable (TTYStdinWriter) async throws -> Void = { _ in }
+    ) async throws {
+        guard !closed, !started else { throw RemoteConnectionFailure.sessionClosed }
+        started = true
         let size = dimensions.normalized
         task = Task { [client, continuation] in
             do {
@@ -444,38 +458,65 @@ private actor CitadelRemoteShellSession: RemoteShellSession {
                         terminalPixelHeight: size.pixelHeight,
                         terminalModes: .init([.ECHO: 1])
                     )
-                ) { inbound, outbound in
-                    self.setWriter(outbound)
+                ) { @Sendable [self, continuation] inbound, outbound in
+                    // A narrow scheduling seam lets local tests hold an actual
+                    // PTY writer across close/cancel/timeout before the actor hop.
+                    try await beforeInstallingWriter(outbound)
+                    guard await self.installWriter(outbound) else {
+                        throw CancellationError()
+                    }
                     for try await output in inbound {
+                        try Task.checkCancellation()
                         switch output {
                         case .stdout(let buffer), .stderr(let buffer):
                             continuation.yield(Data(buffer.readableBytesView))
                         }
                     }
                 }
-                continuation.finish()
+                complete()
             } catch is CancellationError {
-                continuation.finish()
+                complete()
             } catch {
-                continuation.finish(throwing: error)
+                complete(throwing: error)
             }
         }
 
-        for _ in 0..<100 {
-            if writer != nil { return }
-            if task?.isCancelled == true { break }
-            try await Task.sleep(for: .milliseconds(25))
+        do {
+            for _ in 0..<100 {
+                try Task.checkCancellation()
+                guard !closed else { throw RemoteConnectionFailure.sessionClosed }
+                if let completion {
+                    try completion.get()
+                    throw RemoteConnectionFailure.sessionClosed
+                }
+                if writer != nil { return }
+                // This is the startup wait's only suspension point; cancellation
+                // throws here and the catch cancels the owned PTY task and closes.
+                try await Task.sleep(for: .milliseconds(25))
+            }
+            throw RemoteConnectionFailure.timedOut
+        } catch {
+            task?.cancel()
+            complete(throwing: error)
+            await close()
+            throw error
         }
-        task?.cancel()
-        task = nil
-        closed = true
-        try? await client.close()
-        continuation.finish(throwing: RemoteConnectionFailure.timedOut)
-        throw RemoteConnectionFailure.timedOut
     }
 
-    private func setWriter(_ writer: TTYStdinWriter) {
+    // The callback runs outside this actor. Closing or completing while it is
+    // waiting for the hop must prevent a late writer from reopening the shell.
+    func installWriter(_ writer: TTYStdinWriter) -> Bool {
+        guard !closed, completion == nil, !Task.isCancelled else { return false }
         self.writer = writer
+        return true
+    }
+
+    private func complete(throwing error: Error? = nil) {
+        guard completion == nil else { return }
+        completion = error.map { .failure($0) } ?? .success(())
+        writer = nil
+        task = nil
+        continuation.finish(throwing: error)
     }
 
     func write(_ data: Data) async throws {
@@ -503,9 +544,8 @@ private actor CitadelRemoteShellSession: RemoteShellSession {
         closed = true
         task?.cancel()
         task = nil
-        writer = nil
+        complete()
         try? await client.close()
-        continuation.finish()
     }
 }
 

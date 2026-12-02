@@ -114,7 +114,7 @@ final class MobileSSHIntegrationTests: XCTestCase {
             var output = Data()
             for try await chunk in shell.events {
                 output.append(chunk)
-                if output.range(of: expectedInput) != nil { return output }
+                await recorder.appendOutput(chunk)
             }
             return output
         }
@@ -130,8 +130,9 @@ final class MobileSSHIntegrationTests: XCTestCase {
 
         for _ in 0..<200 {
             let hasInput = await recorder.input().range(of: expectedInput) != nil
+            let hasOutput = await recorder.output().range(of: expectedInput) != nil
             let size = await recorder.lastSize()
-            if hasInput, size?.columns == resized.columns, size?.rows == resized.rows { break }
+            if hasInput, hasOutput, size?.columns == resized.columns, size?.rows == resized.rows { break }
             try await Task.sleep(for: .milliseconds(10))
         }
         let receivedInput = await recorder.input()
@@ -140,18 +141,138 @@ final class MobileSSHIntegrationTests: XCTestCase {
         XCTAssertEqual(lastSize?.columns, resized.columns)
         XCTAssertEqual(lastSize?.rows, resized.rows)
 
+        await shell.close()
+        await shell.close()
         let echoed = try await outputTask.value
         XCTAssertNotNil(echoed.range(of: expectedInput))
-        await shell.close()
+        await assertShellClosed(shell)
         await session.close()
         try await server.close()
+    }
+
+    func testCloseBeforePTYWriterInstallationRejectsLateWriter() async throws {
+        try await assertLateWriterRejected(after: .close)
+    }
+
+    func testCancellationBeforePTYWriterInstallationClosesTransport() async throws {
+        try await assertLateWriterRejected(after: .cancel)
+    }
+
+    func testTimeoutBeforePTYWriterInstallationRejectsLateWriter() async throws {
+        try await assertLateWriterRejected(after: .timeout)
+    }
+
+    func testPTYCallbackFailureReachesStartupAndEventsWithoutBeingReplacedByClose() async throws {
+        let (server, client) = try await makeShellClient()
+        let shell = CitadelRemoteShellSession(client: client)
+        defer { Task { await shell.close(); try? await server.close() } }
+
+        do {
+            try await shell.start(dimensions: .standard) { _ in
+                throw IntegrationPTYFailure.fixture
+            }
+            XCTFail("Expected the callback error during startup")
+        } catch {
+            XCTAssertEqual(error as? IntegrationPTYFailure, .fixture)
+        }
+        await shell.close()
+        await shell.close()
+        var failures = 0
+        do {
+            for try await _ in shell.events { XCTFail("No output should precede writer installation") }
+        } catch {
+            failures += 1
+            XCTAssertEqual(error as? IntegrationPTYFailure, .fixture)
+        }
+        XCTAssertEqual(failures, 1)
+        await assertShellClosed(shell)
+        XCTAssertFalse(client.isConnected)
+        try await server.close()
+    }
+
+    private enum StartupTermination {
+        case close, cancel, timeout
+    }
+
+    private func assertLateWriterRejected(after termination: StartupTermination) async throws {
+        let (server, client) = try await makeShellClient()
+        let shell = CitadelRemoteShellSession(client: client)
+        let gate = IntegrationWriterGate()
+        defer { Task { await gate.release(); await shell.close(); try? await server.close() } }
+        let opening = Task {
+            try await shell.start(dimensions: .standard) { writer in
+                await gate.pause(writer)
+            }
+        }
+        await gate.waitUntilPaused()
+        switch termination {
+        case .close: await shell.close()
+        case .cancel: opening.cancel()
+        case .timeout: break
+        }
+        do {
+            try await opening.value
+            XCTFail("A terminated startup must not produce an open shell")
+        } catch {
+            switch termination {
+            case .close: XCTAssertEqual(error as? RemoteConnectionFailure, .sessionClosed)
+            case .cancel: XCTAssertTrue(error is CancellationError)
+            case .timeout: XCTAssertEqual(error as? RemoteConnectionFailure, .timedOut)
+            }
+        }
+        // Force the exact late-hop ordering with a real writer from withPTY,
+        // independently of how quickly the cancelled transport task resumes.
+        let heldWriter = await gate.writer
+        let writer = try XCTUnwrap(heldWriter)
+        let installed = await shell.installWriter(writer)
+        XCTAssertFalse(installed)
+        await gate.release()
+        await assertShellClosed(shell)
+        XCTAssertFalse(client.isConnected)
+        await shell.close()
+        try await server.close()
+    }
+
+    private func assertShellClosed(_ shell: any RemoteShellSession) async {
+        do {
+            try await shell.write(Data("late input".utf8))
+            XCTFail("Closed shells must reject input")
+        } catch {
+            XCTAssertEqual(error as? RemoteConnectionFailure, .sessionClosed)
+        }
+        do {
+            try await shell.resize(.standard)
+            XCTFail("Closed shells must reject resize")
+        } catch {
+            XCTAssertEqual(error as? RemoteConnectionFailure, .sessionClosed)
+        }
+    }
+
+    private func makeShellClient() async throws -> (SSHServer, SSHClient) {
+        let password = UUID().uuidString
+        let (server, port) = try await startServer(
+            authentication: IntegrationAuthenticationDelegate(mode: .password(password))
+        )
+        server.enableShell(withDelegate: IntegrationShellDelegate(recorder: IntegrationShellRecorder()))
+        do {
+            let client = try await SSHClient.connect(
+                host: "127.0.0.1", port: port,
+                authenticationMethod: .passwordBased(username: "mobile", password: password),
+                hostKeyValidator: .acceptAnything(), reconnect: .never
+            )
+            return (server, client)
+        } catch {
+            try? await server.close()
+            throw error
+        }
     }
 
     private func startServer(
         authentication: IntegrationAuthenticationDelegate
     ) async throws -> (SSHServer, Int) {
         var lastError: Error?
-        for port in 23_400..<23_420 {
+        for _ in 0..<20 {
+            let port = Int.random(in: 49_152...65_535)
             do {
                 let hostKey = NIOSSHPrivateKey(
                     ed25519Key: Curve25519.Signing.PrivateKey()
@@ -252,12 +373,46 @@ private actor IntegrationHostKeyRecorder {
 
 private actor IntegrationShellRecorder {
     private var received = Data()
+    private var echoed = Data()
     private var size: (columns: Int, rows: Int)?
 
     func append(_ data: Data) { received.append(data) }
+    func appendOutput(_ data: Data) { echoed.append(data) }
     func record(columns: Int, rows: Int) { size = (columns, rows) }
     func input() -> Data { received }
+    func output() -> Data { echoed }
     func lastSize() -> (columns: Int, rows: Int)? { size }
+}
+
+private enum IntegrationPTYFailure: Error {
+    case fixture
+}
+
+private actor IntegrationWriterGate {
+    private(set) var writer: TTYStdinWriter?
+    private var waiter: CheckedContinuation<Void, Never>?
+    private var releaseContinuation: CheckedContinuation<Void, Never>?
+    private var released = false
+
+    func pause(_ writer: TTYStdinWriter) async {
+        self.writer = writer
+        waiter?.resume()
+        waiter = nil
+        guard !released else { return }
+        // Intentionally ignore cancellation: the test must exercise a late hop.
+        await withCheckedContinuation { releaseContinuation = $0 }
+    }
+
+    func waitUntilPaused() async {
+        guard writer == nil else { return }
+        await withCheckedContinuation { waiter = $0 }
+    }
+
+    func release() {
+        released = true
+        releaseContinuation?.resume()
+        releaseContinuation = nil
+    }
 }
 
 private struct IntegrationShellDelegate: ShellDelegate {

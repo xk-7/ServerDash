@@ -23,6 +23,21 @@ seconds by default) and report it as `AuthenticationTimeout`. This keeps a slow
 host-key decision or PAM-backed login distinct from a TCP connection timeout;
 the scheduled timeout is cancelled as soon as authentication finishes.
 
+## PTY writer concurrency contract
+
+`TTYStdinWriter` has compiler-checked `Sendable` conformance. Its only stored
+property is an immutable NIO `Channel`, whose locked source declaration inherits
+`_NIOPreconcurrencySendable: Sendable`; writes and window changes use Channel's
+event-loop-safe APIs. Preserve or revalidate this conformance when updating NIO
+or Citadel. No unchecked conformance is used for this writer.
+
+The mobile adapter supplies an explicit `@Sendable` PTY callback and hops to its
+shell actor to install the writer. The callback consumes its output iterator
+locally. Citadel's `withPTY`, `withTTY`, and `withExec` callback parameter types
+remain unchanged, avoiding an unnecessary source constraint on other callers.
+Regression coverage is in `MobileSSHIntegrationTests`, including late writer
+installation after close/cancellation and local PTY I/O and completion.
+
 ## GHSA-998x-vgvp-xwpc / CVE-2026-43798
 
 The upstream issue allows malformed ECDSA signatures containing oversized `r`
