@@ -38,11 +38,16 @@ final class MobileHostTrustBroker: ObservableObject {
 
     private var queue: [QueueItem] = []
     private var current: QueueItem?
+    private let store: TrustedHostFileStore
+
+    init(store: TrustedHostFileStore = .production) {
+        self.store = store
+    }
 
     func evaluate(
         _ presentation: RemoteHostKeyPresentation
     ) async throws -> RemoteHostTrustDecision {
-        let stored = TrustedHostStore.existingKeys(
+        let stored = store.existingKeys(
             host: presentation.host,
             port: presentation.port
         )
@@ -88,7 +93,7 @@ final class MobileHostTrustBroker: ObservableObject {
         guard let current else { return }
         do {
             if decision == .trustAndStore {
-                try TrustedHostStore.trust(
+                try store.trust(
                     current.request.presentation.probe,
                     replacing: current.request.changed
                 )
