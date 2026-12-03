@@ -799,6 +799,153 @@ final class TerminalHostKeyFailureDetectorTests: XCTestCase {
 }
 
 final class MonitoringCoordinatorTests: XCTestCase {
+    func testEqualPriorityAndReadyTimeDispatchInEnqueueSequence() async {
+        let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 0))
+        let probe = MonitoringOperationProbe()
+        let coordinator = MonitoringCoordinator(
+            maximumConcurrency: 1,
+            clock: clock,
+            jitter: { _ in 0 },
+            operation: { serverID, _ in await probe.run(serverID) }
+        )
+        let serverIDs = (0..<4).map { _ in UUID() }
+        await coordinator.configure(
+            targets: serverIDs.map { MonitoringScheduleTarget(serverID: $0, enabled: true) },
+            interval: 1_000
+        )
+
+        for (index, serverID) in serverIDs.enumerated() {
+            await waitUntil { await probe.startedCount() == index + 1 }
+            let starts = await probe.startedIDs()
+            XCTAssertEqual(starts, Array(serverIDs.prefix(index + 1)))
+            clock.advance(by: 1)
+            await probe.complete(serverID, succeeded: true)
+        }
+        await waitUntil { await coordinator.activeCount == 0 }
+        await coordinator.stop()
+    }
+
+    func testEqualPriorityPrefersEarlierReadyTimeOverEnqueueSequence() async {
+        let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 0))
+        let probe = MonitoringOperationProbe()
+        let coordinator = MonitoringCoordinator(
+            maximumConcurrency: 1,
+            clock: clock,
+            jitter: { _ in 5 },
+            operation: { serverID, _ in await probe.run(serverID) }
+        )
+        let blocker = UUID()
+        let earlierSequence = UUID()
+        let earlierReadyTime = UUID()
+        await coordinator.configure(
+            targets: [blocker, earlierSequence, earlierReadyTime].map {
+                MonitoringScheduleTarget(serverID: $0, enabled: true)
+            },
+            interval: 1_000
+        )
+        let blockerRequest = Task { await coordinator.refresh(serverIDs: [blocker]) }
+        await waitUntil { await probe.startedIDs() == [blocker] }
+        clock.advance(by: 1)
+        // Preserve background priority and sequence, but bring notBefore from
+        // t=5 to t=1. Both candidates will be ready when the slot opens at t=6.
+        let earlierRequest = Task {
+            await coordinator.refresh(serverIDs: [earlierReadyTime], priority: .background)
+        }
+        await waitUntil { await coordinator.waiterCount(for: earlierReadyTime) == 1 }
+        clock.advance(by: 5)
+        await probe.complete(blocker, succeeded: true)
+        _ = await blockerRequest.value
+        await waitUntil { await probe.startedCount() == 2 }
+        let starts = await probe.startedIDs()
+        XCTAssertEqual(starts, [blocker, earlierReadyTime])
+
+        clock.advance(by: 1)
+        await probe.complete(earlierReadyTime, succeeded: true)
+        _ = await earlierRequest.value
+        await waitUntil { await probe.startedCount() == 3 }
+        let finalStarts = await probe.startedIDs()
+        XCTAssertEqual(finalStarts, [blocker, earlierReadyTime, earlierSequence])
+        await probe.complete(earlierSequence, succeeded: true)
+        await waitUntil { await coordinator.activeCount == 0 }
+        await coordinator.stop()
+    }
+
+    func testFutureSelectedEntryWaitsWhileReadyBackgroundEntryDispatches() async {
+        let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 0))
+        let probe = MonitoringOperationProbe()
+        let coordinator = MonitoringCoordinator(
+            maximumConcurrency: 2,
+            clock: clock,
+            jitter: { _ in 5 },
+            operation: { serverID, _ in await probe.run(serverID) }
+        )
+        let future = UUID()
+        let ready = UUID()
+        await coordinator.configure(
+            targets: [future, ready].map { MonitoringScheduleTarget(serverID: $0, enabled: true) },
+            interval: 1_000
+        )
+        await coordinator.setSelectedServerID(future)
+        let readyRequest = Task {
+            await coordinator.refresh(serverIDs: [ready], priority: .background)
+        }
+        await waitUntil { await probe.startedCount() == 1 }
+        let starts = await probe.startedIDs()
+        XCTAssertEqual(starts, [ready])
+        clock.advance(by: 4)
+        // Explicitly pump at t=4, without relying on wall-clock sleeps.
+        await coordinator.setLowPowerMode(false)
+        let activeBeforeDeadline = await coordinator.activeCount
+        let queuedBeforeDeadline = await coordinator.queuedPriority(for: future)
+        XCTAssertEqual(activeBeforeDeadline, 1)
+        XCTAssertEqual(queuedBeforeDeadline, .selected)
+        clock.advance(by: 1)
+        await coordinator.setLowPowerMode(false)
+        await waitUntil { await probe.startedCount() == 2 }
+        let finalStarts = await probe.startedIDs()
+        XCTAssertEqual(finalStarts, [ready, future])
+        await coordinator.stop()
+        await probe.complete(ready, succeeded: true)
+        await probe.complete(future, succeeded: true)
+        _ = await readyRequest.value
+        await coordinator.stopAndDrain()
+    }
+
+    func testRunningServerRefreshDoesNotBlockAnotherReadyServer() async {
+        let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 0))
+        let probe = MonitoringOperationProbe()
+        let coordinator = MonitoringCoordinator(
+            maximumConcurrency: 2,
+            clock: clock,
+            jitter: { _ in 0 },
+            operation: { serverID, _ in await probe.run(serverID) }
+        )
+        let running = UUID()
+        let ready = UUID()
+        await coordinator.configure(
+            targets: [running, ready].map { MonitoringScheduleTarget(serverID: $0, enabled: true) },
+            interval: 1_000
+        )
+        await waitUntil { await probe.startedIDs() == [running] }
+        let duplicate = Task { await coordinator.refresh(serverIDs: [running]) }
+        await waitUntil { await coordinator.waiterCount(for: running) == 1 }
+        clock.advance(by: 1)
+        await coordinator.setLowPowerMode(false)
+        await waitUntil { await probe.startedCount() == 2 }
+        let starts = await probe.startedIDs()
+        let maximumActive = await probe.maximumActiveCount()
+        XCTAssertEqual(starts, [running, ready])
+        XCTAssertEqual(maximumActive, 2)
+        let queuedRunningPriority = await coordinator.queuedPriority(for: running)
+        XCTAssertNil(queuedRunningPriority)
+        await probe.complete(running, succeeded: true)
+        let duplicateResult = await duplicate.value
+        XCTAssertEqual(duplicateResult[running], true)
+        await probe.complete(ready, succeeded: true)
+        await waitUntil { await coordinator.activeCount == 0 }
+        await coordinator.stop()
+    }
+
     func testCompletingOneOperationImmediatelyRefillsBoundedQueue() async {
         let probe = MonitoringOperationProbe()
         let coordinator = MonitoringCoordinator(

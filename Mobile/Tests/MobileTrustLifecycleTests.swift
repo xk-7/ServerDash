@@ -10,7 +10,7 @@ import XCTest
 final class MobileTrustLifecycleTests: XCTestCase {
     func testOpenRequestReusesMostRecentlySelectedDisconnectedPaneWithoutHandshake() async throws {
         let engine = ControlledConnectionEngine()
-        let runtime = MobileRuntime(engine: engine, trustBroker: MobileHostTrustBroker())
+        let runtime = MobileRuntime(engine: engine, trustBroker: makeTrustBroker())
         let config = RemoteConnectionContractTests.makeConfig()
         let first = runtime.openTerminal(config: config)
         let second = runtime.openTerminal(config: config, forceNew: true)
@@ -31,7 +31,7 @@ final class MobileTrustLifecycleTests: XCTestCase {
     func testCloseDuringHandshakeCannotRevivePaneOrStealNavigation() async throws {
         let engine = ControlledConnectionEngine()
         let config = RemoteConnectionContractTests.makeConfig()
-        let owner = MobileRuntime(engine: engine, trustBroker: MobileHostTrustBroker())
+        let owner = MobileRuntime(engine: engine, trustBroker: makeTrustBroker())
         let controller = try XCTUnwrap(owner.openSession(SessionOpenRequest(serverID: config.id), config: config))
         await waitForCalls(1, engine: engine)
         owner.destination = .machines
@@ -48,7 +48,7 @@ final class MobileTrustLifecycleTests: XCTestCase {
 
     func testOnlyLatestReconnectCanPublishAndUsesLatestConfiguration() async throws {
         let engine = ControlledConnectionEngine(), config = RemoteConnectionContractTests.makeConfig()
-        let controller = MobileTerminalController(config: config, engine: engine, trustBroker: MobileHostTrustBroker())
+        let controller = MobileTerminalController(config: config, engine: engine, trustBroker: makeTrustBroker())
         controller.reconnect(config: config)
         await waitForCalls(1, engine: engine)
         let changed = ServerConnectionConfig(id: config.id, credentialID: config.id, name: config.name, host: "changed.test",
@@ -71,7 +71,7 @@ final class MobileTrustLifecycleTests: XCTestCase {
 
     func testSFTPFailureClosesSSHAndClosedHandshakeCannotRevive() async throws {
         let engine = ControlledConnectionEngine()
-        let files = MobileSFTPController(config: RemoteConnectionContractTests.makeConfig(), engine: engine, broker: MobileHostTrustBroker())
+        let files = MobileSFTPController(config: RemoteConnectionContractTests.makeConfig(), engine: engine, broker: makeTrustBroker())
         let failing = LifecycleSession(shell: LifecycleShell())
         let connect = Task { await files.connectAndLoad() }
         await waitForCalls(1, engine: engine)
@@ -94,7 +94,7 @@ final class MobileTrustLifecycleTests: XCTestCase {
 
     func testSFTPTransferSurvivesForegroundNavigationAndWaitsForExport() async throws {
         let files = WorkspaceFileClient(), engine = ControlledConnectionEngine()
-        let runtime = MobileRuntime(engine: engine, trustBroker: MobileHostTrustBroker())
+        let runtime = MobileRuntime(engine: engine, trustBroker: makeTrustBroker())
         let config = RemoteConnectionContractTests.makeConfig()
         runtime.openSFTP(config: config)
         let controller = try XCTUnwrap(runtime.fileControllers.values.first)
@@ -126,7 +126,7 @@ final class MobileTrustLifecycleTests: XCTestCase {
 
     func testSFTPDirectoryGenerationAndBackgroundCancellation() async throws {
         let files = WorkspaceFileClient(), engine = ControlledConnectionEngine()
-        let controller = MobileSFTPController(config: RemoteConnectionContractTests.makeConfig(), engine: engine, broker: MobileHostTrustBroker())
+        let controller = MobileSFTPController(config: RemoteConnectionContractTests.makeConfig(), engine: engine, broker: makeTrustBroker())
         let connect = Task { await controller.connectAndLoad() }
         await waitForCalls(1, engine: engine)
         await engine.complete(0, with: WorkspaceFileSession(files: files))
@@ -160,7 +160,7 @@ final class MobileTrustLifecycleTests: XCTestCase {
 
     func testSameServerCanOwnIndependentTerminalBuffersAndCloseIndividually() async {
         let engine = LifecycleEngine(session: LifecycleSession(shell: LifecycleShell()))
-        let runtime = MobileRuntime(engine: engine, trustBroker: MobileHostTrustBroker())
+        let runtime = MobileRuntime(engine: engine, trustBroker: makeTrustBroker())
         let config = RemoteConnectionContractTests.makeConfig()
         let first = runtime.openTerminal(config: config)
         let second = runtime.openTerminal(config: config, forceNew: true)
@@ -189,7 +189,7 @@ final class MobileTrustLifecycleTests: XCTestCase {
     func testLateConnectionIsClosedAfterPanelHasBeenClosed() async throws {
         let session = LifecycleSession(shell: LifecycleShell())
         let engine = DeferredTerminalEngine()
-        let controller = MobileTerminalController(config: RemoteConnectionContractTests.makeConfig(), engine: engine, trustBroker: MobileHostTrustBroker())
+        let controller = MobileTerminalController(config: RemoteConnectionContractTests.makeConfig(), engine: engine, trustBroker: makeTrustBroker())
         let task = Task { await controller.connect() }
         for _ in 0..<1000 {
             if await engine.isWaiting() { break }
@@ -208,7 +208,7 @@ final class MobileTrustLifecycleTests: XCTestCase {
 
     func testRemountDoesNotReconnectAndInitialResizeIsRetained() async {
         let session = LifecycleSession(shell: LifecycleShell())
-        let controller = MobileTerminalController(config: RemoteConnectionContractTests.makeConfig(), engine: LifecycleEngine(session: session), trustBroker: MobileHostTrustBroker())
+        let controller = MobileTerminalController(config: RemoteConnectionContractTests.makeConfig(), engine: LifecycleEngine(session: session), trustBroker: makeTrustBroker())
         let dimensions = RemoteShellDimensions(columns: 81, rows: 17, pixelWidth: 600, pixelHeight: 350)
         controller.resize(dimensions)
         await controller.startIfNeeded()
@@ -221,7 +221,7 @@ final class MobileTrustLifecycleTests: XCTestCase {
 
     func testCancellingViewTaskDoesNotCancelOwnedInitialHandshake() async {
         let engine = DeferredTerminalEngine(), session = LifecycleSession(shell: LifecycleShell())
-        let controller = MobileTerminalController(config: RemoteConnectionContractTests.makeConfig(), engine: engine, trustBroker: MobileHostTrustBroker())
+        let controller = MobileTerminalController(config: RemoteConnectionContractTests.makeConfig(), engine: engine, trustBroker: makeTrustBroker())
         let viewTask = Task { await controller.startIfNeeded() }
         for _ in 0..<1000 {
             if await engine.isWaiting() { break }
@@ -235,7 +235,7 @@ final class MobileTrustLifecycleTests: XCTestCase {
     }
 
     func testWorkspaceRendersPhoneAndTabletWithFixtureSessions() async throws {
-        let runtime = MobileRuntime(engine: FixtureTerminalEngine(), trustBroker: MobileHostTrustBroker())
+        let runtime = MobileRuntime(engine: FixtureTerminalEngine(), trustBroker: makeTrustBroker())
         let container = try PersistenceController.makeInMemoryContainer()
         let context = ModelContext(container)
         var first: UUID?
@@ -279,8 +279,8 @@ final class MobileTrustLifecycleTests: XCTestCase {
         try await Task.sleep(for: .milliseconds(100))
     }
     func testUnknownHostPausesUntilExplicitDecision() async throws {
-        try await withTemporaryKnownHosts { _ in
-            let broker = MobileHostTrustBroker()
+        try await withTemporaryKnownHosts { store in
+            let broker = MobileHostTrustBroker(store: store)
             let presentation = Self.presentation(blob: "unknown-key")
             let decisionTask = Task { try await broker.evaluate(presentation) }
 
@@ -292,16 +292,72 @@ final class MobileTrustLifecycleTests: XCTestCase {
             let decision = try await decisionTask.value
             XCTAssertEqual(decision, .trustOnce)
             XCTAssertNil(broker.pending)
-            XCTAssertTrue(TrustedHostStore.existingKeys(host: presentation.host, port: presentation.port).isEmpty)
+            XCTAssertTrue(store.existingKeys(host: presentation.host, port: presentation.port).isEmpty)
         }
     }
 
+    func testStoredTrustIsSharedOnlyByBrokersUsingTheSameInjectedStore() async throws {
+        let store = makeTemporaryKnownHostsStore()
+        let otherStore = makeTemporaryKnownHostsStore()
+        let broker = MobileHostTrustBroker(store: store)
+        let presentation = Self.presentation(blob: "isolated-key")
+        let request = Task { try await broker.evaluate(presentation) }
+        cleanUpTrustRequest(request, broker: broker)
+        try await waitForTrustState { broker.pending?.presentation == presentation }
+        XCTAssertEqual(broker.pending?.presentation, presentation)
+        broker.respond(.trustAndStore)
+        let decision = try await request.value
+        XCTAssertEqual(decision, .trustAndStore)
+        XCTAssertEqual(store.existingFingerprint(host: presentation.host, port: presentation.port), presentation.fingerprint)
+        XCTAssertTrue(otherStore.allKeys().isEmpty)
+
+        let reloaded = MobileHostTrustBroker(store: store)
+        var remembered: RemoteHostTrustDecision?
+        let rememberedRequest = Task { remembered = try await reloaded.evaluate(presentation) }
+        cleanUpTrustRequest(rememberedRequest, broker: reloaded)
+        try await waitForTrustState { remembered != nil }
+        XCTAssertEqual(remembered, .trustOnce)
+        XCTAssertNil(reloaded.pending)
+        rememberedRequest.cancel()
+        _ = try? await rememberedRequest.value
+
+        let otherBroker = MobileHostTrustBroker(store: otherStore)
+        let otherRequest = Task { try await otherBroker.evaluate(presentation) }
+        cleanUpTrustRequest(otherRequest, broker: otherBroker)
+        try await waitForTrustState { otherBroker.pending?.presentation == presentation }
+        XCTAssertEqual(otherBroker.pending?.presentation, presentation)
+        XCTAssertNil(otherBroker.pending?.oldFingerprint)
+        otherBroker.respond(.trustOnce)
+        let otherDecision = try await otherRequest.value
+        XCTAssertEqual(otherDecision, .trustOnce)
+        XCTAssertTrue(otherStore.allKeys().isEmpty)
+    }
+
+    func testAcceptingChangedHostUpdatesOnlyTheInjectedStore() async throws {
+        let store = makeTemporaryKnownHostsStore()
+        let otherStore = makeTemporaryKnownHostsStore()
+        let original = Self.presentation(blob: "original-key")
+        let updated = Self.presentation(blob: "replacement-key")
+        try store.trust(original.probe)
+        try otherStore.trust(original.probe)
+        let broker = MobileHostTrustBroker(store: store)
+        let request = Task { try await broker.evaluate(updated) }
+        cleanUpTrustRequest(request, broker: broker)
+        try await waitForTrustState { broker.pending?.presentation == updated }
+        XCTAssertEqual(broker.pending?.oldFingerprint, original.fingerprint)
+        broker.respond(.trustAndStore)
+        let decision = try await request.value
+        XCTAssertEqual(decision, .trustAndStore)
+        XCTAssertEqual(store.existingFingerprint(host: original.host, port: original.port), updated.fingerprint)
+        XCTAssertEqual(otherStore.existingFingerprint(host: original.host, port: original.port), original.fingerprint)
+    }
+
     func testChangedHostShowsOldFingerprintAndRejectsWithoutReplacing() async throws {
-        try await withTemporaryKnownHosts { _ in
+        try await withTemporaryKnownHosts { store in
             let old = Self.presentation(blob: "old-key")
-            try TrustedHostStore.trust(old.probe)
+            try store.trust(old.probe)
             let updated = Self.presentation(blob: "changed-key")
-            let broker = MobileHostTrustBroker()
+            let broker = MobileHostTrustBroker(store: store)
             let decisionTask = Task { try await broker.evaluate(updated) }
 
             await Task.yield()
@@ -312,7 +368,7 @@ final class MobileTrustLifecycleTests: XCTestCase {
             let decision = try await decisionTask.value
             XCTAssertEqual(decision, .reject)
             XCTAssertEqual(
-                TrustedHostStore.existingFingerprint(host: old.host, port: old.port),
+                store.existingFingerprint(host: old.host, port: old.port),
                 old.fingerprint
             )
         }
@@ -322,7 +378,7 @@ final class MobileTrustLifecycleTests: XCTestCase {
         let shell = LifecycleShell()
         let session = LifecycleSession(shell: shell)
         let engine = LifecycleEngine(session: session)
-        let runtime = MobileRuntime(engine: engine, trustBroker: MobileHostTrustBroker())
+        let runtime = MobileRuntime(engine: engine, trustBroker: makeTrustBroker())
         let controller = runtime.openTerminal(config: RemoteConnectionContractTests.makeConfig())
 
         await controller.connect()
@@ -346,8 +402,8 @@ final class MobileTrustLifecycleTests: XCTestCase {
     }
 
     func testCancellingTrustRequestDismissesItAndAdvancesQueue() async throws {
-        try await withTemporaryKnownHosts { _ in
-            let broker = MobileHostTrustBroker()
+        try await withTemporaryKnownHosts { store in
+            let broker = MobileHostTrustBroker(store: store)
             let first = Task { try await broker.evaluate(Self.presentation(blob: "first")) }
             for _ in 0..<100 where broker.pending == nil { await Task.yield() }
             let secondPresentation = Self.presentation(blob: "second")
@@ -367,18 +423,49 @@ final class MobileTrustLifecycleTests: XCTestCase {
         }
     }
 
+    private func waitForTrustState(_ condition: () -> Bool) async throws {
+        let clock = ContinuousClock()
+        let deadline = clock.now.advanced(by: .seconds(2))
+        while !condition() {
+            guard clock.now < deadline else {
+                throw NSError(
+                    domain: "MobileTrustLifecycleTests",
+                    code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for host trust state"]
+                )
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    private func cleanUpTrustRequest<Success: Sendable>(
+        _ request: Task<Success, Error>,
+        broker: MobileHostTrustBroker
+    ) {
+        addTeardownBlock {
+            request.cancel()
+            await broker.rejectAll()
+            _ = try? await request.value
+        }
+    }
+
     private func withTemporaryKnownHosts(
-        _ operation: (URL) async throws -> Void
+        _ operation: (TrustedHostFileStore) async throws -> Void
     ) async throws {
-        let original = TrustedHostStore.knownHostsURL
+        try await operation(makeTemporaryKnownHostsStore())
+    }
+
+    private func makeTrustBroker() -> MobileHostTrustBroker {
+        MobileHostTrustBroker(store: makeTemporaryKnownHostsStore())
+    }
+
+    private func makeTemporaryKnownHostsStore() -> TrustedHostFileStore {
         let temporary = FileManager.default.temporaryDirectory
             .appendingPathComponent("ServerDash-mobile-known-hosts-\(UUID().uuidString)")
-        TrustedHostStore.knownHostsURL = temporary
-        defer {
+        addTeardownBlock {
             try? FileManager.default.removeItem(at: temporary)
-            TrustedHostStore.knownHostsURL = original
         }
-        try await operation(temporary)
+        return TrustedHostFileStore(knownHostsURL: temporary)
     }
 
     private static func presentation(blob: String) -> RemoteHostKeyPresentation {

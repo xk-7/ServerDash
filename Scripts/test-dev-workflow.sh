@@ -280,4 +280,12 @@ expect_success \
     env SERVERDASH_ALLOW_NONRELEASE_BRANCH=1 SERVERDASH_ALLOW_STALE_BASE=1 \
     "${FEATURE_DOCTOR[@]}" --release 1.0.3
 
+expect_success \
+    "strict app gate filters first-party warnings and preserves build failures" \
+    python3 "${SOURCE_ROOT}/Scripts/test-app-concurrency.py"
+
+expect_success \
+    "both CI jobs enforce the reviewed runner and pinned Apple toolchain" \
+    python3 "${SOURCE_ROOT}/Scripts/test-ci-toolchain.py"
+
 printf '1..%s\n' "${TEST_COUNT}"

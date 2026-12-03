@@ -369,18 +369,22 @@ actor MonitoringCoordinator {
     }
 
     private func nextReadyEntry(now: Date) -> QueueEntry? {
-        queue.values
-            .filter { $0.notBefore <= now && running[$0.serverID] == nil }
-            .sorted {
-                if $0.priority != $1.priority {
-                    return $0.priority > $1.priority
+        var best: QueueEntry?
+        for entry in queue.values where entry.notBefore <= now && running[entry.serverID] == nil {
+            if let current = best {
+                if entry.priority != current.priority {
+                    guard entry.priority > current.priority else { continue }
+                } else if entry.notBefore != current.notBefore {
+                    guard entry.notBefore < current.notBefore else { continue }
+                } else {
+                    // Keep the first encountered entry on a complete tie, as
+                    // the previous stable sort did for this dictionary order.
+                    guard entry.sequence < current.sequence else { continue }
                 }
-                if $0.notBefore != $1.notBefore {
-                    return $0.notBefore < $1.notBefore
-                }
-                return $0.sequence < $1.sequence
             }
-            .first
+            best = entry
+        }
+        return best
     }
 
     private func finished(serverID: UUID, succeeded: Bool, cancelled: Bool) {

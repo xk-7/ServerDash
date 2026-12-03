@@ -207,6 +207,8 @@ targets:
         TARGETED_DEVICE_FAMILY: "1,2"
         SUPPORTS_MACCATALYST: NO
         SWIFT_VERSION: "5.9"
+        SWIFT_STRICT_CONCURRENCY: complete
+        SWIFT_UPCOMING_FEATURE_INFER_SENDABLE_FROM_CAPTURES: YES
         GENERATE_INFOPLIST_FILE: YES
         INFOPLIST_KEY_CFBundleDisplayName: ServerDash
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.utilities
@@ -233,6 +235,8 @@ targets:
         PRODUCT_BUNDLE_IDENTIFIER: com.serverdash.app.ios.tests
         GENERATE_INFOPLIST_FILE: YES
         SWIFT_VERSION: "5.9"
+        SWIFT_STRICT_CONCURRENCY: complete
+        SWIFT_UPCOMING_FEATURE_INFER_SENDABLE_FROM_CAPTURES: YES
 
 schemes:
   ServerDash:

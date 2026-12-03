@@ -282,6 +282,24 @@ project definition, run `xcodegen generate`, review both files, and use
 `./Scripts/macos-dev.sh generate-check` to verify there is no drift. Ordinary
 source-only changes do not require regeneration.
 
+PR checks run `Scripts/check-app-concurrency.sh`: Debug `build-for-testing` for
+ServerDash, ServerDashMacQA, then ServerDashMobile on generic iOS Simulator,
+with signing disabled. The mobile App and Tests use complete concurrency
+checking and InferSendableFromCaptures in the existing Swift 5 language mode.
+This adds mobile test compilation; it does not run mobile Simulator or device
+tests. The existing macOS test step and main-branch Release builds remain separate.
+
+The gate rejects all first-party compiler warnings, including those from shared
+Sources/Tests, MacUITests, Native, Mobile/Sources, Mobile/Tests, and Swift macro
+expansions originating in these targets. Vendor and external-package diagnostics
+remain informational. Each invocation starts a fresh log, including with
+`REUSE_BUILD=1`; use a fresh DerivedData directory when validating a complete
+warning inventory. Optional `SERVERDASH_SOURCE_PACKAGES` and
+`SERVERDASH_PACKAGE_CACHE` select existing isolated package caches.
+The workflow still pins Xcode 26.2; local Xcode 26.3 results do not establish that
+the pinned CI toolchain passes. Run `python3 Scripts/test-app-concurrency.py` for
+the synthetic warning and build-status contract tests.
+
 Create an ad-hoc signed test DMG (no Apple Developer account required):
 
 ```bash
