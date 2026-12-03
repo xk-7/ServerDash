@@ -284,4 +284,8 @@ expect_success \
     "strict app gate filters first-party warnings and preserves build failures" \
     python3 "${SOURCE_ROOT}/Scripts/test-app-concurrency.py"
 
+expect_success \
+    "both CI jobs enforce the reviewed runner and pinned Apple toolchain" \
+    python3 "${SOURCE_ROOT}/Scripts/test-ci-toolchain.py"
+
 printf '1..%s\n' "${TEST_COUNT}"

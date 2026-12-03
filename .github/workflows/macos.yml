@@ -34,7 +34,8 @@ jobs:
           set -euo pipefail
           mkdir -p .build/ci-logs
           exec > >(tee .build/ci-logs/toolchain.log) 2>&1
-          expected_image_version="20260907.0337.1"
+          # Reviewed: https://github.com/actions/runner-images/releases/tag/macos-15-arm64%2F20261123.0558
+          expected_image_version="20261123.0558.1"
           expected_runner_arch="ARM64"
           expected_xcode_version="26.2"
           expected_xcode_build="17C52"
@@ -50,6 +51,10 @@ jobs:
           swift_version="$(xcrun swiftc --version 2>&1 | sed -n '1p')"
           sdk_version="$(xcrun --sdk macosx --show-sdk-version)"
           sdk_build="$(xcrun --sdk macosx --show-sdk-build-version)"
+
+          # Always retain the measured identity, including on a mismatch.
+          printf 'Runner image %s (%s)\n%s\n%s\nmacOS SDK %s (%s)\n' \
+            "${image_version}" "${runner_arch}" "${xcode_output}" "${swift_version}" "${sdk_version}" "${sdk_build}"
 
           mismatch=0
           verify_value() {
@@ -74,9 +79,6 @@ jobs:
             echo "Pinned Apple toolchain changed; review the macos-15 arm64 runner image before updating this workflow." >&2
             exit 1
           fi
-
-          printf 'Runner image %s (%s)\n%s\n%s\nmacOS SDK %s (%s)\n' \
-            "${image_version}" "${runner_arch}" "${xcode_output}" "${swift_version}" "${sdk_version}" "${sdk_build}"
 
       - name: Install pinned XcodeGen
         shell: bash
@@ -267,7 +269,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          expected_image_version="20260907.0337.1"
+          # Reviewed: https://github.com/actions/runner-images/releases/tag/macos-15-arm64%2F20261123.0558
+          expected_image_version="20261123.0558.1"
           expected_runner_arch="ARM64"
           expected_xcode_version="26.2"
           expected_xcode_build="17C52"
@@ -283,6 +286,10 @@ jobs:
           swift_version="$(xcrun swiftc --version 2>&1 | sed -n '1p')"
           sdk_version="$(xcrun --sdk macosx --show-sdk-version)"
           sdk_build="$(xcrun --sdk macosx --show-sdk-build-version)"
+
+          # Always retain the measured identity, including on a mismatch.
+          printf 'Runner image %s (%s)\n%s\n%s\nmacOS SDK %s (%s)\n' \
+            "${image_version}" "${runner_arch}" "${xcode_output}" "${swift_version}" "${sdk_version}" "${sdk_build}"
 
           mismatch=0
           verify_value() {
@@ -307,9 +314,6 @@ jobs:
             echo "Pinned Apple toolchain changed; review the macos-15 arm64 runner image before updating this workflow." >&2
             exit 1
           fi
-
-          printf 'Runner image %s (%s)\n%s\n%s\nmacOS SDK %s (%s)\n' \
-            "${image_version}" "${runner_arch}" "${xcode_output}" "${swift_version}" "${sdk_version}" "${sdk_build}"
 
       - name: Calculate the exact RDP cache key
         id: rdp-key
