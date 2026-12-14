@@ -21,20 +21,34 @@ private final class Ledger {
 private final class FakeStore: MachineDeletionStore {
     struct Record { var name: String; var references: Set<MachineCredentialItem> }
     let ledger: Ledger
-    var records: [UUID: Record] = [:]
+    var records: [MachineKey: Record] = [:]
     var failSave = false
+    var failSnapshot = false
 
     init(ledger: Ledger) { self.ledger = ledger }
 
-    func liveCredentialReferences(excluding machineIDs: Set<UUID>) throws -> Set<MachineCredentialItem> {
-        records.filter { !machineIDs.contains($0.key) }.values.reduce(into: Set()) { $0.formUnion($1.references) }
+    func liveCredentialReferences(excluding machineIDs: Set<MachineKey>) throws -> Set<MachineCredentialItem> {
+        if failSnapshot { throw FixtureError.read }
+        return records.filter { !machineIDs.contains($0.key) }.values.reduce(into: Set()) { $0.formUnion($1.references) }
     }
 
-    func liveMachineIDs() throws -> Set<UUID> { Set(records.keys) }
+    func liveMachineKeys() throws -> Set<MachineKey> { Set(records.keys) }
+
+    /// Content tokens of live records; a test changes one to model an edit or a re-creation.
+    var tokens: [MachineKey: String] = [:]
+
+    func verifyUnchanged(_ targets: [MachineDeletionTarget]) throws {
+        for target in targets where records[target.key] == nil || (tokens[target.key] ?? "") != target.contentToken {
+            throw MachineDeletionStaleTargetError(machine: target.key, name: target.name)
+        }
+    }
+
+    var onCommit: (() -> Void)?
 
     func commitDeletion(of targets: [MachineDeletionTarget]) throws {
         if failSave { ledger.events.append("save-failed"); throw FixtureError.save }
-        for target in targets { records[target.id] = nil }
+        for target in targets { records[target.key] = nil }
+        onCommit?()
         ledger.events.append("commit:" + targets.map(\.name).joined(separator: ","))
     }
 }
@@ -62,6 +76,15 @@ private final class FakeRuntime: MachineDeletionRuntime {
     }
 
     func closeRuntime(for target: MachineDeletionTarget) { ledger.events.append("close:\(target.name)") }
+
+    var deleting: Set<UUID> = []
+    /// Hosts whose tunnel restarts after the stop (a late authorization).
+    var restartedAfterStop: Set<UUID> = []
+    func beginDeletion(of ids: [UUID]) { deleting.formUnion(ids) }
+    func endDeletion(of ids: [UUID]) { deleting.subtract(ids) }
+    func verifyStopped(ruleIDs: [UUID], serverID: UUID) async throws {
+        if restartedAfterStop.contains(serverID) { throw FixtureError.stop }
+    }
 }
 
 @MainActor
@@ -135,7 +158,7 @@ final class MachineDeletionTests: XCTestCase {
         var owned = [password(id), passphrase(id)]
         if let proxy { owned.append(.keychain(account: proxy)) }
         for item in owned { vault.values[item] = "\(name)-secret-\(item.label)" }
-        store.records[id] = .init(name: name, references: Set(owned))
+        store.records[MachineKey(kind: .ssh, id: id)] = .init(name: name, references: Set(owned))
         return MachineDeletionTarget(id: id, kind: .ssh, name: name,
                                      portForwardRuleIDs: (0..<rules).map { _ in UUID() },
                                      ownedCredentials: owned,
@@ -145,13 +168,13 @@ final class MachineDeletionTests: XCTestCase {
     private func rdp(_ name: String, credential: UUID = UUID()) -> MachineDeletionTarget {
         let id = UUID()
         vault.values[.rdp(credential)] = "\(name)-rdp"
-        store.records[id] = .init(name: name, references: [.rdp(credential)])
+        store.records[MachineKey(kind: .rdp, id: id)] = .init(name: name, references: [.rdp(credential)])
         return MachineDeletionTarget(id: id, kind: .rdp, name: name, ownedCredentials: [.rdp(credential)])
     }
 
     private func plain(_ name: String, kind: MachineDeletionKind) -> MachineDeletionTarget {
         let id = UUID()
-        store.records[id] = .init(name: name, references: [])
+        store.records[MachineKey(kind: kind, id: id)] = .init(name: name, references: [])
         return MachineDeletionTarget(id: id, kind: kind, name: name)
     }
 
@@ -160,24 +183,49 @@ final class MachineDeletionTests: XCTestCase {
         let report = await engine.delete([a], store: store, runtime: runtime)
         XCTAssertEqual(report.entries.map(\.outcome), [.deleted])
         XCTAssertEqual(ledger.events, ["stop", "commit:A", "close:A", "delete:SSH 密码", "delete:私钥口令"])
-        XCTAssertNil(store.records[a.id])
+        XCTAssertNil(store.records[a.key])
         XCTAssertNil(vault.values[password(a.id)])
         XCTAssertTrue(engine.pendingCleanups.isEmpty)
         XCTAssertTrue(report.isCompleteSuccess)
     }
 
-    func testSecondHostTunnelFailureKeepsThatHostAndItsCredentialsIntact() async {
+    func testSecondHostTunnelFailureKeepsTheWholeBatchAndEveryCredential() async {
         let a = ssh("A"), b = ssh("B"), c = ssh("C")
+        let before = vault.values
         runtime.stopFailures = [b.id]
         let report = await engine.delete([a, b, c], store: store, runtime: runtime)
-        XCTAssertEqual(report.entries.map(\.outcome), [.deleted, .keptTunnelStopFailed("stop"), .deleted])
-        XCTAssertEqual(report.deletedIDs, [a.id, c.id])
-        XCTAssertNotNil(store.records[b.id], "B's record is never committed for deletion")
-        XCTAssertEqual(vault.values[password(b.id)], "B-secret-SSH 密码")
-        XCTAssertEqual(vault.values[passphrase(b.id)], "B-secret-私钥口令")
-        XCTAssertFalse(ledger.events.contains("close:B"))
+        XCTAssertEqual(report.entries.map(\.outcome), [
+            .keptBatchAborted(tunnelsStopped: true), .keptTunnelStopFailed("stop"), .keptBatchAborted(tunnelsStopped: false)
+        ])
+        XCTAssertTrue(report.deletedKeys.isEmpty)
+        XCTAssertEqual(Set(store.records.keys), [a.key, b.key, c.key], "nothing is committed")
+        XCTAssertEqual(vault.values, before, "no credential is touched")
+        XCTAssertFalse(ledger.events.contains { $0.hasPrefix("close:") || $0.hasPrefix("commit") })
         XCTAssertTrue(report.details.contains("B：端口转发未能停止"))
-        XCTAssertEqual(report.summary, "已删除 2 台主机，1 台未删除。")
+        XCTAssertTrue(report.details.contains("A：因同批其他主机预检失败而未删除，凭据已保留。端口转发已停止"))
+        XCTAssertEqual(report.summary, "3 台未删除。")
+    }
+
+    func testUnreadableCredentialKeepsTheWholeBatch() async {
+        let a = ssh("A"), b = ssh("B")
+        let before = vault.values
+        vault.failingReads = [password(b.id)]
+        let report = await engine.delete([a, b], store: store, runtime: runtime)
+        XCTAssertEqual(report.entries.map(\.outcome), [
+            .keptBatchAborted(tunnelsStopped: true), .keptPreflightFailed("SSH 密码：read")
+        ])
+        XCTAssertEqual(vault.values, before)
+        XCTAssertEqual(Set(store.records.keys), [a.key, b.key])
+    }
+
+    func testIncompleteReferenceSnapshotKeepsTheWholeBatch() async {
+        let a = ssh("A")
+        let before = vault.values
+        store.failSnapshot = true
+        let report = await engine.delete([a], store: store, runtime: runtime)
+        XCTAssertEqual(report.entries.map(\.outcome), [.keptPreflightFailed("read")])
+        XCTAssertEqual(vault.values, before)
+        XCTAssertNotNil(store.records[a.key])
     }
 
     func testSaveFailureDeletesNothingAndKeepsEveryCredential() async {
@@ -190,7 +238,7 @@ final class MachineDeletionTests: XCTestCase {
             .keptSaveFailed(message: "save", tunnelsStopped: false)
         ])
         XCTAssertEqual(vault.values, before, "no irreversible deletion before a successful save")
-        XCTAssertEqual(Set(store.records.keys), [a.id, r.id])
+        XCTAssertEqual(Set(store.records.keys), [a.key, r.key])
         XCTAssertFalse(ledger.events.contains { $0.hasPrefix("close:") || $0.hasPrefix("delete") })
         XCTAssertTrue(engine.pendingCleanups.isEmpty, "nothing queued for a later save to commit")
         XCTAssertTrue(report.details.contains("端口转发已停止，可在主机详情中重新启动"))
@@ -201,7 +249,7 @@ final class MachineDeletionTests: XCTestCase {
         vault.failingDeletes = [password(a.id)]
         let report = await engine.delete([a], store: store, runtime: runtime)
         XCTAssertEqual(report.entries.map(\.outcome), [.deletedCleanupPending([password(a.id)])])
-        XCTAssertNil(store.records[a.id])
+        XCTAssertNil(store.records[a.key])
         XCTAssertEqual(engine.pendingCleanups.map(\.item), [password(a.id)])
         XCTAssertEqual(engine.pendingCleanups.first?.lastError, "keychainLocked")
         XCTAssertTrue(report.summary.contains("1 项本机凭据待清理"))
@@ -223,7 +271,7 @@ final class MachineDeletionTests: XCTestCase {
         vault.failingDeletes = [password(a.id)]
         _ = await engine.delete([a], store: store, runtime: runtime)
         // The host is imported again with the same ID and a fresh password.
-        store.records[a.id] = .init(name: "A again", references: [password(a.id)])
+        store.records[a.key] = .init(name: "A again", references: [password(a.id)])
         vault.values[password(a.id)] = "new password"
         vault.failingDeletes = []
         let retry = engine.retryPendingCleanups(store: store)
@@ -250,7 +298,7 @@ final class MachineDeletionTests: XCTestCase {
         let r = rdp("R", credential: sharedRDP)
         // Surviving records: a route that reuses the proxy secret, an RDP
         // record with the same credential, and a hop that uses A's password.
-        store.records[UUID()] = .init(name: "Other", references: [.keychain(account: shared), .rdp(sharedRDP),
+        store.records[MachineKey(kind: .ssh, id: UUID())] = .init(name: "Other", references: [.keychain(account: shared), .rdp(sharedRDP),
                                                                   password(a.id)])
         let report = await engine.delete([a, r], store: store, runtime: runtime)
         XCTAssertEqual(report.entries.map(\.outcome), [.deleted, .deleted])
@@ -273,7 +321,7 @@ final class MachineDeletionTests: XCTestCase {
         let report = await engine.delete([a], store: store, runtime: runtime)
         XCTAssertEqual(report.entries.map(\.outcome), [.rejectedBusy("keychainLocked")])
         XCTAssertTrue(ledger.events.isEmpty)
-        XCTAssertNotNil(store.records[a.id])
+        XCTAssertNotNil(store.records[a.key])
     }
 
     func testConcurrentSecondDeletionOfTheSameHostIsRejected() async throws {
@@ -307,16 +355,129 @@ final class MachineDeletionTests: XCTestCase {
         XCTAssertNil(vault.values[.rdp(r.ownedCredentials[0].rdpID!)])
     }
 
-    func testUnreadableCredentialIsStillCleanedAfterSaveAndRetryChecksOwnership() async {
+    func testReadFailureAfterSaveNeverDeletesBlindlyIncludingALaterValue() async {
         let a = ssh("A")
-        vault.failingReads = [password(a.id)]
+        // Readable during preflight, then both reads and deletes fail after the save.
         vault.failingDeletes = [password(a.id)]
         let report = await engine.delete([a], store: store, runtime: runtime)
         XCTAssertEqual(report.entries.map(\.outcome), [.deletedCleanupPending([password(a.id)])])
-        XCTAssertNil(engine.pendingCleanups.first?.fingerprint)
+        vault.failingReads = [password(a.id)]
+        XCTAssertEqual(engine.retryPendingCleanups(store: store).results.map(\.1), [.unverifiable("read")])
+        XCTAssertEqual(engine.pendingCleanups.count, 1, "kept for an informed retry")
+        // Another writer stores a new value under the same account, reads recover.
         vault.failingReads = []
         vault.failingDeletes = []
-        XCTAssertEqual(engine.retryPendingCleanups(store: store).results.map(\.1), [.cleaned])
+        vault.values[password(a.id)] = "written later"
+        XCTAssertEqual(engine.retryPendingCleanups(store: store).results.map(\.1), [.protectedReplaced])
+        XCTAssertEqual(vault.values[password(a.id)], "written later")
+    }
+
+    func testLateReplacementBetweenSaveAndCleanupIsKept() async {
+        let a = ssh("A")
+        // The store's commit simulates another tool writing a new value right after the save.
+        let account = password(a.id)
+        let vault = self.vault!
+        store.onCommit = { vault.values[account] = "replaced after save" }
+        let report = await engine.delete([a], store: store, runtime: runtime)
+        XCTAssertEqual(report.entries.map(\.outcome), [.deletedCredentialRetained([account])])
+        XCTAssertEqual(vault.values[account], "replaced after save")
+    }
+
+    func testRecordEditedOrRecreatedWhileTunnelsStopKeepsTheBatch() async {
+        let a = ssh("A"), r = rdp("R")
+        runtime.holdStops = true
+        let task = Task { await engine.delete([a, r], store: store, runtime: runtime) }
+        for _ in 0..<200 where runtime.gates.isEmpty { try? await Task.sleep(for: .milliseconds(5)) }
+        // While A's tunnels stop, R's password is changed in its editor.
+        let newCredential = UUID()
+        store.records[r.key] = .init(name: "R", references: [.rdp(newCredential)])
+        store.tokens[r.key] = "edited"
+        vault.values[.rdp(newCredential)] = "new rdp password"
+        let before = vault.values
+        runtime.releaseStops()
+        let report = await task.value
+        XCTAssertEqual(report.entries.map(\.outcome), [
+            .keptBatchAborted(tunnelsStopped: true),
+            .keptPreflightFailed("“R”在确认删除后已被删除、重建或修改，请刷新后重新选择")
+        ])
+        XCTAssertEqual(vault.values, before)
+        XCTAssertNotNil(store.records[a.key])
+        XCTAssertTrue(engine.pendingCleanups.isEmpty)
+    }
+
+    func testTunnelRestartedByALateAuthorizationKeepsTheBatch() async {
+        let a = ssh("A"), b = ssh("B")
+        let before = vault.values
+        runtime.restartedAfterStop = [a.id]
+        let report = await engine.delete([a, b], store: store, runtime: runtime)
+        XCTAssertEqual(report.entries.map(\.outcome), [
+            .keptTunnelStopFailed("stop"), .keptBatchAborted(tunnelsStopped: true)
+        ])
+        XCTAssertEqual(vault.values, before)
+        XCTAssertTrue(runtime.deleting.isEmpty, "deletion marks are released")
+    }
+
+    func testDeletionMarksAreHeldOnlyWhileDeleting() async throws {
+        let a = ssh("A")
+        runtime.holdStops = true
+        let task = Task { await engine.delete([a], store: store, runtime: runtime) }
+        for _ in 0..<200 where runtime.gates.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertEqual(runtime.deleting, [a.id])
+        runtime.releaseStops()
+        _ = await task.value
+        XCTAssertTrue(runtime.deleting.isEmpty)
+    }
+
+    func testSameUUIDAcrossProtocolsIsThreeMachinesAndProtectsTheSurvivorsHop() async {
+        let shared = UUID()
+        // Survivor: an SSH host with the same UUID whose jump hop uses B's password.
+        let b = ssh("B")
+        store.records[MachineKey(kind: .ssh, id: shared)] = .init(name: "Survivor", references: [password(b.id)])
+        let r = MachineDeletionTarget(id: shared, kind: .rdp, name: "R")
+        let v = MachineDeletionTarget(id: shared, kind: .vnc, name: "V")
+        store.records[r.key] = .init(name: "R", references: [])
+        store.records[v.key] = .init(name: "V", references: [])
+        let report = await engine.delete([b, r, v], store: store, runtime: runtime)
+        XCTAssertEqual(report.entries.count, 3, "protocol and UUID together identify a machine")
+        XCTAssertEqual(report.deletedKeys, [b.key, r.key, v.key])
+        XCTAssertNotNil(store.records[MachineKey(kind: .ssh, id: shared)])
+        XCTAssertEqual(vault.values[password(b.id)], "B-secret-SSH 密码", "the surviving hop still uses it")
+        XCTAssertEqual(ledger.events.filter { $0.hasPrefix("close:") }, ["close:B", "close:R", "close:V"])
+    }
+
+    func testCredentialChangedAfterSaveIsReportedAsRetainedNotCompleteSuccess() async {
+        let a = ssh("A")
+        let account = password(a.id)
+        let vault = self.vault!
+        store.onCommit = { vault.values[account] = "changed" }
+        let report = await engine.delete([a], store: store, runtime: runtime)
+        XCTAssertEqual(report.entries.map(\.outcome), [.deletedCredentialRetained([account])])
+        XCTAssertFalse(report.isCompleteSuccess)
+        XCTAssertTrue(report.summary.contains("1 项凭据已被更改而保留"))
+    }
+
+    func testSameIdentifierInDifferentServicesIsNotConfused() async {
+        let shared = UUID()
+        // An RDP record whose credential ID equals an SSH host's ID.
+        let r = rdp("R", credential: shared)
+        let sshID = shared
+        vault.values[.keychain(account: sshID.uuidString)] = "ssh password of a surviving host"
+        store.records[MachineKey(kind: .ssh, id: sshID)] = .init(name: "Survivor", references: [.keychain(account: sshID.uuidString)])
+        let report = await engine.delete([r], store: store, runtime: runtime)
+        XCTAssertEqual(report.entries.map(\.outcome), [.deleted])
+        XCTAssertNil(vault.values[.rdp(shared)])
+        XCTAssertEqual(vault.values[.keychain(account: sshID.uuidString)], "ssh password of a surviving host")
+    }
+
+    func testSnapshotFailureDuringRetryKeepsEverything() async {
+        let a = ssh("A")
+        vault.failingDeletes = [password(a.id)]
+        _ = await engine.delete([a], store: store, runtime: runtime)
+        vault.failingDeletes = []
+        store.failSnapshot = true
+        XCTAssertEqual(engine.retryPendingCleanups(store: store).results.map(\.1), [.unverifiable("read")])
+        XCTAssertNotNil(vault.values[password(a.id)])
+        XCTAssertEqual(engine.pendingCleanups.count, 1)
     }
 
     func testAbsentCredentialsAreNotQueued() async {

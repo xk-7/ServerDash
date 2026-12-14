@@ -35,6 +35,27 @@ extension MachineDeletionCoordinator {
 }
 
 enum MachineDeletionCoordination {
+    /// Stable within a process for one persisted entity; a record recreated
+    /// with the same UUID gets a different identifier.
+    static func entityToken(_ id: PersistentIdentifier) -> String {
+        (try? JSONEncoder().encode(id)).map { String(decoding: $0, as: UTF8.self) } ?? String(describing: id)
+    }
+
+    @MainActor
+    static func sshContentToken(_ server: ServerRecord, rules: [PortForwardRuleRecord],
+                                routes: [ConnectionRouteRecord]) -> String {
+        let routeParts = routes.map { "\($0.id.uuidString):\($0.revision.uuidString):\($0.routeJSON)" }.sorted()
+        return ([server.host, String(server.port), server.username, server.authenticationRawValue,
+                 server.privateKeyPath, server.identityID?.uuidString ?? "-"]
+                + rules.map(\.id.uuidString).sorted() + routeParts).joined(separator: "|")
+    }
+
+    @MainActor
+    static func rdpContentToken(_ record: RDPConnectionRecord) -> String {
+        [record.host, String(record.port), record.username, record.domain,
+         record.credentialReference?.uuidString ?? "-"].joined(separator: "|")
+    }
+
     static func rdpRecord(_ id: UUID) -> String { "connection-model.rdp.\(id.uuidString)" }
     static func vncRecord(_ id: UUID) -> String { "connection-model.vnc.\(id.uuidString)" }
     static func serialRecord(_ id: UUID) -> String { "connection-model.serial.\(id.uuidString)" }
@@ -50,7 +71,12 @@ extension MachineDeletionTarget {
         let routes = try context.fetch(FetchDescriptor<ConnectionRouteRecord>()).filter { $0.serverID == id }
         let passphrase = KeychainService.passphraseAccount(for: id)
         var owned: [MachineCredentialItem] = [.keychain(account: id.uuidString), .keychain(account: passphrase)]
-        owned += routes.compactMap { $0.route?.proxy?.secretAccount }.filter { !$0.isEmpty }.map { .keychain(account: $0) }
+        for record in routes {
+            // An unreadable route may own a proxy secret we cannot name; refuse
+            // rather than delete the host and silently orphan that secret.
+            guard let route = record.route else { throw UnreadableRouteError(name: record.name) }
+            if let secret = route.proxy?.secretAccount, !secret.isEmpty { owned.append(.keychain(account: secret)) }
+        }
         return MachineDeletionTarget(
             id: id, kind: .ssh, name: server.displayName,
             portForwardRuleIDs: rules.map(\.id),
@@ -60,26 +86,35 @@ extension MachineDeletionTarget {
                 ConnectionConfigurationCoordination.routeRecords(for: id),
                 id.uuidString,
                 passphrase
-            ] + owned.compactMap { if case .keychain(let account) = $0 { account } else { nil } }
+            ] + owned.compactMap { if case .keychain(let account) = $0 { account } else { nil } },
+            entityToken: MachineDeletionCoordination.entityToken(server.persistentModelID),
+            contentToken: MachineDeletionCoordination.sshContentToken(server, rules: rules, routes: routes)
         )
     }
 
+    @MainActor
     static func rdp(_ record: RDPConnectionRecord) -> MachineDeletionTarget {
         MachineDeletionTarget(
             id: record.id, kind: .rdp, name: record.displayName,
             ownedCredentials: record.credentialReference.map { [.rdp($0)] } ?? [],
-            coordinationKeys: [MachineDeletionCoordination.rdpRecord(record.id)]
+            coordinationKeys: [MachineDeletionCoordination.rdpRecord(record.id)],
+            entityToken: MachineDeletionCoordination.entityToken(record.persistentModelID),
+            contentToken: MachineDeletionCoordination.rdpContentToken(record)
         )
     }
 
+    @MainActor
     static func vnc(_ record: VNCConnectionRecord) -> MachineDeletionTarget {
         MachineDeletionTarget(id: record.id, kind: .vnc, name: record.displayName,
-                              coordinationKeys: [MachineDeletionCoordination.vncRecord(record.id)])
+                              coordinationKeys: [MachineDeletionCoordination.vncRecord(record.id)],
+                              entityToken: MachineDeletionCoordination.entityToken(record.persistentModelID))
     }
 
+    @MainActor
     static func serial(_ record: SerialConnectionRecord) -> MachineDeletionTarget {
         MachineDeletionTarget(id: record.id, kind: .serial, name: record.displayName,
-                              coordinationKeys: [MachineDeletionCoordination.serialRecord(record.id)])
+                              coordinationKeys: [MachineDeletionCoordination.serialRecord(record.id)],
+                              entityToken: MachineDeletionCoordination.entityToken(record.persistentModelID))
     }
 }
 
@@ -87,17 +122,24 @@ extension MachineDeletionTarget {
 /// discarded, so the shared main context never holds pending deletions that
 /// a later, unrelated save could commit, and other editors' unsaved changes
 /// are never rolled back.
+struct UnreadableRouteError: LocalizedError {
+    let name: String
+    var errorDescription: String? { "连接路线“\(name)”无法读取，不能确认凭据是否仍被使用" }
+}
+
 @MainActor
 struct SwiftDataMachineDeletionStore: MachineDeletionStore {
     let container: ModelContainer
     /// Test seam for save failures; production saves the private context.
     var save: (ModelContext) throws -> Void = { try $0.save() }
 
-    func liveCredentialReferences(excluding machineIDs: Set<UUID>) throws -> Set<MachineCredentialItem> {
+    func liveCredentialReferences(excluding machines: Set<MachineKey>) throws -> Set<MachineCredentialItem> {
         let context = ModelContext(container)
+        let excludedSSH = Set(machines.filter { $0.kind == .ssh }.map(\.id))
+        let excludedRDP = Set(machines.filter { $0.kind == .rdp }.map(\.id))
         var references = Set<MachineCredentialItem>()
         func account(_ value: String) { references.insert(.keychain(account: value)) }
-        for server in try context.fetch(FetchDescriptor<ServerRecord>()) where !machineIDs.contains(server.id) {
+        for server in try context.fetch(FetchDescriptor<ServerRecord>()) where !excludedSSH.contains(server.id) {
             account(server.id.uuidString)
             account(KeychainService.passphraseAccount(for: server.id))
             if let identityID = server.identityID { account(identityID.uuidString) }
@@ -110,8 +152,10 @@ struct SwiftDataMachineDeletionStore: MachineDeletionStore {
             account(KeychainService.passphraseAccount(for: key.id))
         }
         for record in try context.fetch(FetchDescriptor<ConnectionRouteRecord>()) {
-            if let serverID = record.serverID, machineIDs.contains(serverID) { continue }
-            guard let route = record.route else { continue }
+            if let serverID = record.serverID, excludedSSH.contains(serverID) { continue }
+            // A route that cannot be decoded may still reference a secret;
+            // an incomplete snapshot must not justify deleting anything.
+            guard let route = record.route else { throw UnreadableRouteError(name: record.name) }
             if let secret = route.proxy?.secretAccount, !secret.isEmpty { account(secret) }
             for hop in route.hops {
                 switch hop.credential {
@@ -125,54 +169,84 @@ struct SwiftDataMachineDeletionStore: MachineDeletionStore {
                 }
             }
         }
-        for record in try context.fetch(FetchDescriptor<RDPConnectionRecord>()) where !machineIDs.contains(record.id) {
+        for record in try context.fetch(FetchDescriptor<RDPConnectionRecord>()) where !excludedRDP.contains(record.id) {
             if let credential = record.credentialReference { references.insert(.rdp(credential)) }
         }
         return references
     }
 
-    func liveMachineIDs() throws -> Set<UUID> {
+    func liveMachineKeys() throws -> Set<MachineKey> {
         let context = ModelContext(container)
-        var ids = Set(try context.fetch(FetchDescriptor<ServerRecord>()).map(\.id))
-        ids.formUnion(try context.fetch(FetchDescriptor<RDPConnectionRecord>()).map(\.id))
-        ids.formUnion(try context.fetch(FetchDescriptor<VNCConnectionRecord>()).map(\.id))
-        ids.formUnion(try context.fetch(FetchDescriptor<SerialConnectionRecord>()).map(\.id))
-        return ids
+        var keys = Set(try context.fetch(FetchDescriptor<ServerRecord>()).map { MachineKey(kind: .ssh, id: $0.id) })
+        keys.formUnion(try context.fetch(FetchDescriptor<RDPConnectionRecord>()).map { MachineKey(kind: .rdp, id: $0.id) })
+        keys.formUnion(try context.fetch(FetchDescriptor<VNCConnectionRecord>()).map { MachineKey(kind: .vnc, id: $0.id) })
+        keys.formUnion(try context.fetch(FetchDescriptor<SerialConnectionRecord>()).map { MachineKey(kind: .serial, id: $0.id) })
+        return keys
+    }
+
+    func verifyUnchanged(_ targets: [MachineDeletionTarget]) throws {
+        _ = try resolve(targets, in: ModelContext(container))
+    }
+
+    /// Re-reads every target from the store and binds it to the confirmed
+    /// entity and content. A missing, recreated or edited record throws.
+    private func resolve(_ targets: [MachineDeletionTarget], in context: ModelContext) throws -> [any PersistentModel] {
+        let servers = try context.fetch(FetchDescriptor<ServerRecord>())
+        let rules = try context.fetch(FetchDescriptor<PortForwardRuleRecord>())
+        let routes = try context.fetch(FetchDescriptor<ConnectionRouteRecord>())
+        let rdp = try context.fetch(FetchDescriptor<RDPConnectionRecord>())
+        let vnc = try context.fetch(FetchDescriptor<VNCConnectionRecord>())
+        let serial = try context.fetch(FetchDescriptor<SerialConnectionRecord>())
+        var resolved: [any PersistentModel] = []
+        for target in targets {
+            let stale = MachineDeletionStaleTargetError(machine: target.key, name: target.name)
+            func same(_ id: PersistentIdentifier) -> Bool {
+                MachineDeletionCoordination.entityToken(id) == target.entityToken
+            }
+            switch target.kind {
+            case .ssh:
+                guard let server = servers.first(where: { $0.id == target.id }), same(server.persistentModelID),
+                      MachineDeletionCoordination.sshContentToken(
+                        server, rules: rules.filter { $0.serverID == target.id },
+                        routes: routes.filter { $0.serverID == target.id }) == target.contentToken
+                else { throw stale }
+                resolved.append(server)
+            case .rdp:
+                guard let record = rdp.first(where: { $0.id == target.id }), same(record.persistentModelID),
+                      MachineDeletionCoordination.rdpContentToken(record) == target.contentToken
+                else { throw stale }
+                resolved.append(record)
+            case .vnc:
+                guard let record = vnc.first(where: { $0.id == target.id }), same(record.persistentModelID)
+                else { throw stale }
+                resolved.append(record)
+            case .serial:
+                guard let record = serial.first(where: { $0.id == target.id }), same(record.persistentModelID)
+                else { throw stale }
+                resolved.append(record)
+            }
+        }
+        return resolved
     }
 
     func commitDeletion(of targets: [MachineDeletionTarget]) throws {
         let writer = ModelContext(container)
         writer.autosaveEnabled = false
-        let byKind = Dictionary(grouping: targets, by: \.kind).mapValues { Set($0.map(\.id)) }
-        if let ids = byKind[.ssh] {
-            for rule in try writer.fetch(FetchDescriptor<PortForwardRuleRecord>()) where ids.contains(rule.serverID) {
+        // Bind again inside the writer: only the confirmed entities are deleted.
+        let records = try resolve(targets, in: writer)
+        let sshIDs = Set(targets.filter { $0.kind == .ssh }.map(\.id))
+        if !sshIDs.isEmpty {
+            for rule in try writer.fetch(FetchDescriptor<PortForwardRuleRecord>()) where sshIDs.contains(rule.serverID) {
                 writer.delete(rule)
             }
             for route in try writer.fetch(FetchDescriptor<ConnectionRouteRecord>()) {
-                if let serverID = route.serverID, ids.contains(serverID) { writer.delete(route) }
+                if let serverID = route.serverID, sshIDs.contains(serverID) { writer.delete(route) }
             }
-            for advanced in try writer.fetch(FetchDescriptor<SSHAdvancedSettingsRecord>()) where ids.contains(advanced.serverID) {
+            for advanced in try writer.fetch(FetchDescriptor<SSHAdvancedSettingsRecord>()) where sshIDs.contains(advanced.serverID) {
                 writer.delete(advanced)
             }
-            for server in try writer.fetch(FetchDescriptor<ServerRecord>()) where ids.contains(server.id) {
-                writer.delete(server)
-            }
         }
-        if let ids = byKind[.rdp] {
-            for record in try writer.fetch(FetchDescriptor<RDPConnectionRecord>()) where ids.contains(record.id) {
-                writer.delete(record)
-            }
-        }
-        if let ids = byKind[.vnc] {
-            for record in try writer.fetch(FetchDescriptor<VNCConnectionRecord>()) where ids.contains(record.id) {
-                writer.delete(record)
-            }
-        }
-        if let ids = byKind[.serial] {
-            for record in try writer.fetch(FetchDescriptor<SerialConnectionRecord>()) where ids.contains(record.id) {
-                writer.delete(record)
-            }
-        }
+        for record in records { writer.delete(record) }
         try save(writer)
     }
 }
@@ -185,6 +259,13 @@ struct AppStateMachineDeletionRuntime: MachineDeletionRuntime {
         try await appState.stopPortForwards(ruleIDs: ruleIDs, serverID: serverID)
     }
 
+    func beginDeletion(of ids: [UUID]) { appState.beginMachineDeletion(ids) }
+    func endDeletion(of ids: [UUID]) { appState.endMachineDeletion(ids) }
+
+    func verifyStopped(ruleIDs: [UUID], serverID: UUID) async throws {
+        try await appState.verifyPortForwardsStopped(ruleIDs: ruleIDs)
+    }
+
     func closeRuntime(for target: MachineDeletionTarget) {
         switch target.kind {
         case .ssh:
@@ -192,7 +273,7 @@ struct AppStateMachineDeletionRuntime: MachineDeletionRuntime {
         case .rdp:
             appState.removeRDP(target.id)
         case .serial:
-            appState.closeWorkspaceTabs(appState.terminalRegistry.workspace.tabs.filter { $0.serverID == target.id })
+            appState.closeWorkspaceTabs(appState.terminalRegistry.workspace.tabs.filter { $0.kind == .serial && $0.serverID == target.id })
         case .vnc:
             break
         }
@@ -208,15 +289,21 @@ struct PendingCredentialCleanupBanner: View {
     @ObservedObject var coordinator: MachineDeletionCoordinator = .shared
     @Environment(\.modelContext) private var context
     @State private var lastRetry: String?
+    /// The × only hides the banner for the current set of pending items; it
+    /// reappears if the set changes and never drops a retry opportunity.
+    @State private var hiddenSnapshot: [PendingCredentialCleanup]?
+    @State private var confirmAbandon = false
+
+    private var isHidden: Bool { hiddenSnapshot == coordinator.pendingCleanups && lastRetry == nil }
 
     var body: some View {
-        if !coordinator.pendingCleanups.isEmpty || lastRetry != nil {
+        if (!coordinator.pendingCleanups.isEmpty || lastRetry != nil) && !isHidden {
             HStack(alignment: .top, spacing: AppleDesign.Spacing.xs) {
                 Image(systemName: coordinator.pendingCleanups.isEmpty ? "checkmark.circle" : "exclamationmark.triangle")
                     .foregroundStyle(coordinator.pendingCleanups.isEmpty ? Color.secondary : Color.orange)
                 VStack(alignment: .leading, spacing: 2) {
                     if !coordinator.pendingCleanups.isEmpty {
-                        Text("主机配置已删除，但 \(coordinator.pendingCleanups.count) 项本机凭据清理失败。")
+                        Text("主机配置已删除，但 \(coordinator.pendingCleanups.count) 项本机凭据清理失败（仅在本次运行期间可重试）。")
                         Text(coordinator.pendingCleanups.map { "\($0.machineName) · \($0.item.label)" }
                             .joined(separator: "、"))
                             .foregroundStyle(.secondary).lineLimit(2).truncationMode(.tail)
@@ -230,18 +317,30 @@ struct PendingCredentialCleanupBanner: View {
                         lastRetry = coordinator.retryPendingCleanups(store: store).summary
                     }
                     .disabled(coordinator.isRetryingCleanup)
-                    .help("仅清理仍无任何主机引用且未被替换的凭据")
+                    .help("仅清理仍无任何主机引用且未被替换的凭据；退出应用后不再可重试")
+                    Button("放弃清理") { confirmAbandon = true }
+                        .disabled(coordinator.isRetryingCleanup)
+                        .help("凭据将保留在钥匙串中，本次运行内也不再提供重试")
                 }
                 Button {
                     lastRetry = nil
-                    coordinator.discardPendingCleanups()
+                    hiddenSnapshot = coordinator.pendingCleanups
                 } label: { Image(systemName: "xmark") }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("关闭凭据清理提示")
-                    .help("不再提示；凭据仍保留在钥匙串中")
+                    .accessibilityLabel("暂时隐藏凭据清理提示")
+                    .help("暂时隐藏；待清理项保留，仍可在本次运行内重试")
             }
             .font(.caption)
             .accessibilityIdentifier("machines.credentialCleanup")
+            .confirmationDialog("放弃凭据清理？", isPresented: $confirmAbandon) {
+                Button("放弃清理", role: .destructive) {
+                    lastRetry = nil
+                    coordinator.discardPendingCleanups()
+                }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("\(coordinator.pendingCleanups.count) 项凭据将继续保留在钥匙串中，且本次运行内不再提供重试。之后只能在“钥匙串访问”中手动删除。")
+            }
         }
     }
 }

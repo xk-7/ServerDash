@@ -9,19 +9,48 @@ import Foundation
 //
 // Order, per batch:
 //   1. Lease every target's coordination keys (rejects editors and duplicates).
-//   2. Stop each SSH host's tunnels. A host whose tunnels do not stop is kept,
-//      untouched, and reported; the rest continue.
-//   3. Fingerprint the credentials each remaining target owns, skipping any
-//      credential a surviving record still references.
-//   4. Commit all remaining record deletions in one isolated save. On failure
-//      nothing is deleted and no credential is touched.
-//   5. Only after a successful save: close runtime state, then delete the
-//      fingerprinted credentials. Failures become visible pending cleanups
-//      that can be retried; a retry never deletes a credential that a live
-//      record references again or whose value has been replaced.
+//   2. Preflight the whole batch: stop each SSH host's tunnels, build a
+//      complete snapshot of surviving references, and fingerprint every
+//      credential the targets own (excluding anything still referenced).
+//      If any step fails for any target, nothing is deleted, no credential
+//      is touched and no runtime is closed; the report names the failing
+//      host and which hosts' tunnels were already stopped.
+//   3. Commit all record deletions in one isolated save. On failure nothing
+//      is deleted and no credential is touched.
+//   4. Only after a successful save: close runtime state, then delete each
+//      credential whose current value still matches its fingerprint. A
+//      credential that cannot be read or verified is never deleted blindly;
+//      it is kept and listed for a retry, which re-verifies ownership and
+//      the fingerprint first.
+//
+// Identity: records of different protocols live in separate tables, so every
+// lease, reference exclusion, staleness check and report entry is keyed by
+// protocol + UUID (MachineKey). A surviving route that cannot be decoded is
+// never treated as "no references": the snapshot fails and the batch is kept.
+//
+// Known boundaries (documented, not defended further):
+//   * Pending cleanups live only in memory for this run. Quitting the app
+//     drops them; the credentials then stay in the Keychain. No persistent
+//     copy of any secret is kept to make retries survive a relaunch.
+//   * The fingerprint/verify/delete sequence for one Keychain item is not
+//     atomic against a different process writing the same item between the
+//     final read and the delete. Within ServerDash every writer holds the same
+//     lease, so this window is reachable only by injected callbacks in tests
+//     or by an external Keychain client.
+//   * The engine does not observe task cancellation; the UI starts it in an
+//     unstructured Task that is never cancelled. Tunnels stopped during a
+//     preflight that later aborts are not restarted; the report names them
+//     and the records are kept.
 
 enum MachineDeletionKind: String, Hashable, Sendable {
     case ssh = "SSH", rdp = "RDP", vnc = "VNC", serial = "SERIAL"
+}
+
+/// Records of different protocols live in separate tables and may share a
+/// UUID, so a machine is always identified by protocol and UUID together.
+struct MachineKey: Hashable, Sendable {
+    let kind: MachineDeletionKind
+    let id: UUID
 }
 
 /// A secret that a machine record owns. Shared identities and imported keys
@@ -54,8 +83,15 @@ struct MachineDeletionTarget: Identifiable, Hashable, Sendable {
     var ownedCredentials: [MachineCredentialItem] = []
     /// Process-local lease keys shared with editors and other deletions.
     var coordinationKeys: [String] = []
+    /// Identity of the persisted entity the user confirmed (not just its UUID),
+    /// and a digest of its credential-relevant content at that moment. The
+    /// store rejects the batch if either differs when it is about to delete.
+    var entityToken = ""
+    var contentToken = ""
 
-    static func leaseKey(for id: UUID) -> String { "machine-deletion.\(id.uuidString)" }
+    var key: MachineKey { MachineKey(kind: kind, id: id) }
+
+    static func leaseKey(for key: MachineKey) -> String { "machine-deletion.\(key.kind.rawValue).\(key.id.uuidString)" }
 }
 
 enum MachineDeletionOutcome: Equatable, Sendable {
@@ -63,8 +99,16 @@ enum MachineDeletionOutcome: Equatable, Sendable {
     case deleted
     /// Record deleted; these credentials still exist and are queued for retry.
     case deletedCleanupPending([MachineCredentialItem])
+    /// Record deleted; these credentials were left in place because their
+    /// value changed after confirmation (another writer owns them now).
+    case deletedCredentialRetained([MachineCredentialItem])
     /// Nothing changed for this machine because its tunnels did not stop.
     case keptTunnelStopFailed(String)
+    /// Its credentials could not be read or references could not be
+    /// verified, so the whole batch was kept.
+    case keptPreflightFailed(String)
+    /// Another machine in the batch failed preflight; nothing was deleted.
+    case keptBatchAborted(tunnelsStopped: Bool)
     /// The database save failed; record and credentials are intact.
     case keptSaveFailed(message: String, tunnelsStopped: Bool)
     /// Another editor, test or deletion holds this machine.
@@ -72,7 +116,7 @@ enum MachineDeletionOutcome: Equatable, Sendable {
 
     var isDeleted: Bool {
         switch self {
-        case .deleted, .deletedCleanupPending: true
+        case .deleted, .deletedCleanupPending, .deletedCredentialRetained: true
         default: false
         }
     }
@@ -86,7 +130,7 @@ struct MachineDeletionReport: Equatable, Sendable {
 
     var entries: [Entry] = []
 
-    var deletedIDs: Set<UUID> { Set(entries.filter { $0.outcome.isDeleted }.map(\.target.id)) }
+    var deletedKeys: Set<MachineKey> { Set(entries.filter { $0.outcome.isDeleted }.map(\.target.key)) }
     var keptCount: Int { entries.filter { !$0.outcome.isDeleted }.count }
     var pendingCredentialCount: Int {
         entries.reduce(0) { total, entry in
@@ -98,11 +142,16 @@ struct MachineDeletionReport: Equatable, Sendable {
 
     /// One-line result for the toolbar feedback.
     var summary: String {
-        let deleted = deletedIDs.count
+        let deleted = deletedKeys.count
         var parts: [String] = []
         if deleted > 0 { parts.append("已删除 \(deleted) 台主机") }
         if keptCount > 0 { parts.append("\(keptCount) 台未删除") }
         if pendingCredentialCount > 0 { parts.append("\(pendingCredentialCount) 项本机凭据待清理") }
+        let retained = entries.reduce(0) { total, entry in
+            if case .deletedCredentialRetained(let items) = entry.outcome { return total + items.count }
+            return total
+        }
+        if retained > 0 { parts.append("\(retained) 项凭据已被更改而保留") }
         return parts.isEmpty ? "未删除任何主机。" : parts.joined(separator: "，") + "。"
     }
 
@@ -115,9 +164,17 @@ struct MachineDeletionReport: Equatable, Sendable {
                 return nil
             case .deletedCleanupPending(let items):
                 let labels = items.map(\.label).joined(separator: "、")
-                return "\(name)：配置已删除，但\(labels)清理失败，可在机器页重试清理。"
+                return "\(name)：配置已删除，但\(labels)清理失败，可在机器页重试清理（仅限本次运行）。"
+            case .deletedCredentialRetained(let items):
+                let labels = items.map(\.label).joined(separator: "、")
+                return "\(name)：配置已删除；\(labels)在删除期间被更改，为避免误删新值已保留在钥匙串中。"
             case .keptTunnelStopFailed(let message):
-                return "\(name)：端口转发未能停止（\(message)），主机及凭据均已保留。"
+                return "\(name)：端口转发未能停止（\(message)），本批次未删除任何主机，凭据均已保留。"
+            case .keptPreflightFailed(let message):
+                return "\(name)：无法确认本机凭据或共享引用（\(message)），本批次未删除任何主机，凭据均已保留。"
+            case .keptBatchAborted(let stopped):
+                return "\(name)：因同批其他主机预检失败而未删除，凭据已保留。"
+                    + (stopped ? "端口转发已停止，可在主机详情中重新启动。" : "")
             case .keptSaveFailed(let message, let stopped):
                 return "\(name)：保存失败（\(message)），主机及凭据均已保留。"
                     + (stopped ? "端口转发已停止，可在主机详情中重新启动。" : "")
@@ -131,11 +188,11 @@ struct MachineDeletionReport: Equatable, Sendable {
 /// A credential that survived its record's deletion and may be retried.
 struct PendingCredentialCleanup: Identifiable, Hashable, Sendable {
     let id: UUID
-    let machineID: UUID
+    let machine: MachineKey
     let machineName: String
     let item: MachineCredentialItem
-    /// SHA-256 of the value seen before the save; nil when it was unreadable.
-    let fingerprint: Data?
+    /// SHA-256 of the value seen before the save.
+    let fingerprint: Data
     var lastError: String
 }
 
@@ -147,6 +204,8 @@ enum CredentialCleanupRetryOutcome: Equatable, Sendable {
     case protectedInUse
     /// The value changed since deletion; the newer secret was left alone.
     case protectedReplaced
+    /// The current value or the references could not be read; nothing deleted.
+    case unverifiable(String)
     case failed(String)
 }
 
@@ -164,9 +223,15 @@ struct CredentialCleanupRetryReport: Equatable, Sendable {
         var parts: [String] = []
         if cleaned > 0 { parts.append("已清理 \(cleaned) 项凭据") }
         if kept > 0 { parts.append("\(kept) 项已被重新使用或替换，已保留") }
-        if failed > 0 { parts.append("\(failed) 项仍清理失败") }
+        if failed > 0 { parts.append("\(failed) 项仍未清理（失败或无法核验，凭据保留）") }
         return parts.isEmpty ? "没有待清理的凭据。" : parts.joined(separator: "，") + "。"
     }
+}
+
+struct MachineDeletionStaleTargetError: LocalizedError, Equatable, Sendable {
+    let machine: MachineKey
+    let name: String
+    var errorDescription: String? { "“\(name)”在确认删除后已被删除、重建或修改，请刷新后重新选择" }
 }
 
 /// Database side: reads references and commits record deletions atomically.
@@ -174,9 +239,12 @@ struct CredentialCleanupRetryReport: Equatable, Sendable {
 protocol MachineDeletionStore {
     /// Every credential referenced by a live record outside `excluding`,
     /// including shared identities, keys, routes, hops and RDP records.
-    func liveCredentialReferences(excluding machineIDs: Set<UUID>) throws -> Set<MachineCredentialItem>
-    /// Identifiers of every live machine record.
-    func liveMachineIDs() throws -> Set<UUID>
+    func liveCredentialReferences(excluding machines: Set<MachineKey>) throws -> Set<MachineCredentialItem>
+    /// Protocol and identifier of every live machine record.
+    func liveMachineKeys() throws -> Set<MachineKey>
+    /// Throws when a target's record is gone, was recreated under the same
+    /// UUID, or its credential-relevant content changed since confirmation.
+    func verifyUnchanged(_ targets: [MachineDeletionTarget]) throws
     /// Deletes the targets and their dependent rows in one save. Must leave
     /// no pending change behind when it throws.
     func commitDeletion(of targets: [MachineDeletionTarget]) throws
@@ -186,6 +254,11 @@ protocol MachineDeletionStore {
 @MainActor
 protocol MachineDeletionRuntime {
     func stopPortForwards(ruleIDs: [UUID], serverID: UUID) async throws
+    /// Marks machines as being deleted so late tunnel starts are refused.
+    func beginDeletion(of ids: [UUID])
+    func endDeletion(of ids: [UUID])
+    /// Re-checks, right before commit, that no tunnel of the target runs.
+    func verifyStopped(ruleIDs: [UUID], serverID: UUID) async throws
     /// Called only after the deletion has been saved.
     func closeRuntime(for target: MachineDeletionTarget)
 }
@@ -225,90 +298,142 @@ final class MachineDeletionCoordinator: ObservableObject {
         store: any MachineDeletionStore,
         runtime: any MachineDeletionRuntime
     ) async -> MachineDeletionReport {
-        var seen = Set<UUID>()
-        let targets = requested.filter { seen.insert($0.id).inserted }
+        var seen = Set<MachineKey>()
+        let targets = requested.filter { seen.insert($0.key).inserted }
         guard !targets.isEmpty else { return MachineDeletionReport() }
 
         let release: () -> Void
         do {
-            release = try leasing.acquire(targets.flatMap { $0.coordinationKeys + [MachineDeletionTarget.leaseKey(for: $0.id)] })
+            release = try leasing.acquire(targets.flatMap { $0.coordinationKeys + [MachineDeletionTarget.leaseKey(for: $0.key)] })
         } catch {
             return MachineDeletionReport(entries: targets.map {
                 .init(target: $0, outcome: .rejectedBusy(error.localizedDescription))
             })
         }
         defer { release() }
+        // Only SSH hosts own tunnels; marks are per SSH host.
+        let ids = targets.filter { $0.kind == .ssh }.map(\.id)
+        runtime.beginDeletion(of: ids)
+        defer { runtime.endDeletion(of: ids) }
 
-        var outcomes: [UUID: MachineDeletionOutcome] = [:]
-        var ready: [MachineDeletionTarget] = []
-        for target in targets {
-            if target.kind == .ssh {
-                do {
-                    try await runtime.stopPortForwards(ruleIDs: target.portForwardRuleIDs, serverID: target.id)
-                } catch {
-                    outcomes[target.id] = .keptTunnelStopFailed(error.localizedDescription)
-                    continue
-                }
+        // Preflight 1: tunnels. Any failure aborts the whole batch.
+        var stoppedTunnels = Set<MachineKey>()
+        for target in targets where target.kind == .ssh {
+            do {
+                try await runtime.stopPortForwards(ruleIDs: target.portForwardRuleIDs, serverID: target.id)
+                if !target.portForwardRuleIDs.isEmpty { stoppedTunnels.insert(target.key) }
+            } catch {
+                return Self.aborted(targets, failing: target.key,
+                                    outcome: .keptTunnelStopFailed(error.localizedDescription), stopped: stoppedTunnels)
             }
-            ready.append(target)
         }
 
-        var planned: [PendingCredentialCleanup] = []
-        if !ready.isEmpty {
+        // Every host's tunnels are re-read after the last stop finished: a
+        // start that was already authorizing cannot slip in between.
+        for target in targets where target.kind == .ssh {
             do {
-                let live = try store.liveCredentialReferences(excluding: Set(ready.map(\.id)))
-                var claimed = Set<MachineCredentialItem>()
-                for target in ready {
-                    for item in target.ownedCredentials where !live.contains(item) && claimed.insert(item).inserted {
-                        let fingerprint: Data?
-                        do {
-                            guard let value = try vault.value(of: item) else { continue }
-                            fingerprint = Self.fingerprint(value)
-                        } catch {
-                            fingerprint = nil
-                        }
-                        planned.append(PendingCredentialCleanup(
-                            id: UUID(), machineID: target.id, machineName: target.name,
-                            item: item, fingerprint: fingerprint, lastError: ""
-                        ))
+                try await runtime.verifyStopped(ruleIDs: target.portForwardRuleIDs, serverID: target.id)
+            } catch {
+                return Self.aborted(targets, failing: target.key,
+                                    outcome: .keptTunnelStopFailed(error.localizedDescription), stopped: stoppedTunnels)
+            }
+        }
+        // No suspension point follows: verification, fingerprints and the
+        // commit run in one main-actor turn.
+
+        // Preflight 2: the records are still the confirmed ones (tunnel stops
+        // can wait; an editor or a re-import may have run meanwhile).
+        do {
+            try store.verifyUnchanged(targets)
+        } catch let error as MachineDeletionStaleTargetError {
+            return Self.aborted(targets, failing: error.machine,
+                                outcome: .keptPreflightFailed(error.localizedDescription), stopped: stoppedTunnels)
+        } catch {
+            return Self.aborted(targets, failing: targets[0].key,
+                                outcome: .keptPreflightFailed(error.localizedDescription), stopped: stoppedTunnels)
+        }
+
+        // Preflight 3: a complete reference snapshot and a fingerprint for
+        // every credential to clean. An unreadable credential is never
+        // deleted blindly, so it also aborts the batch.
+        var planned: [PendingCredentialCleanup] = []
+        let live: Set<MachineCredentialItem>
+        do {
+            live = try store.liveCredentialReferences(excluding: Set(targets.map(\.key)))
+        } catch {
+            return Self.aborted(targets, failing: targets[0].key,
+                                outcome: .keptPreflightFailed(error.localizedDescription), stopped: stoppedTunnels)
+        }
+        var claimed = Set<MachineCredentialItem>()
+        for target in targets {
+            for item in target.ownedCredentials where !live.contains(item) && claimed.insert(item).inserted {
+                do {
+                    guard let value = try vault.value(of: item) else { continue }
+                    planned.append(PendingCredentialCleanup(
+                        id: UUID(), machine: target.key, machineName: target.name,
+                        item: item, fingerprint: Self.fingerprint(value), lastError: ""
+                    ))
+                } catch {
+                    return Self.aborted(targets, failing: target.key,
+                                        outcome: .keptPreflightFailed("\(item.label)：\(error.localizedDescription)"),
+                                        stopped: stoppedTunnels)
+                }
+            }
+        }
+
+        do {
+            try store.commitDeletion(of: targets)
+        } catch {
+            return MachineDeletionReport(entries: targets.map {
+                .init(target: $0, outcome: .keptSaveFailed(message: error.localizedDescription,
+                                                           tunnelsStopped: stoppedTunnels.contains($0.key)))
+            })
+        }
+
+        for target in targets { runtime.closeRuntime(for: target) }
+
+        var leftovers: [MachineKey: [MachineCredentialItem]] = [:]
+        var retained: [MachineKey: [MachineCredentialItem]] = [:]
+        for cleanup in planned {
+            var failure: String?
+            do {
+                if let current = try vault.value(of: cleanup.item) {
+                    if Self.fingerprint(current) == cleanup.fingerprint {
+                        try vault.delete(cleanup.item)
+                    } else {
+                        // A different value was written meanwhile: keep the newer secret.
+                        retained[cleanup.machine, default: []].append(cleanup.item)
                     }
                 }
-                try store.commitDeletion(of: ready)
             } catch {
-                for target in ready {
-                    outcomes[target.id] = .keptSaveFailed(
-                        message: error.localizedDescription,
-                        tunnelsStopped: target.kind == .ssh && !target.portForwardRuleIDs.isEmpty
-                    )
-                }
-                ready = []
-                planned = []
+                failure = error.localizedDescription
             }
-        }
-
-        for target in ready { runtime.closeRuntime(for: target) }
-
-        var leftovers: [UUID: [MachineCredentialItem]] = [:]
-        for cleanup in planned {
-            do {
-                if let fingerprint = cleanup.fingerprint,
-                   let current = try vault.value(of: cleanup.item),
-                   Self.fingerprint(current) != fingerprint {
-                    continue // replaced while deleting: keep the newer secret
-                }
-                try vault.delete(cleanup.item)
-            } catch {
+            if let failure {
                 var failed = cleanup
-                failed.lastError = error.localizedDescription
+                failed.lastError = failure
                 pendingCleanups.removeAll { $0.item == cleanup.item }
                 pendingCleanups.append(failed)
-                leftovers[cleanup.machineID, default: []].append(cleanup.item)
+                leftovers[cleanup.machine, default: []].append(cleanup.item)
             }
         }
-        for target in ready {
-            outcomes[target.id] = leftovers[target.id].map { .deletedCleanupPending($0) } ?? .deleted
-        }
-        return MachineDeletionReport(entries: targets.map { .init(target: $0, outcome: outcomes[$0.id]!) })
+        return MachineDeletionReport(entries: targets.map { target in
+            let outcome: MachineDeletionOutcome
+            if let pending = leftovers[target.key] { outcome = .deletedCleanupPending(pending) }
+            else if let kept = retained[target.key] { outcome = .deletedCredentialRetained(kept) }
+            else { outcome = .deleted }
+            return .init(target: target, outcome: outcome)
+        })
+    }
+
+    private static func aborted(
+        _ targets: [MachineDeletionTarget],
+        failing: MachineKey,
+        outcome: MachineDeletionOutcome,
+        stopped: Set<MachineKey>
+    ) -> MachineDeletionReport {
+        MachineDeletionReport(entries: targets.map {
+            .init(target: $0, outcome: $0.key == failing ? outcome : .keptBatchAborted(tunnelsStopped: stopped.contains($0.key)))
+        })
     }
 
     /// Retries queued cleanups. Each item is re-validated against live
@@ -321,7 +446,7 @@ final class MachineDeletionCoordinator: ObservableObject {
         let release: () -> Void
         do {
             release = try leasing.acquire(batch.flatMap { cleanup -> [String] in
-                var keys = [MachineDeletionTarget.leaseKey(for: cleanup.machineID)]
+                var keys = [MachineDeletionTarget.leaseKey(for: cleanup.machine)]
                 if case .keychain(let account) = cleanup.item { keys.append(account) }
                 return keys
             })
@@ -331,34 +456,47 @@ final class MachineDeletionCoordinator: ObservableObject {
         defer { release() }
 
         let live: Set<MachineCredentialItem>
-        let liveIDs: Set<UUID>
+        let liveKeys: Set<MachineKey>
         do {
             live = try store.liveCredentialReferences(excluding: [])
-            liveIDs = try store.liveMachineIDs()
+            liveKeys = try store.liveMachineKeys()
         } catch {
-            return CredentialCleanupRetryReport(results: batch.map { ($0, .failed(error.localizedDescription)) })
+            // An incomplete snapshot cannot prove a credential is unused.
+            return CredentialCleanupRetryReport(results: batch.map { ($0, .unverifiable(error.localizedDescription)) })
         }
 
         var report = CredentialCleanupRetryReport()
         var remaining: [PendingCredentialCleanup] = []
         for cleanup in batch {
             let outcome: CredentialCleanupRetryOutcome
-            if live.contains(cleanup.item) || liveIDs.contains(cleanup.machineID) {
+            if live.contains(cleanup.item) || liveKeys.contains(cleanup.machine) {
                 outcome = .protectedInUse
             } else {
+                let current: String?
                 do {
-                    if let current = try vault.value(of: cleanup.item) {
-                        if let fingerprint = cleanup.fingerprint, Self.fingerprint(current) != fingerprint {
-                            outcome = .protectedReplaced
-                        } else {
+                    current = try vault.value(of: cleanup.item)
+                } catch {
+                    current = nil
+                    outcome = .unverifiable(error.localizedDescription)
+                    report.results.append((cleanup, outcome))
+                    var kept = cleanup
+                    kept.lastError = error.localizedDescription
+                    remaining.append(kept)
+                    continue
+                }
+                if let current {
+                    if Self.fingerprint(current) != cleanup.fingerprint {
+                        outcome = .protectedReplaced
+                    } else {
+                        do {
                             try vault.delete(cleanup.item)
                             outcome = .cleaned
+                        } catch {
+                            outcome = .failed(error.localizedDescription)
                         }
-                    } else {
-                        outcome = .alreadyAbsent
                     }
-                } catch {
-                    outcome = .failed(error.localizedDescription)
+                } else {
+                    outcome = .alreadyAbsent
                 }
             }
             if case .failed(let message) = outcome {

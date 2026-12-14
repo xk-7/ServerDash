@@ -56,7 +56,27 @@ final class MachineDeletionStoreTests: XCTestCase {
         XCTAssertEqual(try main.fetch(FetchDescriptor<ConnectionRouteRecord>()).map(\.serverID), [kept.id])
         XCTAssertTrue(try main.fetch(FetchDescriptor<RDPConnectionRecord>()).isEmpty)
         XCTAssertTrue(try main.fetch(FetchDescriptor<VNCConnectionRecord>()).isEmpty)
-        XCTAssertEqual(try store.liveMachineIDs(), [kept.id])
+        XCTAssertEqual(try store.liveMachineKeys(), [MachineKey(kind: .ssh, id: kept.id)])
+    }
+
+    func testExcludingAnRDPRecordDoesNotHideAnSSHHostWithTheSameUUID() throws {
+        let (container, main) = try fixture()
+        let shared = UUID()
+        let host = ServerRecord(name: "Host", host: "192.0.2.13", username: "fixture")
+        host.id = shared
+        main.insert(host)
+        let proxy = NetworkProxy(kind: .socks5, host: "192.0.2.31", port: 1080, username: "p", secretAccount: "proxy.host")
+        main.insert(try ConnectionRouteRecord(route: ConnectionRoute(name: "host", proxy: proxy), serverID: shared))
+        let rdp = try RDPConnectionRecord(name: "Desk", host: "192.0.2.14", username: "fixture")
+        rdp.id = shared
+        main.insert(rdp)
+        try main.save()
+
+        let store = SwiftDataMachineDeletionStore(container: container)
+        let live = try store.liveCredentialReferences(excluding: [MachineKey(kind: .rdp, id: shared)])
+        XCTAssertTrue(live.contains(.keychain(account: "proxy.host")), "the SSH host with the same UUID survives")
+        try store.commitDeletion(of: [.rdp(rdp)])
+        XCTAssertEqual(try store.liveMachineKeys(), [MachineKey(kind: .ssh, id: shared)])
     }
 
     func testOwnedCredentialsExcludeSharedIdentityAndLiveReferencesIncludeRoutesHopsAndRDP() throws {
@@ -83,11 +103,55 @@ final class MachineDeletionStoreTests: XCTestCase {
         XCTAssertTrue(target.ownedCredentials.contains(.keychain(account: "proxy.shared")))
 
         let live = try SwiftDataMachineDeletionStore(container: container)
-            .liveCredentialReferences(excluding: [doomed.id])
+            .liveCredentialReferences(excluding: [MachineKey(kind: .ssh, id: doomed.id)])
         XCTAssertTrue(live.contains(.keychain(account: "proxy.shared")), "proxy reused by a surviving route")
         XCTAssertTrue(live.contains(.keychain(account: doomed.id.uuidString)), "hop still uses this account")
         XCTAssertTrue(live.contains(.rdp(sharedRDP)))
         XCTAssertTrue(live.contains(.keychain(account: identity.id.uuidString)))
         XCTAssertFalse(live.contains(.keychain(account: KeychainService.passphraseAccount(for: doomed.id))))
+    }
+    func testRecreatedRecordWithTheSameUUIDIsNotDeleted() throws {
+        let (container, main) = try fixture()
+        let original = ServerRecord(name: "A", host: "192.0.2.10", username: "fixture")
+        main.insert(original)
+        try main.save()
+        let target = try MachineDeletionTarget.ssh(original, context: main)
+        let id = original.id
+        main.delete(original)
+        try main.save()
+        main.insert(ServerRecord(id: id, name: "A rebuilt", host: "192.0.2.10", username: "fixture"))
+        try main.save()
+
+        let store = SwiftDataMachineDeletionStore(container: container)
+        XCTAssertThrowsError(try store.verifyUnchanged([target]))
+        XCTAssertThrowsError(try store.commitDeletion(of: [target]))
+        XCTAssertEqual(try ModelContext(container).fetch(FetchDescriptor<ServerRecord>()).map(\.name), ["A rebuilt"])
+    }
+
+    func testEditedRDPPasswordAfterConfirmationIsNotDeleted() throws {
+        let (container, main) = try fixture()
+        let record = try RDPConnectionRecord(name: "R", host: "192.0.2.12", username: "fixture")
+        record.credentialReference = UUID()
+        main.insert(record)
+        try main.save()
+        let target = MachineDeletionTarget.rdp(record)
+        record.credentialReference = UUID() // another window re-keyed the password
+        try main.save()
+
+        let store = SwiftDataMachineDeletionStore(container: container)
+        XCTAssertThrowsError(try store.verifyUnchanged([target]))
+        XCTAssertEqual(try ModelContext(container).fetch(FetchDescriptor<RDPConnectionRecord>()).count, 1)
+    }
+
+    func testUnreadableSurvivingRouteFailsTheReferenceSnapshot() throws {
+        let (container, main) = try fixture()
+        let kept = ServerRecord(name: "Kept", host: "192.0.2.11", username: "fixture")
+        main.insert(kept)
+        let route = try ConnectionRouteRecord(route: ConnectionRoute(name: "broken"), serverID: kept.id)
+        route.routeJSON = "{not json"
+        main.insert(route)
+        try main.save()
+        XCTAssertThrowsError(try SwiftDataMachineDeletionStore(container: container)
+            .liveCredentialReferences(excluding: []))
     }
 }

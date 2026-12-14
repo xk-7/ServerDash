@@ -928,8 +928,9 @@ struct MachineManagementView: View {
             defer { isDeleting = false }
             let report = await MachineDeletionCoordinator.shared.delete(targets, store: store, runtime: runtime)
             // Deselect only machines that are really gone; kept ones stay selected.
-            let deletedIDs = report.deletedIDs
-            selection.subtract(victims.filter { deletedIDs.contains($0.uuid) }.map(\.id))
+            // Protocol and UUID together identify a machine (tables may share UUIDs).
+            let deletedKeys = report.deletedKeys
+            selection.subtract(zip(victims, targets).filter { deletedKeys.contains($0.1.key) }.map(\.0.id))
             self.deleteRequest = nil
             operationFeedback = report.summary
             if !report.isCompleteSuccess, !report.details.isEmpty { deletionDetails = report.details }

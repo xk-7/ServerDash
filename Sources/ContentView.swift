@@ -463,7 +463,7 @@ struct ContentView: View {
             store: SwiftDataMachineDeletionStore(container: modelContext.container),
             runtime: AppStateMachineDeletionRuntime(appState: appState)
         )
-        if report.deletedIDs.contains(serverID) {
+        if report.deletedKeys.contains(MachineKey(kind: .ssh, id: serverID)) {
             if route.serverID == serverID {
                 route = route.returningToOrigin
             }

@@ -698,6 +698,16 @@ struct ServerEditorView: View {
         try advanced.validate()
         let record: ServerRecord
         if let server {
+            // Editing must update the entity this form was opened for. If it
+            // was deleted (or recreated under the same UUID) elsewhere, throw
+            // before any write; the surrounding Keychain transaction then
+            // restores the credentials it changed.
+            let serverID = server.id
+            let persisted = try ModelContext(modelContext.container)
+                .fetch(FetchDescriptor<ServerRecord>(predicate: #Predicate { $0.id == serverID })).first
+            guard let persisted, persisted.persistentModelID == server.persistentModelID else {
+                throw ServerEditorStaleError()
+            }
             record = server
             record.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
             record.host = host.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -785,5 +795,11 @@ private enum ValidationError: LocalizedError {
 
     var errorDescription: String? {
         "使用密码认证时必须提供密码。"
+    }
+}
+
+struct ServerEditorStaleError: LocalizedError {
+    var errorDescription: String? {
+        "此主机已在其他位置删除或重建，未保存任何更改，也未写入凭据。请关闭编辑器后重新打开。"
     }
 }

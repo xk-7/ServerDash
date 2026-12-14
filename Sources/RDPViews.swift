@@ -188,6 +188,16 @@ struct RDPEditorView: View {
     }
     private func save(intent: ConnectionEditorCommitIntent) {
         var newCredential: UUID?
+        // Same lease a deletion of this machine holds for its whole run.
+        let releaseLease: () -> Void
+        do {
+            releaseLease = try KeychainMutationTransaction.acquireExclusiveLease(
+                [MachineDeletionCoordination.rdpRecord(record?.id ?? UUID())])
+        } catch {
+            self.error = "此 RDP 机器正在删除或保存，请稍后重试。"
+            return
+        }
+        defer { releaseLease() }
         do {
             guard let portNumber = Int(port), port.allSatisfy(\.isNumber) else { throw RDPValidationError.invalidPort }
             let candidate = try RDPConnectionRecord(id: record?.id ?? UUID(), name: name.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -204,6 +214,14 @@ struct RDPEditorView: View {
             let writer = ModelContext(context.container)
             let id = candidate.id
             let existing = try writer.fetch(FetchDescriptor<RDPConnectionRecord>(predicate: #Predicate { $0.id == id })).first
+            if let record {
+                // Editing must update the very entity this form was opened for.
+                // A deleted, recreated or concurrently re-keyed record is stale.
+                guard let existing, existing.persistentModelID == record.persistentModelID,
+                      existing.credentialReference == oldCredential else {
+                    throw RDPStaleEditorError()
+                }
+            }
             let saved = existing ?? candidate
             if existing == nil { writer.insert(saved) }
             saved.name = candidate.name; saved.host = candidate.host; saved.port = candidate.port
@@ -227,6 +245,12 @@ struct RDPEditorView: View {
             if let newCredential { try? RDPCredentials.delete(newCredential) }
             self.error = error.localizedDescription
         }
+    }
+}
+
+struct RDPStaleEditorError: LocalizedError {
+    var errorDescription: String? {
+        "此 RDP 机器已在其他位置删除、重建或修改了密码，未保存任何更改。请关闭编辑器后重新打开。"
     }
 }
 
@@ -279,7 +303,7 @@ struct RDPMachineDetail: View {
                     let runtime = AppStateMachineDeletionRuntime(appState: appState)
                     Task {
                         let report = await MachineDeletionCoordinator.shared.delete([target], store: store, runtime: runtime)
-                        if report.deletedIDs.contains(target.id) {
+                        if report.deletedKeys.contains(target.key) {
                             onBack()
                         } else {
                             self.error = report.details

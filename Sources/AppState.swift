@@ -2200,12 +2200,44 @@ final class AppState: ObservableObject {
         return route
     }
 
+    /// Machines whose deletion is in progress, and a per-machine generation
+    /// that advances whenever a deletion starts, so an authorization that
+    /// was already waiting cannot start a tunnel for a host being deleted.
+    private var machinesBeingDeleted: Set<UUID> = []
+    private var machineDeletionGenerations: [UUID: UInt64] = [:]
+
+    func beginMachineDeletion(_ ids: [UUID]) {
+        for id in ids {
+            machinesBeingDeleted.insert(id)
+            machineDeletionGenerations[id, default: 0] &+= 1
+        }
+    }
+
+    func endMachineDeletion(_ ids: [UUID]) {
+        machinesBeingDeleted.subtract(ids)
+    }
+
+    /// Re-reads the supervisor right before a deletion commits.
+    func verifyPortForwardsStopped(ruleIDs: [UUID]) async throws {
+        for ruleID in ruleIDs {
+            if let snapshot = await portForwardSupervisor.snapshot(ruleID: ruleID), snapshot.state != .stopped {
+                throw ConnectionRouteError.tunnelStopTimedOut
+            }
+        }
+    }
+
     func startPortForward(
         rule: PortForwardRule,
         server: ServerRecord,
         exposureConfirmed: Bool = false,
         remoteForwardConfirmed: Bool = false
     ) async throws {
+        let serverID = server.id
+        guard !machinesBeingDeleted.contains(serverID) else { throw PortForwardDeletionInProgressError() }
+        let deletionGeneration = machineDeletionGenerations[serverID]
+        func deletionStarted() -> Bool {
+            machinesBeingDeleted.contains(serverID) || machineDeletionGenerations[serverID] != deletionGeneration
+        }
         let config = connectionConfig(for: server)
         eventLog.append(
             serverID: server.id,
@@ -2214,12 +2246,20 @@ final class AppState: ObservableObject {
         )
         do {
             try await authorizeConnection(config, source: .tunnel)
+            // A deletion that began while authorization waited wins.
+            guard !deletionStarted() else { throw PortForwardDeletionInProgressError() }
             let snapshot = try await portForwardSupervisor.start(
                 rule: rule,
                 config: config,
                 exposureConfirmed: exposureConfirmed,
                 remoteForwardConfirmed: remoteForwardConfirmed
             )
+            if deletionStarted() {
+                if let stopped = try? await portForwardSupervisor.stop(ruleID: rule.id) {
+                    portForwardSnapshots[rule.id] = stopped
+                }
+                throw PortForwardDeletionInProgressError()
+            }
             portForwardSnapshots[rule.id] = snapshot
             eventLog.append(
                 serverID: server.id,
@@ -2464,4 +2504,8 @@ final class AppState: ObservableObject {
             message: "监控历史持久化失败（MON_HISTORY_STORE）"
         )
     }
+}
+
+struct PortForwardDeletionInProgressError: LocalizedError {
+    var errorDescription: String? { "该主机正在删除，未启动端口转发。" }
 }
