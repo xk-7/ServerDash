@@ -58,15 +58,34 @@ enum MachineOrganization {
 
     /// Adds catalog entries to the caller's transaction without committing it.
     @MainActor static func include(names: [String], tags: [String], context: ModelContext) throws {
+        let additions = try prepareInclusions(names: names, tags: tags, context: context)
+        additions.insert(into: context)
+    }
+
+    struct PreparedInclusions {
+        let groups: [MachineGroupRecord]
+        let tags: [MachineTagRecord]
+
+        @MainActor func insert(into context: ModelContext) {
+            groups.forEach { context.insert($0) }
+            tags.forEach { context.insert($0) }
+        }
+
+        @MainActor func remove(from context: ModelContext) {
+            groups.forEach { context.delete($0) }
+            tags.forEach { context.delete($0) }
+        }
+    }
+
+    @MainActor static func prepareInclusions(names: [String], tags: [String], context: ModelContext) throws -> PreparedInclusions {
         let groups = try context.fetch(FetchDescriptor<MachineGroupRecord>())
+        let existingTags = try context.fetch(FetchDescriptor<MachineTagRecord>())
         let known = Set(groups.map(\.name))
-        for name in Set(names.map(cleanName)).subtracting(known) where !name.isEmpty {
-            context.insert(MachineGroupRecord(name: name))
-        }
-        let knownTags = Set(try context.fetch(FetchDescriptor<MachineTagRecord>()).map(\.name))
-        for tag in Set(tags.map(cleanName)).subtracting(knownTags) where !tag.isEmpty {
-            context.insert(MachineTagRecord(name: tag))
-        }
+        let knownTags = Set(existingTags.map(\.name))
+        return PreparedInclusions(
+            groups: Set(names.map(cleanName)).subtracting(known).filter { !$0.isEmpty }.sorted().map { MachineGroupRecord(name: $0) },
+            tags: Set(tags.map(cleanName)).subtracting(knownTags).filter { !$0.isEmpty }.sorted().map { MachineTagRecord(name: $0) }
+        )
     }
 
     @MainActor static func reconcile(names: [String], tags: [String], context: ModelContext) throws {

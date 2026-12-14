@@ -65,6 +65,7 @@ Mixed-protocol host configuration files can also be exported/imported locally wi
 - Docker version, container states, images, and runtime details.
 - Reorderable and hideable monitoring cards with automatic capability-based visibility.
 - Shared dashboard/machine search, group/tag/monitoring filters, and name/group/creation-date sorting on all three platforms. Space-separated terms match across names, addresses, usernames, tags, and notes without changing monitoring scope. Retry failed monitoring from the Mac toolbar (`⌘⇧R`).
+- On Mac, `⌘F` focuses dashboard or machine search, preserving input and focus across window resizing. Multi-selected SSH hosts can enable or pause automatic monitoring together; pausing retains snapshots, history, and sessions, and still allows a single manual refresh.
 - Capability probing, SSH latency, last-success timestamps, data age, and stale-data indicators.
 - The Mac monitoring coordinator provides per-server deduplication, priority scheduling, capped retry backoff, low-power behavior, and configurable 1–60 second refresh intervals or manual mode.
 - Independent per-server runtime state, incremental fleet summaries, explicit first-snapshot waiting UI, and preservation of the last successful data after a collection failure.
@@ -149,6 +150,7 @@ Export flow:
 - Upload and download files and folders.
 - Create files/folders, rename, move, and recursively delete items.
 - Byte progress, speed, remaining time, cancellation, and retry support.
+- Mac retains the latest failed batch for an explicit retry to its original target, with a fresh conflict check. When per-item results are known, only unfinished items are retried; only when the results cannot be determined does it offer to retransmit the whole batch and ask you to check the target, since some items may already have completed (rename can create copies; skip checks target existence). Downloads whose remote source changed, and replacements whose outcome is unknown, are not retried: refresh and choose again. Retry state is in memory only and clears on cancellation, success, or a new batch; transfers do not resume from a byte offset.
 - Conflict handling for overwrite, skip, or automatic rename.
 - Supports Chinese characters, spaces, special-character paths, and per-server default directories.
 - iPhone uses a compact list and iPad an adaptive grid. System file import/export provides local-file access without persisting external security-scoped paths.
@@ -206,7 +208,9 @@ The project uses local `Vendor/SwiftTerm`, `Vendor/Citadel`, `Vendor/swift-nio-s
 
 ## Development Status
 
-Version 1.0.5 (build 10) refines native macOS layout, stable group/tag filters, SFTP selection and scroll retention, editor search/undo, and local Shell validation. Batched startup queries, incremental history maintenance and cached browser/search/highlight work reduce repeated computation while preserving monitoring cadence and connection lifecycles. Swift 5.9, complete strict-concurrency checking, SwiftData V5 and mobile features are unchanged; RDP remains in development. See the [1.0.5 release notes](Docs/RELEASE_NOTES_1.0.5.md), [scoped performance results](Docs/MAC_PERFORMANCE_QA.md), and [macOS workbench acceptance record](Docs/WORKBENCH_UI_QA.md).
+Version 1.0.6 (build 11) is a stability update to 1.0.5: deleting machines keeps every credential until the database deletion is saved and refuses targets that changed after confirmation; editors reject stale forms; SFTP transfers verify each item, never overwrite files created during a download, and retry only unfinished items after a verified partial result. See the [1.0.6 release notes](Docs/RELEASE_NOTES_1.0.6.md). Until a v1.0.6 release is published, the latest downloadable build is 1.0.5 (below).
+
+Version 1.0.5 (build 10) refined native macOS layout, stable group/tag filters, SFTP selection and scroll retention, editor search/undo, and local Shell validation. Batched startup queries, incremental history maintenance and cached browser/search/highlight work reduce repeated computation while preserving monitoring cadence and connection lifecycles. Swift 5.9, complete strict-concurrency checking, SwiftData V5 and mobile features are unchanged; RDP remains in development. See the [1.0.5 release notes](Docs/RELEASE_NOTES_1.0.5.md), [scoped performance results](Docs/MAC_PERFORMANCE_QA.md), and [macOS workbench acceptance record](Docs/WORKBENCH_UI_QA.md).
 
 The universal `ServerDashMobile` target builds for iPhone and iPad Simulator. Its focused suite currently contains 65 tests, including 41 shared session-migration cases for format mapping, malformed-input handling, duplicate detection, skipped-session reporting, ZIP traversal/symlink hardening, secret omission, Keychain authorization, cancellation, and rollback; the remaining tests cover connection contracts, local Citadel password/key/PTY integration, actionable authentication-error mapping, host trust and cancellation, monitoring concurrency/backoff, background recovery/deletion cleanup, metadata search, fleet summaries, card rendering, platform capability gating, and secret redaction. The vendored NIOSSH suite adds two malformed-ECDSA-signature regression tests. Physical-device SSH/SFTP and accessibility checks remain explicitly unexecuted; see the [mobile device checklist](Docs/MOBILE_DEVICE_TEST_CHECKLIST.md).
 
@@ -321,10 +325,10 @@ branch, and legacy-worktree overrides are listed by the
 Build the macOS, iPhone Simulator, and iPad Simulator GitHub Release artifacts, plus an unsigned iOS Device Release compile check:
 
 ```bash
-./Scripts/build-release-artifacts.sh 1.0.5
+./Scripts/build-release-artifacts.sh 1.0.6
 ```
 
-Artifacts and SHA-256 checksums are written to `dist/v1.0.5/`. See the [Simulator installation guide](Docs/SIMULATOR_INSTALL.md) for the mobile ZIP files and the [1.0.5 release notes](Docs/RELEASE_NOTES_1.0.5.md) for the changes and verification scope.
+Artifacts and SHA-256 checksums are written to `dist/v1.0.6/`. See the [Simulator installation guide](Docs/SIMULATOR_INSTALL.md) for the mobile ZIP files and the [1.0.6 release notes](Docs/RELEASE_NOTES_1.0.6.md) for the changes and verification scope.
 
 ## Project Layout
 

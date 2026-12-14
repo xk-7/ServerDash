@@ -38,6 +38,55 @@ struct SSHConnectionRouteEditor: View {
 }
 
 private enum VNCEditorFocusField: Hashable { case name, host, port }
+
+struct ConnectionEditorStaleError: LocalizedError {
+    var errorDescription: String? {
+        "此主机在打开编辑器后已在其他位置删除、重建或修改，未保存任何更改，已保存的新内容保持不变。请关闭编辑器后重新打开。"
+    }
+}
+
+struct ConnectionEditorBusyError: LocalizedError {
+    var errorDescription: String? { "此主机正在删除或保存，请稍后重试。" }
+}
+
+/// Every stored field a VNC form edits, captured when the form opens.
+struct VNCEditorBaseline: Equatable {
+    let entity: PersistentIdentifier
+    let name, host, groupName, tagsText, notes: String
+    let port: Int
+
+    @MainActor
+    init(_ record: VNCConnectionRecord) {
+        entity = record.persistentModelID; name = record.name; host = record.host; port = record.port
+        groupName = record.groupName; tagsText = record.tagsText; notes = record.notes
+    }
+}
+
+/// Every stored field a serial form edits, captured when the form opens.
+struct SerialEditorBaseline: Equatable {
+    let entity: PersistentIdentifier
+    let name, devicePath, parity, flowControl, groupName, tagsText, notes: String
+    let baudRate, dataBits, stopBits: Int
+
+    @MainActor
+    init(_ record: SerialConnectionRecord) {
+        entity = record.persistentModelID; name = record.name; devicePath = record.devicePath
+        baudRate = record.baudRate; dataBits = record.dataBits; parity = record.parityRawValue
+        stopBits = record.stopBits; flowControl = record.flowControlRawValue
+        groupName = record.groupName; tagsText = record.tagsText; notes = record.notes
+    }
+}
+
+/// Runs a VNC/serial save under the lease a deletion of the same record
+/// holds, so a save cannot land between a deletion's checks and its commit.
+@MainActor
+func withConnectionRecordLease<T>(_ key: String, _ body: () throws -> T) throws -> T {
+    let release: () -> Void
+    do { release = try KeychainMutationTransaction.acquireExclusiveLease([key]) }
+    catch { throw ConnectionEditorBusyError() }
+    defer { release() }
+    return try body()
+}
 private enum SerialEditorFocusField: Hashable { case name, device }
 
 struct VNCEditorView: View {
@@ -53,12 +102,14 @@ struct VNCEditorView: View {
     @State private var error: String?
     @State private var opening = false
     @State private var savedRecord: VNCConnectionRecord?
+    @State private var baseline: VNCEditorBaseline?
     @FocusState private var focusedField: VNCEditorFocusField?
     init(record: VNCConnectionRecord? = nil) {
         self.record = record; _name = State(initialValue: record?.name ?? "")
         _host = State(initialValue: record?.host ?? ""); _port = State(initialValue: record?.port ?? 5900)
         _group = State(initialValue: record?.groupName ?? "默认分组")
         _tags = State(initialValue: record?.tagsText ?? ""); _notes = State(initialValue: record?.notes ?? "")
+        _baseline = State(initialValue: record.map(VNCEditorBaseline.init))
     }
     var body: some View {
         MacEditorSheetScaffold(
@@ -117,12 +168,26 @@ struct VNCEditorView: View {
     private func save(intent: ConnectionEditorCommitIntent) {
         do {
             _ = try VNCAddress.url(host: host, port: port)
-            let item = savedRecord ?? record ?? VNCConnectionRecord(name: name, host: host, port: port)
-            item.name = name; item.host = host.trimmingCharacters(in: .whitespacesAndNewlines); item.port = port
-            item.groupName = group; item.tagsText = tags; item.notes = notes; item.updatedAt = .now
-            if item.modelContext == nil { context.insert(item) }
-            try MachineOrganization.include(names: [item.groupName], tags: item.tags, context: context)
-            try context.save(); savedRecord = item
+            let existing = savedRecord ?? record
+            let item = try withConnectionRecordLease(MachineDeletionCoordination.vncRecord(existing?.id ?? UUID())) {
+                if let existing {
+                    // Edit only the record this form opened, unchanged since then.
+                    let id = existing.id
+                    let stored = try ModelContext(context.container)
+                        .fetch(FetchDescriptor<VNCConnectionRecord>(predicate: #Predicate { $0.id == id })).first
+                    guard let stored, let baseline, VNCEditorBaseline(stored) == baseline else {
+                        throw ConnectionEditorStaleError()
+                    }
+                }
+                let item = existing ?? VNCConnectionRecord(name: name, host: host, port: port)
+                item.name = name; item.host = host.trimmingCharacters(in: .whitespacesAndNewlines); item.port = port
+                item.groupName = group; item.tagsText = tags; item.notes = notes; item.updatedAt = .now
+                if item.modelContext == nil { context.insert(item) }
+                try MachineOrganization.include(names: [item.groupName], tags: item.tags, context: context)
+                try context.save()
+                return item
+            }
+            savedRecord = item; baseline = VNCEditorBaseline(item)
             if intent.connectsAfterSaving {
                 opening = true
                 Task { do { try await WorkbenchConnectionLauncher.openVNC(item); dismiss() } catch { self.error = error.localizedDescription }; opening = false }
@@ -142,11 +207,13 @@ struct SerialEditorView: View {
     @State private var tags: String
     @State private var notes: String
     @State private var devices: [SerialDevice] = []
+    @State private var baseline: SerialEditorBaseline?
     @State private var error: String?
     @FocusState private var focusedField: SerialEditorFocusField?
     init(record: SerialConnectionRecord? = nil) {
         self.record = record; _name = State(initialValue: record?.name ?? "")
         _configuration = State(initialValue: record?.configuration ?? SerialPortConfiguration(devicePath: ""))
+        _baseline = State(initialValue: record.map(SerialEditorBaseline.init))
         _group = State(initialValue: record?.groupName ?? "默认分组")
         _tags = State(initialValue: record?.tagsText ?? ""); _notes = State(initialValue: record?.notes ?? "")
     }
@@ -209,14 +276,26 @@ struct SerialEditorView: View {
     private func save(intent: ConnectionEditorCommitIntent) {
         do {
             try configuration.validate()
-            let item = record ?? SerialConnectionRecord(name: name)
-            item.name = name; item.devicePath = configuration.devicePath; item.baudRate = configuration.baudRate
-            item.dataBits = configuration.dataBits; item.parityRawValue = configuration.parity.rawValue
-            item.stopBits = configuration.stopBits; item.flowControlRawValue = configuration.flowControl.rawValue
-            item.groupName = group; item.tagsText = tags; item.notes = notes; item.updatedAt = .now
-            if record == nil { context.insert(item) }
-            try MachineOrganization.include(names: [item.groupName], tags: item.tags, context: context)
-            try context.save()
+            let item = try withConnectionRecordLease(MachineDeletionCoordination.serialRecord(record?.id ?? UUID())) {
+                if let record {
+                    let id = record.id
+                    let stored = try ModelContext(context.container)
+                        .fetch(FetchDescriptor<SerialConnectionRecord>(predicate: #Predicate { $0.id == id })).first
+                    guard let stored, let baseline, SerialEditorBaseline(stored) == baseline else {
+                        throw ConnectionEditorStaleError()
+                    }
+                }
+                let item = record ?? SerialConnectionRecord(name: name)
+                item.name = name; item.devicePath = configuration.devicePath; item.baudRate = configuration.baudRate
+                item.dataBits = configuration.dataBits; item.parityRawValue = configuration.parity.rawValue
+                item.stopBits = configuration.stopBits; item.flowControlRawValue = configuration.flowControl.rawValue
+                item.groupName = group; item.tagsText = tags; item.notes = notes; item.updatedAt = .now
+                if record == nil { context.insert(item) }
+                try MachineOrganization.include(names: [item.groupName], tags: item.tags, context: context)
+                try context.save()
+                return item
+            }
+            baseline = SerialEditorBaseline(item)
             if intent.connectsAfterSaving { try WorkbenchConnectionLauncher.openSerial(item, appState: appState, reconnect: true) }; dismiss()
         } catch { self.error = error.localizedDescription }
     }

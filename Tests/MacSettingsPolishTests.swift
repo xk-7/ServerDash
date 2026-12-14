@@ -61,11 +61,73 @@ final class MacSettingsPolishTests: XCTestCase {
         XCTAssertEqual(regular.pageHeaderPadding, AppleDesign.Spacing.md)
     }
 
+    func testShortWideWindowsTightenSpacingWithoutChangingHorizontalLayout() {
+        let tall = MacWorkspaceMetrics(width: 1_200, height: 900)
+        let short = MacWorkspaceMetrics(width: 1_200, height: 620)
+        XCTAssertTrue(short.isCompact)
+        XCTAssertFalse(short.isNarrow)
+        XCTAssertEqual(short.gridMinimumWidth, tall.gridMinimumWidth)
+        XCTAssertLessThan(short.pagePadding, tall.pagePadding)
+        XCTAssertTrue(MacWorkspaceMetrics(width: 759, height: 900).isNarrow)
+        XCTAssertFalse(MacWorkspaceMetrics(width: 760, height: 620).isNarrow)
+    }
+
     func testConnectionEditorReturnKeepsSaveAndConnectAsTheDefaultAction() {
         XCTAssertTrue(ConnectionEditorCommitIntent.defaultAction.connectsAfterSaving)
         XCTAssertFalse(ConnectionEditorCommitIntent.secondaryAction.connectsAfterSaving)
         XCTAssertEqual(ConnectionEditorCommitIntent.defaultAction, .saveAndConnect)
         XCTAssertEqual(ConnectionEditorCommitIntent.secondaryAction, .saveOnly)
+    }
+
+    func testPausedDashboardMonitorDoesNotPromiseAnAutomaticFirstSample() {
+        var state = ServerRenderState()
+        // A cancelled automatic connection may retain its last connection status.
+        state.status = .connecting
+        let presentation = DashboardMonitoringPresentation(monitoringEnabled: false, state: state)
+        XCTAssertEqual(presentation.activity, .paused)
+        XCTAssertEqual(presentation.placeholderTitle, "自动监控已暂停")
+        XCTAssertFalse(presentation.hasSnapshot)
+        XCTAssertEqual(presentation.footerText, "自动监控已暂停")
+    }
+
+    func testPausedDashboardMonitorPreservesLatestFailureAndRetainedSnapshot() {
+        var state = ServerRenderState()
+        state.snapshot.capturedAt = Date(timeIntervalSince1970: 100)
+        state.status = .failed
+        state.error = "old failed collection"
+        let presentation = DashboardMonitoringPresentation(monitoringEnabled: false, state: state)
+        XCTAssertEqual(presentation.activity, .paused)
+        XCTAssertTrue(presentation.hasSnapshot)
+        XCTAssertEqual(presentation.footerText, "自动监控已暂停 · 最近采集失败：old failed collection · 保留上次结果")
+        XCTAssertTrue(presentation.showsFailure)
+        state.status = .unknown
+        state.error = "主机信任校验失败"
+        let trustFailure = DashboardMonitoringPresentation(monitoringEnabled: false, state: state)
+        XCTAssertTrue(trustFailure.footerText?.contains("主机信任校验失败") == true)
+        XCTAssertTrue(trustFailure.showsFailure, "A failed manual refresh must remain visible while automatic monitoring is paused.")
+    }
+
+    func testManualRefreshTakesPriorityOverPausedDashboardMonitor() {
+        for hasSnapshot in [false, true] {
+            var state = ServerRenderState()
+            if hasSnapshot { state.snapshot.capturedAt = Date(timeIntervalSince1970: 100) }
+            state.status = .failed
+            state.error = "previous failure"
+            state.isRefreshing = true
+            let presentation = DashboardMonitoringPresentation(monitoringEnabled: false, state: state)
+            XCTAssertEqual(presentation.activity, .refreshing)
+            XCTAssertEqual(presentation.placeholderTitle, "正在刷新资源")
+            XCTAssertEqual(presentation.footerText, hasSnapshot ? "正在刷新 · 保留上次结果" : "正在刷新")
+            XCTAssertFalse(presentation.showsFailure)
+        }
+        var connecting = ServerRenderState()
+        connecting.status = .connecting
+        XCTAssertEqual(DashboardMonitoringPresentation(monitoringEnabled: true, state: connecting).activity, .refreshing)
+        connecting.status = .failed
+        let failed = DashboardMonitoringPresentation(monitoringEnabled: true, state: connecting)
+        XCTAssertEqual(failed.activity, .scheduled)
+        XCTAssertNil(failed.placeholderTitle)
+        XCTAssertNil(failed.footerText, "Enabled monitors should retain the existing failure/staleness footer.")
     }
 
     func testSettingsContentWidthsSeparateSimpleAndComplexPages() {

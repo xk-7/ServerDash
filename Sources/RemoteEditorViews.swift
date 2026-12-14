@@ -433,6 +433,9 @@ struct RemoteEditorView: View {
     @State private var pendingReload: UUID?
     @State private var saveAsID: UUID?
     @State private var saveAsPath = ""
+    private var editorStatus: String {
+        store.message.isEmpty ? "更改保留在本机草稿；保存会检查远端版本。" : store.message
+    }
     var body: some View {
         NavigationStack {
             VStack(spacing: 0) {
@@ -469,17 +472,14 @@ struct RemoteEditorView: View {
                 }
             }.background(.bar)
             if let doc = store.selected {
-                HStack(spacing: 8) {
-                    Text(doc.title).font(.callout.weight(.semibold)).lineLimit(1).help(doc.title)
-                    Text("\(doc.serverName) · \(doc.path)")
-                        .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                        .truncationMode(.middle).help(doc.path)
-                    Spacer(minLength: 10)
-                    if store.busy {
-                        ProgressView().controlSize(.small)
-                        Text(store.message).font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                    }
-                }.padding(.horizontal, 12).padding(.vertical, 8)
+                Text("\(doc.serverName) · \(doc.path)")
+                    .font(.caption.monospaced()).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+                    .help("\(doc.serverName)\n\(doc.path)")
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, AppleDesign.Spacing.sm)
+                    .padding(.vertical, AppleDesign.Spacing.xs)
                 if showingSearch {
                     HStack(spacing: 8) {
                         Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
@@ -505,22 +505,27 @@ struct RemoteEditorView: View {
                             .accessibilityLabel("关闭搜索")
                     }
                     .padding(.horizontal, 12)
-                    .padding(.bottom, 10)
+                    .padding(.bottom, AppleDesign.Spacing.xs)
                 }
                 Divider()
                 NativeRemoteCodeEditor(store: store, documentID: doc.id, text: doc.text, search: search, searchStep: searchStep)
                     .id(doc.id).frame(maxWidth:.infinity,maxHeight:.infinity).clipped()
                 Divider()
-                HStack {
-                    Text(store.message.isEmpty ? "更改保留在本机草稿；保存会检查远端版本。" : store.message).lineLimit(1)
+                HStack(spacing: AppleDesign.Spacing.xs) {
+                    if store.busy { ProgressView().controlSize(.small) }
+                    Text(editorStatus).lineLimit(1).help(editorStatus)
                     Spacer()
                     if let metrics = store.textMetrics[doc.id] {
                         Text("\(metrics.lines) 行 · \(doc.encoding.rawValue)")
                     } else { Text(doc.encoding.rawValue) }
-                }.font(.caption).foregroundStyle(.secondary).padding(10)
+                }.font(.caption).foregroundStyle(.secondary)
+                    .padding(.horizontal, AppleDesign.Spacing.sm)
+                    .padding(.vertical, AppleDesign.Spacing.xs)
                 if !store.canSave(doc.id), !store.busy {
                     Text("此恢复草稿尚未连接主机。请在该主机的文件面板中重新打开文件，以核验连接并保存。")
-                        .font(.caption).foregroundStyle(.secondary).padding(8)
+                        .font(.caption).foregroundStyle(.secondary)
+                        .padding(.horizontal, AppleDesign.Spacing.sm)
+                        .padding(.vertical, AppleDesign.Spacing.xs)
                 }
             } else { ContentUnavailableView("未打开文件", systemImage:"doc.text", description:Text("在 SFTP 文件面板中选择“编辑”。")).frame(maxHeight:.infinity) }
             }

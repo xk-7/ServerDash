@@ -583,6 +583,31 @@ actor SessionMigrationService {
     }
 }
 
+struct SessionImportNameAllocator {
+    private var usedNames: Set<String>
+    private var nextSuffix: [String: Int] = [:]
+    private(set) var suffixProbeCount = 0
+
+    init(existingNames: [String]) {
+        usedNames = Set(existingNames.map { $0.lowercased() })
+    }
+
+    mutating func allocate(_ base: String) -> String {
+        let key = base.lowercased()
+        guard !usedNames.insert(key).inserted else { return base }
+        var suffix = nextSuffix[key, default: 2]
+        while true {
+            suffixProbeCount += 1
+            let name = "\(base) (\(suffix))"
+            if usedNames.insert(name.lowercased()).inserted {
+                nextSuffix[key] = suffix + 1
+                return name
+            }
+            suffix += 1
+        }
+    }
+}
+
 @MainActor
 enum SessionImportCommitter {
     static func commit(
@@ -602,7 +627,9 @@ enum SessionImportCommitter {
         }
         guard !candidates.isEmpty else { throw SessionMigrationError.noSelection }
 
-        var usedNames = Set(existingServers.map { $0.displayName.lowercased() })
+        var names = SessionImportNameAllocator(existingNames: existingServers.map(\.displayName))
+        let identitiesByID = selection.identityMappingIDs.isEmpty ? [:]
+            : Dictionary(existingIdentities.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var inserted: [ServerRecord] = []
         var passwordIDs: [UUID] = []
         do {
@@ -610,11 +637,11 @@ enum SessionImportCommitter {
                 let record = candidate.record
                 let id = UUID()
                 let mappedIdentity = selection.identityMappingIDs[candidate.id].flatMap { identityID in
-                    existingIdentities.first(where: { $0.id == identityID })
+                    identitiesByID[identityID]
                 }
                 let baseName = record.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? record.host : record.name.trimmingCharacters(in: .whitespacesAndNewlines)
-                let name = uniqueName(baseName, usedNames: &usedNames)
+                let name = names.allocate(baseName)
                 let keyPath = usableExternalKeyPath(record.externalPrivateKeyPath)
                 let server = ServerRecord(
                     id: id,
@@ -658,18 +685,6 @@ enum SessionImportCommitter {
             skippedCount: selection.preview.candidates.count - inserted.count,
             passwordCount: passwordIDs.count
         )
-    }
-
-    private static func uniqueName(_ base: String, usedNames: inout Set<String>) -> String {
-        guard usedNames.contains(base.lowercased()) else {
-            usedNames.insert(base.lowercased())
-            return base
-        }
-        var suffix = 2
-        while usedNames.contains("\(base) (\(suffix))".lowercased()) { suffix += 1 }
-        let value = "\(base) (\(suffix))"
-        usedNames.insert(value.lowercased())
-        return value
     }
 
     private static func normalizedGroup(_ value: String?) -> String {

@@ -1,0 +1,61 @@
+commit=b825ab1b661b65196cafd8e9362f4b0a1ab014ce
+branch=main
+configuration=Release
+optimization=-O
+large_benchmarks=1
+started_utc=20261007T094759Z-21910
+derived_data=<repository>/.build/performance-tests
+tracked_diff_sha256=4198b7fd3d873cad814b139a00f6915454b9c70678adcbd5360fbe9df5280fbb
+source_manifest_sha256=23d15c9fb4318fe7f0bbca380368bc6966ae8b0f4f77ebbb8022455cf3c57311
+architecture=arm64
+ProductName:		macOS
+ProductVersion:		26.3.2
+BuildVersion:		25D2140
+hw.memsize: 17179869184
+hw.logicalcpu: 8
+Xcode 26.3
+Build version 17C529
+swift-driver version: 1.127.15 Apple Swift version 6.2.4 (swiftlang-6.2.4.1.4 clang-1700.6.4.2)
+Target: arm64-apple-macosx26.0
+26.2
+25C58
+ M Docs/WORKBENCH_UI_QA.md
+ M MacUITests/ServerDashMacQAUITests.swift
+ M README.md
+ M README.zh-CN.md
+ M ServerDash.xcodeproj/project.pbxproj
+ M Sources/AIViews.swift
+ M Sources/AppState.swift
+ M Sources/ContentView.swift
+ M Sources/DashboardViews.swift
+ M Sources/DesignSystem.swift
+ M Sources/MacMonitoringHistoryService.swift
+ M Sources/MacUIFixture.swift
+ M Sources/MachineBrowserProjection.swift
+ M Sources/MonitoringHistory.swift
+ M Sources/MonitoringHistoryView.swift
+ M Sources/ProfessionalConnectionsView.swift
+ M Sources/RDPDesktopView.swift
+ M Sources/RDPViews.swift
+ M Sources/RecordingViews.swift
+ M Sources/RemoteEditorViews.swift
+ M Sources/ResourceViews.swift
+ M Sources/SFTPService.swift
+ M Sources/SFTPView.swift
+ M Sources/ServerMonitorView.swift
+ M Sources/SidebarViews.swift
+ M Sources/TerminalView.swift
+ M Sources/TrustedHostsView.swift
+ M Sources/WorkbenchHostCommands.swift
+ M Sources/WorkbenchMachinesView.swift
+ M Sources/WorkbenchSettingsView.swift
+ M Tests/AIAssistantTests.swift
+ M Tests/MacHistoryPerformanceTests.swift
+ M Tests/MacSettingsPolishTests.swift
+ M Tests/MachineBrowserProjectionTests.swift
+ M Tests/RecordingTests.swift
+ M Tests/WorkbenchUIFixtureTests.swift
+?? Tests/MacBatchMonitoringTests.swift
+?? Tests/MacBrowserInteractionTests.swift
+?? Tests/MacSFTPTransferRetryTests.swift
+-only-testing:ServerDashTests/MacHistoryPerformanceTests/testHistoryQueryResponsivenessBenchmark

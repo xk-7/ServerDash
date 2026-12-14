@@ -32,24 +32,18 @@ struct RDPDesktopPane: View {
     init(controller: RDPSessionController) { self.controller = controller; self.clipboard = controller.clipboard }
     var body: some View {
         VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                Circle().fill(controller.state == .connected ? Color.green : Color.secondary).frame(width: 7, height: 7)
-                Text(controller.configuration.name).font(.headline)
-                Text(controller.state.rawValue).foregroundStyle(.secondary)
-                Spacer()
-                Menu("发送按键") {
-                    Button("Alt+Tab") { controller.sendSpecial([0x38, 0x0F]) }
-                    Button("Windows 键") { controller.sendSpecial([0x15B]) }
-                    Button("Ctrl+Alt+Delete") { controller.sendSpecial([0x1D, 0x38, 0x153]) }
-                    Button("释放键盘捕获") { controller.releaseKeys(); controller.keyboardCaptured = false }
-                    Button("恢复键盘捕获") { controller.keyboardCaptured = true }
-                }.disabled(controller.state != .connected)
-                Button("全屏", systemImage: "arrow.up.left.and.arrow.down.right") { controller.openFullscreen() }
-                    .disabled(controller.state != .connected)
-                if controller.state == .connected || controller.state == .connecting || controller.state == .reconnecting {
-                    Button("断开") { controller.disconnect() }
-                } else { Button("重新连接") { controller.connect() } }
-            }.padding(12).background(.bar)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: AppleDesign.Spacing.xs) {
+                    connectionHeading
+                    Spacer(minLength: AppleDesign.Spacing.xs)
+                    connectionActions
+                }
+                VStack(alignment: .leading, spacing: AppleDesign.Spacing.xs) {
+                    connectionHeading
+                    HStack { Spacer(minLength: 0); connectionActions }
+                }
+            }
+            .padding(AppleDesign.Spacing.sm).background(.bar)
             ZStack {
                 Color.black
                 RDPDesktopRepresentable(controller: controller, monitor: nil)
@@ -64,7 +58,7 @@ struct RDPDesktopPane: View {
                     }.padding(24).background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
                 }
             }
-            HStack {
+            HStack(spacing: AppleDesign.Spacing.xs) {
                 Text(controller.message).lineLimit(2)
                 Spacer()
                 if let progress = clipboard.progress ?? clipboard.uploadProgress {
@@ -73,7 +67,9 @@ struct RDPDesktopPane: View {
                 }
                 if let frame = controller.frame { Text("\(frame.width) × \(frame.height) · \(frame.colorDepth) 位").monospacedDigit() }
                 if !clipboard.message.isEmpty { Text(clipboard.message).foregroundStyle(.orange) }
-            }.font(.caption).padding(10).background(.bar)
+            }.font(.caption)
+                .padding(.horizontal, AppleDesign.Spacing.sm)
+                .padding(.vertical, AppleDesign.Spacing.xs).background(.bar)
         }
         .onAppear { controller.setVisible(true) }
         .onDisappear { controller.setVisible(false) }
@@ -88,6 +84,32 @@ struct RDPDesktopPane: View {
                 Text("\(controller.configuration.host):\(controller.configuration.port)\n\(prompt.evidence.subject)\n旧指纹：\(prompt.previousFingerprint ?? "无")\nSHA-256：\(prompt.evidence.fingerprint)\n请通过可信渠道核对，确认后才会继续发送登录凭据。")
             }
         }
+    }
+
+    private var connectionHeading: some View {
+        HStack(spacing: AppleDesign.Spacing.xs) {
+            Circle().fill(controller.state == .connected ? Color.green : Color.secondary).frame(width: 7, height: 7)
+            Text(controller.configuration.name).font(.headline).lineLimit(1).help(controller.configuration.name)
+            Text(controller.state.rawValue).foregroundStyle(.secondary).fixedSize()
+        }
+    }
+
+    private var connectionActions: some View {
+        HStack(spacing: AppleDesign.Spacing.xs) {
+            Menu("发送按键") {
+                Button("Alt+Tab") { controller.sendSpecial([0x38, 0x0F]) }
+                Button("Windows 键") { controller.sendSpecial([0x15B]) }
+                Button("Ctrl+Alt+Delete") { controller.sendSpecial([0x1D, 0x38, 0x153]) }
+                Button("释放键盘捕获") { controller.releaseKeys(); controller.keyboardCaptured = false }
+                Button("恢复键盘捕获") { controller.keyboardCaptured = true }
+            }.disabled(controller.state != .connected)
+            Button("全屏", systemImage: "arrow.up.left.and.arrow.down.right") { controller.openFullscreen() }
+                .disabled(controller.state != .connected)
+            if controller.state == .connected || controller.state == .connecting || controller.state == .reconnecting {
+                Button("断开") { controller.disconnect() }
+            } else { Button("重新连接") { controller.connect() } }
+        }
+        .fixedSize()
     }
 }
 

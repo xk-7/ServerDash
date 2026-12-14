@@ -32,6 +32,7 @@ struct TerminalShortcutActions {
     var splitRight: () -> Void = {}
     var splitBelow: () -> Void = {}
     var closePane: () -> Void = {}
+    var toggleFind: (() -> Void)? = nil
 }
 
 private struct TerminalShortcutActionsKey: FocusedValueKey {
@@ -70,7 +71,7 @@ struct TerminalCommands: Commands {
             Button("关闭活跃面板") { perform { $0.closePane() } }
                 .keyboardShortcut("w", modifiers: [.control, .shift])
                 .disabled(actions?.capabilities.canClose != true)
-            Button("搜索当前终端") { perform { $0.find() } }
+            Button("搜索当前终端") { perform { ($0.toggleFind ?? $0.find)() } }
                 .keyboardShortcut("f", modifiers: .control)
                 .disabled(actions?.capabilities.canSearch != true)
             Divider()
@@ -84,9 +85,6 @@ struct TerminalCommands: Commands {
                 .keyboardShortcut("0", modifiers: .command)
                 .disabled(actions?.capabilities.canChangeAppearance != true)
             Divider()
-            Button("查找终端内容…") { perform { $0.find() } }
-                .keyboardShortcut("f", modifiers: .command)
-                .disabled(actions?.capabilities.canSearch != true)
             Button("终端外观…") { perform { $0.appearance() } }
                 .keyboardShortcut(",", modifiers: [.command, .shift])
                 .disabled(actions?.capabilities.canChangeAppearance != true)
@@ -163,10 +161,15 @@ private struct TerminalWorkspaceContent: View {
         selectedController?.performFontShortcut(action)
         selectedWorkbenchController?.performFontShortcut(action)
     }
+    private var selectedDisplaySearch: TerminalDisplaySearch? {
+        selectedController?.hostView.tools.displaySearch ?? selectedWorkbenchController?.displaySearch
+    }
     private func showSearch() {
-        let search = selectedController?.hostView.tools.displaySearch ?? selectedWorkbenchController?.displaySearch
-        if search?.isVisible == true { search?.close(); focusSelectedTerminal() }
-        else { search?.isVisible = true }
+        selectedDisplaySearch?.showAndFocus()
+    }
+    private func toggleSearch() {
+        if selectedDisplaySearch?.isVisible == true { selectedDisplaySearch?.close(); focusSelectedTerminal() }
+        else { showSearch() }
     }
     private func focusSelectedTerminal() {
         selectedController?.hostView.focusTerminal()
@@ -197,7 +200,8 @@ private struct TerminalWorkspaceContent: View {
             switchTab: switchTab,
             splitRight: { if capabilities.canSplit, let activeServer { split(.right, server: activeServer) } },
             splitBelow: { if capabilities.canSplit, let activeServer { split(.below, server: activeServer) } },
-            closePane: closeActivePane
+            closePane: closeActivePane,
+            toggleFind: toggleSearch
         )
     }
 
@@ -329,7 +333,7 @@ private struct TerminalWorkspaceContent: View {
                     .frame(width: 32, height: 32)
                     .help("终端外观")
                     .accessibilityLabel("终端外观与字号")
-                    Button(action: showSearch) {
+                    Button(action: toggleSearch) {
                         Image(systemName: "magnifyingglass")
                     }
                     .buttonStyle(.borderless)
@@ -381,7 +385,7 @@ private struct TerminalWorkspaceContent: View {
             }
             .controlSize(.regular)
             .frame(height: 44)
-            .padding(.horizontal, AppleDesign.Spacing.xs)
+            .padding(.horizontal, AppleDesign.Spacing.sm)
             .background(AppleChromeBackground())
 
             Rectangle()

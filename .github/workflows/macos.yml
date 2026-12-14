@@ -34,8 +34,8 @@ jobs:
           set -euo pipefail
           mkdir -p .build/ci-logs
           exec > >(tee .build/ci-logs/toolchain.log) 2>&1
-          # Reviewed: https://github.com/actions/runner-images/releases/tag/macos-15-arm64%2F20261123.0558
-          expected_image_version="20261123.0558.1"
+          # Reviewed: https://github.com/actions/runner-images/releases/tag/macos-15-arm64%2F20261207.0585
+          expected_image_version="20261207.0585.1"
           expected_runner_arch="ARM64"
           expected_xcode_version="26.2"
           expected_xcode_build="17C52"
@@ -269,8 +269,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # Reviewed: https://github.com/actions/runner-images/releases/tag/macos-15-arm64%2F20261123.0558
-          expected_image_version="20261123.0558.1"
+          # Reviewed: https://github.com/actions/runner-images/releases/tag/macos-15-arm64%2F20261207.0585
+          expected_image_version="20261207.0585.1"
           expected_runner_arch="ARM64"
           expected_xcode_version="26.2"
           expected_xcode_build="17C52"

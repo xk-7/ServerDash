@@ -1,0 +1,813 @@
+{
+  "alternatingOrder" : true,
+  "benchmark" : "host-import",
+  "commitScope" : "Synchronous MainActor commit call including filtering, model insertion, injected credential writes, current organization catalog inclusion, context.save, and temporary credential cleanup. Fresh in-memory container\/context and identical input fields per old\/new run; setup, fetch, snapshots, and comparisons excluded. The legacy replay retains the former suffix scan and first-match identity lookup with the same field normalization, credential cleanup, and current organization transaction steps. Generated server UUIDs and creation timestamps are excluded from equality comparisons.",
+  "configuration" : "Release",
+  "environment" : {
+    "activeProcessorCount" : 8,
+    "operatingSystem" : "Version 26.3.2 (Build 25D2140)"
+  },
+  "fixtures" : [
+    {
+      "candidateCount" : 1000,
+      "completeCommit" : {
+        "samples" : [
+          {
+            "iteration" : 0,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 597.50474999999994,
+            "optimizedMilliseconds" : 205.58583300000001
+          },
+          {
+            "iteration" : 1,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 750.35216600000001,
+            "optimizedMilliseconds" : 203.20379199999999
+          },
+          {
+            "iteration" : 2,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 606.99858400000005,
+            "optimizedMilliseconds" : 211.70720900000001
+          },
+          {
+            "iteration" : 3,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 607.83941700000003,
+            "optimizedMilliseconds" : 217.25708399999999
+          },
+          {
+            "iteration" : 4,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 598.68712500000004,
+            "optimizedMilliseconds" : 205.044209
+          },
+          {
+            "iteration" : 5,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 593.647875,
+            "optimizedMilliseconds" : 205.70516699999999
+          },
+          {
+            "iteration" : 6,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 613.00308399999994,
+            "optimizedMilliseconds" : 205.23541700000001
+          },
+          {
+            "iteration" : 7,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 625.76350000000002,
+            "optimizedMilliseconds" : 207.3365
+          },
+          {
+            "iteration" : 8,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 603.500541,
+            "optimizedMilliseconds" : 205.03125
+          },
+          {
+            "iteration" : 9,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 592.49937499999999,
+            "optimizedMilliseconds" : 205.01737499999999
+          },
+          {
+            "iteration" : 10,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 609.50470900000005,
+            "optimizedMilliseconds" : 207.64695800000001
+          },
+          {
+            "iteration" : 11,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 611.81504099999995,
+            "optimizedMilliseconds" : 204.623333
+          },
+          {
+            "iteration" : 12,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 663.11312499999997,
+            "optimizedMilliseconds" : 219.60995800000001
+          },
+          {
+            "iteration" : 13,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 619.57050000000004,
+            "optimizedMilliseconds" : 206.89570800000001
+          },
+          {
+            "iteration" : 14,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 615.188042,
+            "optimizedMilliseconds" : 209.18941699999999
+          },
+          {
+            "iteration" : 15,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 621.62,
+            "optimizedMilliseconds" : 207.635625
+          },
+          {
+            "iteration" : 16,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 674.84587499999998,
+            "optimizedMilliseconds" : 198.603916
+          },
+          {
+            "iteration" : 17,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 592.829791,
+            "optimizedMilliseconds" : 227.20675
+          },
+          {
+            "iteration" : 18,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 605.011167,
+            "optimizedMilliseconds" : 203.594166
+          },
+          {
+            "iteration" : 19,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 587.07233399999996,
+            "optimizedMilliseconds" : 199.74700000000001
+          },
+          {
+            "iteration" : 20,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 609.38908400000003,
+            "optimizedMilliseconds" : 213.96145899999999
+          },
+          {
+            "iteration" : 21,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 588.11129100000005,
+            "optimizedMilliseconds" : 231.30083300000001
+          },
+          {
+            "iteration" : 22,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 582.20420899999999,
+            "optimizedMilliseconds" : 201.90350000000001
+          },
+          {
+            "iteration" : 23,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 596.97979199999997,
+            "optimizedMilliseconds" : 204.779583
+          },
+          {
+            "iteration" : 24,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 562.95600000000002,
+            "optimizedMilliseconds" : 204.189167
+          },
+          {
+            "iteration" : 25,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 605.28454199999999,
+            "optimizedMilliseconds" : 204.98824999999999
+          },
+          {
+            "iteration" : 26,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 679.61516700000004,
+            "optimizedMilliseconds" : 213.50149999999999
+          },
+          {
+            "iteration" : 27,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 554.13408400000003,
+            "optimizedMilliseconds" : 194.949625
+          },
+          {
+            "iteration" : 28,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 592.66454199999998,
+            "optimizedMilliseconds" : 201.063917
+          },
+          {
+            "iteration" : 29,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 546.53341599999999,
+            "optimizedMilliseconds" : 184.692125
+          }
+        ],
+        "summary" : {
+          "legacyMedianMilliseconds" : 605.14785449999999,
+          "legacyP95Milliseconds" : 679.61516700000004,
+          "medianChangePercent" : -66.100877417883993,
+          "optimizedMedianMilliseconds" : 205.139813,
+          "optimizedP95Milliseconds" : 227.20675,
+          "p95ChangePercent" : -66.568322628385374
+        }
+      },
+      "duplicateIdentityReferenceCount" : 1,
+      "existingServerCount" : 96,
+      "identityCount" : 1000,
+      "nameFamilyCount" : 32,
+      "pureComputation" : {
+        "samples" : [
+          {
+            "iteration" : 0,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 2.2785000000000002,
+            "optimizedMilliseconds" : 0.44137500000000002
+          },
+          {
+            "iteration" : 1,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 2.1892499999999999,
+            "optimizedMilliseconds" : 0.45091599999999998
+          },
+          {
+            "iteration" : 2,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 2.286791,
+            "optimizedMilliseconds" : 0.42349999999999999
+          },
+          {
+            "iteration" : 3,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 2.2789999999999999,
+            "optimizedMilliseconds" : 0.42541600000000002
+          },
+          {
+            "iteration" : 4,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 2.2540420000000001,
+            "optimizedMilliseconds" : 0.437417
+          },
+          {
+            "iteration" : 5,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 2.269333,
+            "optimizedMilliseconds" : 0.44845800000000002
+          },
+          {
+            "iteration" : 6,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 2.2799999999999998,
+            "optimizedMilliseconds" : 0.42241600000000001
+          },
+          {
+            "iteration" : 7,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 2.1745000000000001,
+            "optimizedMilliseconds" : 0.42758299999999999
+          },
+          {
+            "iteration" : 8,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 2.2424580000000001,
+            "optimizedMilliseconds" : 0.437166
+          },
+          {
+            "iteration" : 9,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 2.2603339999999998,
+            "optimizedMilliseconds" : 0.44516699999999998
+          },
+          {
+            "iteration" : 10,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 2.2502080000000002,
+            "optimizedMilliseconds" : 0.42020800000000003
+          },
+          {
+            "iteration" : 11,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 2.1798329999999999,
+            "optimizedMilliseconds" : 0.43079200000000001
+          },
+          {
+            "iteration" : 12,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 2.337208,
+            "optimizedMilliseconds" : 0.42899999999999999
+          },
+          {
+            "iteration" : 13,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 2.3995410000000001,
+            "optimizedMilliseconds" : 0.45529199999999997
+          },
+          {
+            "iteration" : 14,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 2.3477920000000001,
+            "optimizedMilliseconds" : 0.44287500000000002
+          },
+          {
+            "iteration" : 15,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 2.2236250000000002,
+            "optimizedMilliseconds" : 0.44333299999999998
+          },
+          {
+            "iteration" : 16,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 2.7142919999999999,
+            "optimizedMilliseconds" : 0.488875
+          },
+          {
+            "iteration" : 17,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 2.226375,
+            "optimizedMilliseconds" : 0.43337500000000001
+          },
+          {
+            "iteration" : 18,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 2.308125,
+            "optimizedMilliseconds" : 0.43425000000000002
+          },
+          {
+            "iteration" : 19,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 2.2585839999999999,
+            "optimizedMilliseconds" : 0.42541600000000002
+          },
+          {
+            "iteration" : 20,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 2.2058749999999998,
+            "optimizedMilliseconds" : 0.44291599999999998
+          },
+          {
+            "iteration" : 21,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 2.2502499999999999,
+            "optimizedMilliseconds" : 0.43058400000000002
+          },
+          {
+            "iteration" : 22,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 2.3578749999999999,
+            "optimizedMilliseconds" : 0.42808400000000002
+          },
+          {
+            "iteration" : 23,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 2.1905000000000001,
+            "optimizedMilliseconds" : 0.44216699999999998
+          },
+          {
+            "iteration" : 24,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 2.4073340000000001,
+            "optimizedMilliseconds" : 0.46454099999999998
+          },
+          {
+            "iteration" : 25,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 2.2792500000000002,
+            "optimizedMilliseconds" : 0.46208300000000002
+          },
+          {
+            "iteration" : 26,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 2.2465000000000002,
+            "optimizedMilliseconds" : 0.41345900000000002
+          },
+          {
+            "iteration" : 27,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 2.3771659999999999,
+            "optimizedMilliseconds" : 0.440083
+          },
+          {
+            "iteration" : 28,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 2.193708,
+            "optimizedMilliseconds" : 0.41525000000000001
+          },
+          {
+            "iteration" : 29,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 2.1693750000000001,
+            "optimizedMilliseconds" : 0.42812499999999998
+          }
+        ],
+        "summary" : {
+          "legacyMedianMilliseconds" : 2.2594589999999997,
+          "legacyP95Milliseconds" : 2.4073340000000001,
+          "medianChangePercent" : -80.716268805939833,
+          "optimizedMedianMilliseconds" : 0.43570799999999998,
+          "optimizedP95Milliseconds" : 0.46454099999999998,
+          "p95ChangePercent" : -80.703093131239783
+        }
+      }
+    },
+    {
+      "candidateCount" : 10000,
+      "completeCommit" : {
+        "samples" : [
+          {
+            "iteration" : 0,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 5651.4046660000004,
+            "optimizedMilliseconds" : 2161.913333
+          },
+          {
+            "iteration" : 1,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 6537.6944579999999,
+            "optimizedMilliseconds" : 2128.8486659999999
+          },
+          {
+            "iteration" : 2,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 6359.8620840000003,
+            "optimizedMilliseconds" : 2082.9318330000001
+          },
+          {
+            "iteration" : 3,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 5492.2169590000003,
+            "optimizedMilliseconds" : 1803.2506659999999
+          },
+          {
+            "iteration" : 4,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 5558.0191670000004,
+            "optimizedMilliseconds" : 1871.3459170000001
+          },
+          {
+            "iteration" : 5,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 5519.6736659999997,
+            "optimizedMilliseconds" : 1803.5070840000001
+          },
+          {
+            "iteration" : 6,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 5513.4734170000002,
+            "optimizedMilliseconds" : 1819.38075
+          },
+          {
+            "iteration" : 7,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 6484.9482500000004,
+            "optimizedMilliseconds" : 2128.5814580000001
+          },
+          {
+            "iteration" : 8,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 6328.0756670000001,
+            "optimizedMilliseconds" : 1798.9426659999999
+          },
+          {
+            "iteration" : 9,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 5538.603333,
+            "optimizedMilliseconds" : 1828.046417
+          },
+          {
+            "iteration" : 10,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 5523.8249999999998,
+            "optimizedMilliseconds" : 1794.375542
+          },
+          {
+            "iteration" : 11,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 5470.2529590000004,
+            "optimizedMilliseconds" : 1795.286791
+          },
+          {
+            "iteration" : 12,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 5488.2836669999997,
+            "optimizedMilliseconds" : 1798.833666
+          },
+          {
+            "iteration" : 13,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 5480.4042079999999,
+            "optimizedMilliseconds" : 1787.7924579999999
+          },
+          {
+            "iteration" : 14,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 5481.6997499999998,
+            "optimizedMilliseconds" : 1787.4568340000001
+          },
+          {
+            "iteration" : 15,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 5500.4658749999999,
+            "optimizedMilliseconds" : 1885.8968749999999
+          },
+          {
+            "iteration" : 16,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 5498.4459589999997,
+            "optimizedMilliseconds" : 1837.163041
+          },
+          {
+            "iteration" : 17,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 5571.8014999999996,
+            "optimizedMilliseconds" : 1858.3418340000001
+          },
+          {
+            "iteration" : 18,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 5475.3392919999997,
+            "optimizedMilliseconds" : 1795.5856249999999
+          },
+          {
+            "iteration" : 19,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 5601.6772920000003,
+            "optimizedMilliseconds" : 1780.857833
+          },
+          {
+            "iteration" : 20,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 5543.9072910000004,
+            "optimizedMilliseconds" : 1789.0284999999999
+          },
+          {
+            "iteration" : 21,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 5499.7147919999998,
+            "optimizedMilliseconds" : 1791.5558329999999
+          },
+          {
+            "iteration" : 22,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 5488.4587920000004,
+            "optimizedMilliseconds" : 1806.538417
+          },
+          {
+            "iteration" : 23,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 5599.4280410000001,
+            "optimizedMilliseconds" : 1803.775083
+          },
+          {
+            "iteration" : 24,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 5526.2219160000004,
+            "optimizedMilliseconds" : 1797.68075
+          },
+          {
+            "iteration" : 25,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 5516.915,
+            "optimizedMilliseconds" : 1793.735584
+          },
+          {
+            "iteration" : 26,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 5540.2307499999997,
+            "optimizedMilliseconds" : 1790.6526670000001
+          },
+          {
+            "iteration" : 27,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 5524.438416,
+            "optimizedMilliseconds" : 1814.990875
+          },
+          {
+            "iteration" : 28,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 5504.100375,
+            "optimizedMilliseconds" : 1803.238625
+          },
+          {
+            "iteration" : 29,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 5591.2398329999996,
+            "optimizedMilliseconds" : 1802.764459
+          }
+        ],
+        "summary" : {
+          "legacyMedianMilliseconds" : 5524.1317079999999,
+          "legacyP95Milliseconds" : 6484.9482500000004,
+          "medianChangePercent" : -67.356957784178888,
+          "optimizedMedianMilliseconds" : 1803.2446454999999,
+          "optimizedP95Milliseconds" : 2128.8486659999999,
+          "p95ChangePercent" : -67.172464853516757
+        }
+      },
+      "duplicateIdentityReferenceCount" : 1,
+      "existingServerCount" : 96,
+      "identityCount" : 1024,
+      "nameFamilyCount" : 32,
+      "pureComputation" : {
+        "samples" : [
+          {
+            "iteration" : 0,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 119.9795,
+            "optimizedMilliseconds" : 3.3624170000000002
+          },
+          {
+            "iteration" : 1,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 121.15495799999999,
+            "optimizedMilliseconds" : 3.2711250000000001
+          },
+          {
+            "iteration" : 2,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 119.129875,
+            "optimizedMilliseconds" : 3.510958
+          },
+          {
+            "iteration" : 3,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 111.805042,
+            "optimizedMilliseconds" : 3.1436250000000001
+          },
+          {
+            "iteration" : 4,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 114.03625,
+            "optimizedMilliseconds" : 3.1179169999999998
+          },
+          {
+            "iteration" : 5,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 115.772667,
+            "optimizedMilliseconds" : 3.2668339999999998
+          },
+          {
+            "iteration" : 6,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 111.617833,
+            "optimizedMilliseconds" : 3.0732919999999999
+          },
+          {
+            "iteration" : 7,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 112.733542,
+            "optimizedMilliseconds" : 3.1928749999999999
+          },
+          {
+            "iteration" : 8,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 115.75687499999999,
+            "optimizedMilliseconds" : 3.2326670000000002
+          },
+          {
+            "iteration" : 9,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 112.819791,
+            "optimizedMilliseconds" : 3.1342500000000002
+          },
+          {
+            "iteration" : 10,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 111.320916,
+            "optimizedMilliseconds" : 3.0338750000000001
+          },
+          {
+            "iteration" : 11,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 111.550375,
+            "optimizedMilliseconds" : 3.2216670000000001
+          },
+          {
+            "iteration" : 12,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 111.950458,
+            "optimizedMilliseconds" : 3.107208
+          },
+          {
+            "iteration" : 13,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 111.887917,
+            "optimizedMilliseconds" : 3.1374170000000001
+          },
+          {
+            "iteration" : 14,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 111.406333,
+            "optimizedMilliseconds" : 3.1193339999999998
+          },
+          {
+            "iteration" : 15,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 112.009834,
+            "optimizedMilliseconds" : 3.0962499999999999
+          },
+          {
+            "iteration" : 16,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 111.61833300000001,
+            "optimizedMilliseconds" : 3.0831659999999999
+          },
+          {
+            "iteration" : 17,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 111.601625,
+            "optimizedMilliseconds" : 3.1465830000000001
+          },
+          {
+            "iteration" : 18,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 112.36458399999999,
+            "optimizedMilliseconds" : 3.0690840000000001
+          },
+          {
+            "iteration" : 19,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 111.694542,
+            "optimizedMilliseconds" : 3.1196660000000001
+          },
+          {
+            "iteration" : 20,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 111.458417,
+            "optimizedMilliseconds" : 3.0288330000000001
+          },
+          {
+            "iteration" : 21,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 112.29425000000001,
+            "optimizedMilliseconds" : 3.1547499999999999
+          },
+          {
+            "iteration" : 22,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 111.30995799999999,
+            "optimizedMilliseconds" : 3.0421670000000001
+          },
+          {
+            "iteration" : 23,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 111.67075,
+            "optimizedMilliseconds" : 3.1357499999999998
+          },
+          {
+            "iteration" : 24,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 111.485625,
+            "optimizedMilliseconds" : 3.407791
+          },
+          {
+            "iteration" : 25,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 111.40925,
+            "optimizedMilliseconds" : 3.2118329999999999
+          },
+          {
+            "iteration" : 26,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 111.597084,
+            "optimizedMilliseconds" : 3.0803750000000001
+          },
+          {
+            "iteration" : 27,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 111.73266700000001,
+            "optimizedMilliseconds" : 3.1167090000000002
+          },
+          {
+            "iteration" : 28,
+            "legacyFirst" : true,
+            "legacyMilliseconds" : 111.42812499999999,
+            "optimizedMilliseconds" : 3.0796250000000001
+          },
+          {
+            "iteration" : 29,
+            "legacyFirst" : false,
+            "legacyMilliseconds" : 112.314875,
+            "optimizedMilliseconds" : 3.0465
+          }
+        ],
+        "summary" : {
+          "legacyMedianMilliseconds" : 111.7688545,
+          "legacyP95Milliseconds" : 119.9795,
+          "medianChangePercent" : -97.202299322124659,
+          "optimizedMedianMilliseconds" : 3.1269580000000001,
+          "optimizedP95Milliseconds" : 3.407791,
+          "p95ChangePercent" : -97.159688946861749
+        }
+      }
+    }
+  ],
+  "limitations" : "No import file parsing, real Keychain I\/O, disk-backed store, network, UI layout, cancellation, or complete main-thread trace. Commit duration is this synchronous call's elapsed time; memory is the cumulative XCTest process peak.",
+  "medianMethod" : "Mean of the two middle sorted samples",
+  "memory" : {
+    "peakResidentMemoryBytes" : 300646400,
+    "processIdentifier" : null,
+    "scope" : "Cumulative process-lifetime peak resident memory of the XCTest host, including earlier tests and fixtures in this process. Not a per-operation increment, not the QA app, and not the xcodebuild driver.",
+    "source" : "Darwin.getrusage(RUSAGE_SELF).ru_maxrss",
+    "unit" : "bytes"
+  },
+  "percentileMethod" : "Nearest rank: ceil(sampleCount * fraction) - 1; P95 is sorted sample 29 of 30",
+  "pureScope" : "Timed name allocator or legacy suffix scan plus UUID index or legacy first-match scan over identical value fixtures. Includes set\/index creation and output arrays; excludes fixture preparation and result comparison.",
+  "sampleIterations" : 30,
+  "targets" : {
+    "pureP95ReductionPercentAtLeast" : 30,
+    "stableCommitRegressionDefinition" : "Both median and P95 elapsed time increase by more than 10%",
+    "stableCommitRegressionPercentAtMost" : 10
+  },
+  "unit" : "milliseconds",
+  "warmupIterations" : 3
+}

@@ -108,6 +108,9 @@ struct ContentView: View {
     @State private var showingSessionExport = false
     @State private var editingServer: ServerRecord?
     @State private var serverPendingDeletion: ServerRecord?
+    /// Frozen when the confirmation opens; confirming never rebuilds it.
+    @State private var serverDeletionTarget: MachineDeletionTarget?
+    @State private var serverDeletionDetails: String?
     private var route: MainContentRoute {
         get { appState.route }
         nonmutating set { appState.route = newValue }
@@ -182,9 +185,12 @@ struct ContentView: View {
             )
             .navigationSplitViewColumnWidth(min: 210, ideal: 228, max: 260)
         } detail: {
-            detailContent
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color.appGround)
+            GeometryReader { geometry in
+                detailContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.appGround)
+                    .environment(\.macWorkspaceMetrics, MacWorkspaceMetrics(size: geometry.size))
+            }
         }
         .navigationSplitViewStyle(.balanced)
         .navigationTitle("ServerDash")
@@ -241,11 +247,19 @@ struct ContentView: View {
             )
         ) {
             Button("删除服务器", role: .destructive) {
-                guard let server = serverPendingDeletion else { return }
-                Task { await deleteServerAndReferences(server) }
+                guard let target = serverDeletionTarget else { return }
+                Task { await deleteServerAndReferences(target) }
             }
         } message: {
             Text(serverDeletionSummary)
+        }
+        .alert("删除未全部完成", isPresented: Binding(
+            get: { serverDeletionDetails != nil },
+            set: { if !$0 { serverDeletionDetails = nil } }
+        )) {
+            Button("好", role: .cancel) {}
+        } message: {
+            Text((serverDeletionDetails ?? "") + "\n\n待清理的凭据可在“机器”页重试。")
         }
     }
 
@@ -326,7 +340,7 @@ struct ContentView: View {
                 backTitle: origin.title,
                 onBack: returnToOrigin,
                 onEdit: { editingServer = selectedServer },
-                onDelete: { serverPendingDeletion = selectedServer }
+                onDelete: { requestServerDeletion(selectedServer) }
             )
         } else {
             switch sidebarDestination {
@@ -367,7 +381,7 @@ struct ContentView: View {
                     onImport: { showingSessionImport = true },
                     onExport: { showingSessionExport = true },
                     onEdit: { editingServer = $0 },
-                    onDelete: { serverPendingDeletion = $0 }
+                    onDelete: { requestServerDeletion($0) }
                 )
             case .identities:
                 IdentityManagementView()
@@ -435,51 +449,42 @@ struct ContentView: View {
     }
 
     @MainActor
-    private func deleteServerAndReferences(_ server: ServerRecord) async {
+    private func requestServerDeletion(_ server: ServerRecord?) {
+        guard let server else { return }
         do {
-            let proxySecretAccounts = connectionRoutes
-                .filter { $0.serverID == server.id }
-                .compactMap { $0.route?.proxy?.secretAccount }
-            let victimRules = portForwardRules.filter { $0.serverID == server.id }
-            try await appState.stopPortForwards(
-                ruleIDs: victimRules.map(\.id),
-                serverID: server.id
-            )
-            for rule in victimRules {
-                modelContext.delete(rule)
-            }
-            for connectionRoute in connectionRoutes where connectionRoute.serverID == server.id {
-                modelContext.delete(connectionRoute)
-            }
-            for settings in try modelContext.fetch(FetchDescriptor<SSHAdvancedSettingsRecord>()) where settings.serverID == server.id {
-                modelContext.delete(settings)
-            }
-            try KeychainService.deletePassword(for: server.id)
-            try? KeychainService.deleteSecret(
-                account: KeychainService.passphraseAccount(for: server.id)
-            )
-            appState.removeRuntimeData(for: server.id)
-            modelContext.delete(server)
-            try modelContext.save()
-            for account in proxySecretAccounts {
-                try? KeychainService.deleteSecret(account: account)
-            }
-            if route.serverID == server.id {
+            serverDeletionTarget = try .ssh(server, context: modelContext)
+            serverPendingDeletion = server
+        } catch {
+            serverDeletionTarget = nil
+            serverDeletionDetails = error.localizedDescription
+        }
+    }
+
+    @MainActor
+    private func deleteServerAndReferences(_ target: MachineDeletionTarget) async {
+        defer { serverPendingDeletion = nil; serverDeletionTarget = nil }
+        let serverID = target.id
+        // Same engine as the machine page: tunnels stop first, the database is
+        // saved in an isolated context, and credentials are removed only after
+        // that save succeeds.
+        let report = await MachineDeletionCoordinator.shared.delete(
+            [target],
+            store: SwiftDataMachineDeletionStore(container: modelContext.container),
+            runtime: AppStateMachineDeletionRuntime(appState: appState)
+        )
+        if report.deletedKeys.contains(MachineKey(kind: .ssh, id: serverID)) {
+            if route.serverID == serverID {
                 route = route.returningToOrigin
             }
             EventLogStore.append(
-                serverID: server.id,
+                serverID: serverID,
                 module: .data,
-                message: "已删除服务器配置及连接引用"
+                level: report.isCompleteSuccess ? "info" : "warn",
+                message: report.isCompleteSuccess ? "已删除服务器配置及连接引用" : "已删除服务器配置，本机凭据待清理"
             )
-        } catch {
-            EventLogStore.append(
-                serverID: server.id,
-                module: .data,
-                level: "error",
-                message: "删除服务器失败"
-            )
+        } else {
+            EventLogStore.append(serverID: serverID, module: .data, level: "error", message: "删除服务器失败，配置与凭据已保留")
         }
-        serverPendingDeletion = nil
+        if !report.isCompleteSuccess { serverDeletionDetails = report.details }
     }
 }

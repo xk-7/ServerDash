@@ -672,6 +672,46 @@ final class SessionTransferSafetyTests: XCTestCase {
     }
 }
 
+private func legacySessionImportAllocateName(_ base: String, usedNames: inout Set<String>) -> String {
+    guard usedNames.contains(base.lowercased()) else {
+        usedNames.insert(base.lowercased())
+        return base
+    }
+    var suffix = 2
+    while usedNames.contains("\(base) (\(suffix))".lowercased()) { suffix += 1 }
+    let value = "\(base) (\(suffix))"
+    usedNames.insert(value.lowercased())
+    return value
+}
+
+final class SessionImportNameAllocatorTests: XCTestCase {
+    func testNumberingPreservesHolesCaseAndExplicitNumberedBases() {
+        var allocator = SessionImportNameAllocator(existingNames: ["HOST", "Host (2)", "Host (4)"])
+        let names = ["Host", "host", "Host (2)", "HOST", "Host (2)"].map { allocator.allocate($0) }
+        XCTAssertEqual(names, ["Host (3)", "host (5)", "Host (2) (2)", "HOST (6)", "Host (2) (3)"])
+    }
+
+    func testAllocatorMatchesLegacyResultsAcrossInterleavedNameFamilies() {
+        let existing = ["Server", "server (2)", "Server (4)", "数据库", "数据库 (3)", "Server (2) (2)"]
+        let bases = ["Server", "server", "SERVER", "Server (2)", "数据库", "数据库 (2)", "新主机", "", "İstanbul", "i̇stanbul"]
+        var allocator = SessionImportNameAllocator(existingNames: existing)
+        var legacyNames = Set(existing.map { $0.lowercased() })
+        for index in 0..<1_024 {
+            let base = bases[(index * 7) % bases.count]
+            XCTAssertEqual(allocator.allocate(base), legacySessionImportAllocateName(base, usedNames: &legacyNames))
+        }
+    }
+
+    func testRepeatedFamilyAdvancesSuffixWithoutRescanningOccupiedPrefix() {
+        var allocator = SessionImportNameAllocator(existingNames: ["Host", "Host (2)", "Host (3)"])
+        let names = (0..<1_000).map { _ in allocator.allocate("Host") }
+        XCTAssertEqual(names.first, "Host (4)")
+        XCTAssertEqual(names.last, "Host (1003)")
+        XCTAssertEqual(Set(names).count, 1_000)
+        XCTAssertEqual(allocator.suffixProbeCount, 1_002)
+    }
+}
+
 @MainActor
 final class SessionImportCommitterTests: XCTestCase {
     func testPlaintextPasswordIsNotPersistedWithoutExplicitAuthorization() throws {
@@ -781,6 +821,97 @@ final class SessionImportCommitterTests: XCTestCase {
         XCTAssertTrue(server.privateKeyPath.isEmpty)
         XCTAssertNil(try KeychainService.password(for: server.id))
         XCTAssertNil(credential.password())
+    }
+
+    func testBatchNamesFollowPreviewOrderAndOnlyIncludedCandidatesConsumeSuffixes() throws {
+        let container = try PersistenceController.makeInMemoryContainer()
+        let context = ModelContext(container)
+        let existing = ["HOST", "Host (2)", "Host (4)"].enumerated().map { index, name in
+            ServerRecord(name: name, host: "existing-\(index).example.com", username: "root")
+        }
+        existing.forEach { context.insert($0) }
+        try context.save()
+        let names = [" Host ", "host", "Host", "Host (2)", "HOST", "Host", " \n "]
+        let candidates = names.enumerated().map { index, name in
+            SessionImportCandidate(
+                record: .init(name: name, host: "import-\(index).example.com", username: "root"),
+                source: .serverDash,
+                sourcePath: "sessions.json",
+                errors: index == 4 ? ["Invalid fixture"] : [],
+                isDuplicate: index == 2 || index == 3
+            )
+        }
+        let preview = SessionImportPreview(requestedSource: .serverDash, detectedSources: [.serverDash],
+                                           candidates: candidates, warnings: [])
+        let result = try SessionImportCommitter.commit(
+            .init(preview: preview, selectedIDs: Set(candidates.enumerated().filter { $0.offset != 5 }.map { $0.element.id }),
+                  duplicateOverrideIDs: [candidates[3].id]),
+            importPlaintextPasswords: false,
+            existingServers: existing,
+            context: context
+        )
+        let imported = try context.fetch(FetchDescriptor<ServerRecord>()).filter { $0.host.hasPrefix("import-") }
+        let byHost = Dictionary(uniqueKeysWithValues: imported.map { ($0.host, $0.name) })
+        XCTAssertEqual(result, .init(importedCount: 4, skippedCount: 3, passwordCount: 0))
+        XCTAssertEqual(byHost, ["import-0.example.com": "Host (3)", "import-1.example.com": "host (5)",
+                                "import-3.example.com": "Host (2) (2)", "import-6.example.com": "import-6.example.com"])
+    }
+
+    func testDuplicateIdentityIDsPreserveFirstMappedIdentity() throws {
+        let sharedID = UUID()
+        let first = IdentityRecord(id: sharedID, name: "First", username: " first-user ", authentication: .privateKey)
+        let second = IdentityRecord(id: sharedID, name: "Second", username: "second-user", authentication: .password)
+        let candidate = makeCandidate(credential: EphemeralSessionCredential(password: "must-not-save"))
+        let container = try PersistenceController.makeInMemoryContainer()
+        let context = ModelContext(container)
+        context.insert(first)
+        try context.save()
+        let store = SessionImportCredentialStore(
+            savePassword: { _, _ in XCTFail("A mapped identity must retain its credentials") },
+            deletePassword: { _ in XCTFail("No credential should have been written") }
+        )
+        let result = try SessionImportCommitter.commit(
+            .init(preview: makePreview(candidate), selectedIDs: [candidate.id], identityMappingIDs: [candidate.id: sharedID]),
+            importPlaintextPasswords: true,
+            existingServers: [],
+            existingIdentities: [first, second, first],
+            credentialStore: store,
+            context: context
+        )
+        let server = try XCTUnwrap(context.fetch(FetchDescriptor<ServerRecord>()).first)
+        XCTAssertEqual(server.identityID, sharedID)
+        XCTAssertEqual(server.username, "first-user")
+        XCTAssertEqual(server.authentication, .privateKey)
+        XCTAssertEqual(result.passwordCount, 0)
+        XCTAssertNil(candidate.credential?.password())
+    }
+
+    func testMissingMappedIdentityFallsBackToRecordAndAuthorizedCredential() throws {
+        let candidate = makeCandidate(credential: EphemeralSessionCredential(password: "authorized-fixture"))
+        let container = try PersistenceController.makeInMemoryContainer()
+        let context = ModelContext(container)
+        var writes: [(String, UUID)] = []
+        let store = SessionImportCredentialStore(
+            savePassword: { writes.append(($0, $1)) },
+            deletePassword: { _ in XCTFail("A successful import must not delete credentials") }
+        )
+        let result = try SessionImportCommitter.commit(
+            .init(preview: makePreview(candidate), selectedIDs: [candidate.id], identityMappingIDs: [candidate.id: UUID()]),
+            importPlaintextPasswords: true,
+            existingServers: [],
+            existingIdentities: [],
+            credentialStore: store,
+            context: context
+        )
+        let server = try XCTUnwrap(context.fetch(FetchDescriptor<ServerRecord>()).first)
+        XCTAssertNil(server.identityID)
+        XCTAssertEqual(server.username, "tester")
+        XCTAssertEqual(server.authentication, .password)
+        XCTAssertEqual(result, .init(importedCount: 1, skippedCount: 0, passwordCount: 1))
+        XCTAssertEqual(writes.count, 1)
+        XCTAssertEqual(writes.first?.0, "authorized-fixture")
+        XCTAssertEqual(writes.first?.1, server.id)
+        XCTAssertNil(candidate.credential?.password())
     }
 
     func testCredentialFailureRollsBackHostsDeletesWrittenSecretsAndClearsTemporaryValues() throws {
@@ -897,3 +1028,316 @@ final class SessionImportCommitterTests: XCTestCase {
         )
     }
 }
+
+#if os(macOS)
+@MainActor
+final class MacSessionImportPerformanceTests: XCTestCase {
+    private struct Fixture {
+        let existingNames: [String]
+        let records: [SessionTransferRecord]
+        let candidateIDs: [UUID]
+        let identityIDs: [UUID]
+        let mappingIDs: [UUID?]
+
+        init(count: Int) {
+            existingNames = (0..<32).flatMap { ["Host \($0)", "Host \($0) (2)", "Host \($0) (4)"] }
+            records = (0..<count).map { index in
+                let base = "Host \(index % 32)"
+                let name = index % 11 == 0 ? "\(base) (2)" : (index % 2 == 0 ? base : base.lowercased())
+                return SessionTransferRecord(
+                    name: " \(name) ", group: " Group \(index % 8) ", host: "import-\(index).example.com",
+                    port: 2_200 + index % 100, username: " record-user-\(index % 8) ",
+                    authentication: index % 2 == 0 ? .password : .keyThenPassword,
+                    notes: "Fixture \(index)", tags: ["tag-\(index % 8)", "shared"],
+                    defaultRemotePath: index % 3 == 0 ? " " : " /srv/\(index % 8) "
+                )
+            }
+            candidateIDs = (0..<count).map { _ in UUID() }
+            let identities = (0..<min(count, 1_024)).map { _ in UUID() }
+            identityIDs = identities + [identities[0]]
+            let missingID = UUID()
+            mappingIDs = (0..<count).map { index in
+                switch index % 4 {
+                case 0: nil
+                case 1: missingID
+                default: identities[(index * 37) % identities.count]
+                }
+            }
+        }
+
+        var bases: [String] { records.map { $0.name.trimmingCharacters(in: .whitespacesAndNewlines) } }
+    }
+
+    private struct PureOutput: Equatable {
+        let names: [String]
+        let identityOffsets: [Int?]
+    }
+
+    private struct ServerOutput: Equatable {
+        let name: String
+        let host: String
+        let port: Int
+        let username: String
+        let authentication: String
+        let privateKeyPath: String
+        let group: String
+        let tags: String
+        let notes: String
+        let identityID: UUID?
+        let remotePath: String
+
+        init(_ server: ServerRecord) {
+            name = server.name; host = server.host; port = server.port; username = server.username
+            authentication = server.authenticationRawValue; privateKeyPath = server.privateKeyPath
+            group = server.groupName; tags = server.tagsText; notes = server.notes
+            identityID = server.identityID; remotePath = server.defaultSFTPPath
+        }
+    }
+
+    private struct CommitOutput: Equatable {
+        let result: SessionImportResult
+        let servers: [ServerOutput]
+        let groups: [String]
+        let tags: [String]
+        let passwordWrites: Int
+        let credentialsCleared: Bool
+    }
+
+    private struct Sample {
+        let iteration: Int
+        let legacyFirst: Bool
+        let legacyMS: Double
+        let optimizedMS: Double
+
+        var json: [String: Any] {
+            ["iteration": iteration, "legacyFirst": legacyFirst,
+             "legacyMilliseconds": legacyMS, "optimizedMilliseconds": optimizedMS]
+        }
+    }
+
+    func testHostImportPerformanceBenchmark() throws {
+        guard ProcessInfo.processInfo.environment["SERVERDASH_RUN_HOST_BENCHMARKS"] == "1" else {
+            throw XCTSkip("Enable SERVERDASH_RUN_HOST_BENCHMARKS=1 for the optional Release benchmark")
+        }
+#if DEBUG
+        throw XCTSkip("The host import benchmark requires a Release test host")
+#else
+        var reports: [[String: Any]] = []
+        var gates: [(count: Int, pureReduction: Double, commitMedianChange: Double, commitP95Change: Double)] = []
+        for count in [1_000, 10_000] {
+            let fixture = Fixture(count: count)
+            let bases = fixture.bases
+            var pureSamples: [Sample] = []
+            var commitSamples: [Sample] = []
+            for iteration in -3..<30 {
+                let legacyFirst = iteration % 2 == 0
+                let firstPure = timed { pure(fixture: fixture, bases: bases, legacy: legacyFirst) }
+                let secondPure = timed { pure(fixture: fixture, bases: bases, legacy: !legacyFirst) }
+                XCTAssertEqual(firstPure.output, secondPure.output)
+                let firstCommit = try measuredCommit(fixture: fixture, legacy: legacyFirst)
+                let secondCommit = try measuredCommit(fixture: fixture, legacy: !legacyFirst)
+                XCTAssertEqual(firstCommit.output, secondCommit.output)
+                XCTAssertEqual(firstCommit.output.result.importedCount, count)
+                XCTAssertTrue(firstCommit.output.credentialsCleared)
+                XCTAssertTrue(secondCommit.output.credentialsCleared)
+                if iteration >= 0 {
+                    pureSamples.append(.init(iteration: iteration, legacyFirst: legacyFirst,
+                                             legacyMS: legacyFirst ? firstPure.milliseconds : secondPure.milliseconds,
+                                             optimizedMS: legacyFirst ? secondPure.milliseconds : firstPure.milliseconds))
+                    commitSamples.append(.init(iteration: iteration, legacyFirst: legacyFirst,
+                                               legacyMS: legacyFirst ? firstCommit.milliseconds : secondCommit.milliseconds,
+                                               optimizedMS: legacyFirst ? secondCommit.milliseconds : firstCommit.milliseconds))
+                }
+            }
+            let pureSummary = summary(pureSamples)
+            let commitSummary = summary(commitSamples)
+            let pureReduction = 100 * (1 - percentile(pureSamples.map(\.optimizedMS), 0.95) / percentile(pureSamples.map(\.legacyMS), 0.95))
+            let commitMedianChange = 100 * (median(commitSamples.map(\.optimizedMS)) / median(commitSamples.map(\.legacyMS)) - 1)
+            let commitP95Change = 100 * (percentile(commitSamples.map(\.optimizedMS), 0.95) / percentile(commitSamples.map(\.legacyMS), 0.95) - 1)
+            gates.append((count, pureReduction, commitMedianChange, commitP95Change))
+            reports.append([
+                "candidateCount": count, "nameFamilyCount": 32, "existingServerCount": fixture.existingNames.count,
+                "identityCount": fixture.identityIDs.count - 1, "duplicateIdentityReferenceCount": 1,
+                "pureComputation": ["summary": pureSummary, "samples": pureSamples.map(\.json)],
+                "completeCommit": ["summary": commitSummary, "samples": commitSamples.map(\.json)]
+            ])
+        }
+        let report: [String: Any] = [
+            "benchmark": "host-import", "configuration": "Release", "warmupIterations": 3, "sampleIterations": 30,
+            "unit": "milliseconds", "percentileMethod": "Nearest rank: ceil(sampleCount * fraction) - 1; P95 is sorted sample 29 of 30",
+            "medianMethod": "Mean of the two middle sorted samples", "alternatingOrder": true,
+            "pureScope": "Timed name allocator or legacy suffix scan plus UUID index or legacy first-match scan over identical value fixtures. Includes set/index creation and output arrays; excludes fixture preparation and result comparison.",
+            "commitScope": "Synchronous MainActor commit call including filtering, model insertion, injected credential writes, current organization catalog inclusion, context.save, and temporary credential cleanup. Fresh in-memory container/context and identical input fields per old/new run; setup, fetch, snapshots, and comparisons excluded. The legacy replay retains the former suffix scan and first-match identity lookup with the same field normalization, credential cleanup, and current organization transaction steps. Generated server UUIDs and creation timestamps are excluded from equality comparisons.",
+            "limitations": "No import file parsing, real Keychain I/O, disk-backed store, network, UI layout, cancellation, or complete main-thread trace. Commit duration is this synchronous call's elapsed time; memory is the cumulative XCTest process peak.",
+            "environment": ["operatingSystem": ProcessInfo.processInfo.operatingSystemVersionString,
+                            "activeProcessorCount": ProcessInfo.processInfo.activeProcessorCount],
+            "memory": MacPerformanceResourceMetrics.cumulativeTestHostSnapshot(), "fixtures": reports,
+            "targets": ["pureP95ReductionPercentAtLeast": 30, "stableCommitRegressionPercentAtMost": 10,
+                        "stableCommitRegressionDefinition": "Both median and P95 elapsed time increase by more than 10%"]
+        ]
+        let data = try JSONSerialization.data(withJSONObject: report, options: [.prettyPrinted, .sortedKeys])
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("serverdash-host-import-benchmark.json")
+        try data.write(to: url, options: .atomic)
+        print("HOST_IMPORT_PERFORMANCE_JSON \(String(decoding: data, as: UTF8.self))")
+        print("HOST_IMPORT_PERFORMANCE_PATH \(url.path)")
+        for gate in gates {
+            XCTAssertGreaterThanOrEqual(gate.pureReduction, 30, "Pure P95 target for \(gate.count) hosts")
+            XCTAssertFalse(gate.commitMedianChange > 10 && gate.commitP95Change > 10,
+                           "Stable commit regression exceeds 10% for \(gate.count) hosts: median \(gate.commitMedianChange)%, P95 \(gate.commitP95Change)%")
+        }
+#endif
+    }
+
+    private func pure(fixture: Fixture, bases: [String], legacy: Bool) -> PureOutput {
+        if legacy {
+            var usedNames = Set(fixture.existingNames.map { $0.lowercased() })
+            let names = bases.map { legacySessionImportAllocateName($0, usedNames: &usedNames) }
+            let offsets = fixture.mappingIDs.map { id in id.flatMap { fixture.identityIDs.firstIndex(of: $0) } }
+            return .init(names: names, identityOffsets: offsets)
+        }
+        var allocator = SessionImportNameAllocator(existingNames: fixture.existingNames)
+        let identities = Dictionary(fixture.identityIDs.enumerated().map { ($0.element, $0.offset) },
+                                    uniquingKeysWith: { first, _ in first })
+        return .init(names: bases.map { allocator.allocate($0) },
+                     identityOffsets: fixture.mappingIDs.map { id in id.flatMap { identities[$0] } })
+    }
+
+    private func measuredCommit(fixture: Fixture, legacy: Bool) throws -> (milliseconds: Double, output: CommitOutput) {
+        try autoreleasepool {
+            let container = try PersistenceController.makeInMemoryContainer()
+            let context = ModelContext(container)
+            context.autosaveEnabled = false
+            let existing = fixture.existingNames.enumerated().map { index, name in
+                ServerRecord(name: name, host: "existing-\(index).example.com", username: "root")
+            }
+            let identities = fixture.identityIDs.dropLast().enumerated().map { index, id in
+                IdentityRecord(id: id, name: "Identity \(index)", username: " identity-user-\(index) ",
+                               authentication: index % 2 == 0 ? .privateKey : .password)
+            }
+            existing.forEach { context.insert($0) }
+            identities.forEach { context.insert($0) }
+            try context.save()
+            let candidates = fixture.records.enumerated().map { index, record in
+                SessionImportCandidate(id: fixture.candidateIDs[index], record: record, source: .serverDash,
+                                       sourcePath: "fixture.json", credential: .init(password: "fixture-secret"))
+            }
+            let mapping: [UUID: UUID] = Dictionary(uniqueKeysWithValues: fixture.mappingIDs.enumerated().compactMap { index, id in
+                id.map { (fixture.candidateIDs[index], $0) }
+            })
+            let selection = SessionImportSelection(
+                preview: .init(requestedSource: .serverDash, detectedSources: [.serverDash], candidates: candidates, warnings: []),
+                selectedIDs: Set(fixture.candidateIDs), identityMappingIDs: mapping
+            )
+            var writes = 0
+            let store = SessionImportCredentialStore(savePassword: { _, _ in writes += 1 }, deletePassword: { _ in })
+            let identityInputs = identities + [identities[0]]
+            let measured = try timed {
+                if legacy {
+                    return try legacyCommit(selection, existingServers: existing, existingIdentities: identityInputs,
+                                            credentialStore: store, context: context)
+                }
+                return try SessionImportCommitter.commit(selection, importPlaintextPasswords: true,
+                                                         existingServers: existing, existingIdentities: identityInputs,
+                                                         credentialStore: store, context: context)
+            }
+            let servers = try context.fetch(FetchDescriptor<ServerRecord>()).filter { $0.host.hasPrefix("import-") }
+                .sorted { $0.host < $1.host }.map { ServerOutput($0) }
+            let groups = try context.fetch(FetchDescriptor<MachineGroupRecord>()).map(\.name).sorted()
+            let tags = try context.fetch(FetchDescriptor<MachineTagRecord>()).map(\.name).sorted()
+            return (measured.milliseconds, .init(result: measured.output, servers: servers, groups: groups, tags: tags,
+                                                 passwordWrites: writes, credentialsCleared: candidates.allSatisfy { $0.credential?.password() == nil }))
+        }
+    }
+
+    private func legacyCommit(
+        _ selection: SessionImportSelection,
+        existingServers: [ServerRecord],
+        existingIdentities: [IdentityRecord],
+        credentialStore: SessionImportCredentialStore,
+        context: ModelContext
+    ) throws -> SessionImportResult {
+        defer { selection.preview.candidates.forEach { $0.credential?.clear() } }
+        let candidates = selection.preview.candidates.filter { candidate in
+            selection.selectedIDs.contains(candidate.id) && candidate.isValid
+                && (!candidate.isDuplicate || selection.duplicateOverrideIDs.contains(candidate.id))
+        }
+        guard !candidates.isEmpty else { throw SessionMigrationError.noSelection }
+        var usedNames = Set(existingServers.map { $0.displayName.lowercased() })
+        var inserted: [ServerRecord] = []
+        var passwordIDs: [UUID] = []
+        do {
+            for candidate in candidates {
+                let record = candidate.record
+                let id = UUID()
+                let mappedIdentity = selection.identityMappingIDs[candidate.id].flatMap { identityID in
+                    existingIdentities.first(where: { $0.id == identityID })
+                }
+                let baseName = record.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                    ? record.host : record.name.trimmingCharacters(in: .whitespacesAndNewlines)
+                let name = legacySessionImportAllocateName(baseName, usedNames: &usedNames)
+                let keyPath: String
+                if let value = SessionTransferSecurity.externalPrivateKeyPath(record.externalPrivateKeyPath),
+                   FileManager.default.isReadableFile(atPath: NSString(string: value).expandingTildeInPath) {
+                    keyPath = value
+                } else { keyPath = "" }
+                let group = record.group?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let remotePath = record.defaultRemotePath?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let server = ServerRecord(
+                    id: id, name: name, host: record.host.trimmingCharacters(in: .whitespacesAndNewlines), port: record.port,
+                    username: mappedIdentity?.username.trimmingCharacters(in: .whitespacesAndNewlines)
+                        ?? record.username.trimmingCharacters(in: .whitespacesAndNewlines),
+                    authentication: mappedIdentity?.authentication ?? record.authentication.authenticationMethod,
+                    privateKeyPath: mappedIdentity == nil ? keyPath : "", groupName: group.isEmpty ? "默认分组" : group,
+                    tagsText: record.tags.joined(separator: ", "), notes: record.notes ?? "", identityID: mappedIdentity?.id,
+                    defaultSFTPPath: remotePath.isEmpty ? "." : remotePath
+                )
+                context.insert(server)
+                inserted.append(server)
+                if mappedIdentity == nil, let password = candidate.credential?.password() {
+                    try credentialStore.savePassword(password, id)
+                    passwordIDs.append(id)
+                }
+            }
+            try MachineOrganization.include(names: inserted.map(\.groupName), tags: inserted.flatMap(\.tags), context: context)
+            try context.save()
+        } catch {
+            context.rollback()
+            var cleanupFailed = false
+            for id in passwordIDs {
+                do { try credentialStore.deletePassword(id) }
+                catch { cleanupFailed = true }
+            }
+            if cleanupFailed { throw SessionMigrationError.credentialCleanupFailed }
+            throw error
+        }
+        return .init(importedCount: inserted.count, skippedCount: selection.preview.candidates.count - inserted.count,
+                     passwordCount: passwordIDs.count)
+    }
+
+    private func timed<T>(_ operation: () throws -> T) rethrows -> (milliseconds: Double, output: T) {
+        let started = DispatchTime.now().uptimeNanoseconds
+        let output = try operation()
+        return (Double(DispatchTime.now().uptimeNanoseconds - started) / 1_000_000, output)
+    }
+
+    private func percentile(_ values: [Double], _ fraction: Double) -> Double {
+        let sorted = values.sorted()
+        return sorted[min(sorted.count - 1, max(0, Int(ceil(Double(sorted.count) * fraction)) - 1))]
+    }
+
+    private func median(_ values: [Double]) -> Double {
+        let sorted = values.sorted()
+        return (sorted[(sorted.count - 1) / 2] + sorted[sorted.count / 2]) / 2
+    }
+
+    private func summary(_ samples: [Sample]) -> [String: Double] {
+        let legacy = samples.map(\.legacyMS), optimized = samples.map(\.optimizedMS)
+        let legacyP95 = percentile(legacy, 0.95), optimizedP95 = percentile(optimized, 0.95)
+        let legacyMedian = median(legacy), optimizedMedian = median(optimized)
+        return ["legacyMedianMilliseconds": legacyMedian, "optimizedMedianMilliseconds": optimizedMedian,
+                "legacyP95Milliseconds": legacyP95, "optimizedP95Milliseconds": optimizedP95,
+                "medianChangePercent": 100 * (optimizedMedian / legacyMedian - 1),
+                "p95ChangePercent": 100 * (optimizedP95 / legacyP95 - 1)]
+    }
+}
+#endif

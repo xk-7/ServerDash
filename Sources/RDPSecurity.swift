@@ -22,6 +22,7 @@ enum RDPCredentials {
         return password
     }
     static func save(_ password: String, id: UUID) throws {
+        defer { CredentialRevisionLedger.shared.bump(CredentialRevisionLedger.rdpKey(id)) }
         let query = base(id)
         let attributes: [String: Any] = [kSecValueData as String: Data(password.utf8),
             kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
@@ -30,6 +31,7 @@ enum RDPCredentials {
         guard status == errSecSuccess else { throw KeychainError.unexpectedStatus(status) }
     }
     static func delete(_ id: UUID) throws {
+        defer { CredentialRevisionLedger.shared.bump(CredentialRevisionLedger.rdpKey(id)) }
         let status = SecItemDelete(base(id) as CFDictionary)
         guard status == errSecSuccess || status == errSecItemNotFound else { throw KeychainError.unexpectedStatus(status) }
     }

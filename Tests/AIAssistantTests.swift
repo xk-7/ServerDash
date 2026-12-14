@@ -293,10 +293,17 @@ final class AIWorkspaceTests: XCTestCase {
         try settings.save(configuration, key: nil)
         let folder = FileManager.default.temporaryDirectory.appendingPathComponent("serverdash-ai-qa", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        for (scheme, name, width) in [(ColorScheme.light, "ops-light", 390.0), (.dark, "ops-dark", 390.0), (.light, "ops-narrow", 340.0), (.light, "general-light", 640.0)] {
+        let layouts: [(ColorScheme, String, CGFloat, CGFloat, Bool)] = [
+            (.light, "ops-light", 390, 760, false), (.dark, "ops-dark", 390, 760, false),
+            (.light, "ops-narrow", 340, 760, false), (.light, "general-light", 640, 760, false),
+            (.light, "inspector-short-light", 340, 520, true),
+            (.dark, "inspector-short-dark", 390, 520, true),
+        ]
+        for (scheme, name, width, height, embedded) in layouts {
             let general = name == "general-light"
-            let root = NSHostingView(rootView: AIChatView(mode: general ? .general : .ops, controller: general ? nil : controller, pane: controller.ai, workspace: workspace, settings: settings).environment(\.colorScheme, scheme))
-            root.frame = NSRect(x: 0, y: 0, width: width, height: 760)
+            controller.ai.draft = embedded ? Array(repeating: "待检查的日志内容，不会发送", count: 8).joined(separator: "\n") : ""
+            let root = NSHostingView(rootView: AIChatView(mode: general ? .general : .ops, controller: general ? nil : controller, pane: controller.ai, workspace: workspace, settings: settings, isEmbeddedInInspector: embedded).environment(\.colorScheme, scheme))
+            root.frame = NSRect(x: 0, y: 0, width: width, height: height)
             let window = NSWindow(contentRect: root.frame, styleMask: [.borderless], backing: .buffered, defer: false)
             window.contentView = root; window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
             window.orderFront(nil); root.layoutSubtreeIfNeeded()

@@ -90,28 +90,85 @@ struct RecordingSettingsView: View {
     }
 }
 
+/// Navigation owns only the visible pane. The library's player stays alive
+/// when a window crosses the split-view breakpoint or returns to the list.
+struct RecordingLibraryNavigation: Equatable {
+    enum Presentation: Equatable { case split, library, playback }
+    private(set) var selection: URL?
+    private(set) var showsPlayback = false
+
+    func presentation(width: CGFloat) -> Presentation {
+        width < MacWorkspaceMetrics.compactWidth ? (showsPlayback ? .playback : .library) : .split
+    }
+
+    mutating func open(_ url: URL) { selection = url; showsPlayback = true }
+    mutating func showLibrary() { showsPlayback = false }
+    mutating func clear() { selection = nil; showsPlayback = false }
+}
+
 struct RecordingLibraryView: View {
     @ObservedObject private var store = RecordingStore.shared
     @StateObject private var player = RecordingPlayer()
     @State private var search = ""
-    @State private var selection: URL?
+    @State private var navigation = RecordingLibraryNavigation()
     @State private var pendingTrash: RecordingListItem?
     @State private var export = false
     private var items: [RecordingListItem] {
         store.items.filter { search.isEmpty || $0.url.lastPathComponent.localizedCaseInsensitiveContains(search) }
     }
     var body: some View {
-        HSplitView {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
+        GeometryReader { geometry in
+            let metrics = MacWorkspaceMetrics(size: geometry.size)
+            switch navigation.presentation(width: geometry.size.width) {
+            case .split:
+                HSplitView {
+                    libraryColumn(metrics: metrics)
+                        .frame(minWidth: 230, idealWidth: 290, maxWidth: 370)
+                    playbackColumn(metrics: metrics, showsBack: false)
+                        .frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
+                }
+            case .library:
+                libraryColumn(metrics: metrics)
+            case .playback:
+                playbackColumn(metrics: metrics, showsBack: true)
+            }
+        }
+        .task { store.refresh() }
+        .onDisappear { player.close() }
+        .sheet(isPresented: $export) {
+            if let doc = player.document { GIFExportView(document: doc) }
+        }
+        .confirmationDialog("将录制移到废纸篓？", isPresented: Binding(get: { pendingTrash != nil }, set: { if !$0 { pendingTrash = nil } })) {
+            Button("移到废纸篓", role: .destructive) {
+                if let item = pendingTrash {
+                    if navigation.selection == item.url || player.document?.url == item.url {
+                        player.close()
+                        navigation.clear()
+                    }
+                    store.trash(item)
+                }
+                pendingTrash = nil
+            }
+            Button("取消", role: .cancel) { pendingTrash = nil }
+        } message: { Text("可以从系统废纸篓恢复。") }
+    }
+
+    private func libraryColumn(metrics: MacWorkspaceMetrics) -> some View {
+        VStack(alignment: .leading, spacing: AppleDesign.Spacing.xs) {
+                HStack(spacing: AppleDesign.Spacing.xs) {
                     Text("录制").font(.title2.bold())
                     Spacer()
                     Button { store.refresh() } label: { Image(systemName: "arrow.clockwise") }.accessibilityLabel("刷新录制列表")
                 }
                 TextField("搜索录制名称", text: $search).textFieldStyle(.roundedBorder)
                 Button("打开录制文件…", action: openFile)
+                if let url = navigation.selection, !navigation.showsPlayback {
+                    Button("返回当前回放", systemImage: "play.rectangle") { navigation.open(url) }
+                }
                 if store.loading { ProgressView() }
-                List(selection: $selection) {
+                List(selection: Binding(get: { navigation.selection }, set: { url in
+                    if let url { selectRecording(url) }
+                })) {
                     ForEach(items) { item in
                         VStack(alignment: .leading, spacing: 4) {
                             Label(item.url.deletingPathExtension().lastPathComponent,
@@ -122,6 +179,8 @@ struct RecordingLibraryView: View {
                             if store.activeURLs.contains(item.url) { Text("正在录制或保存").font(.caption).foregroundStyle(.red) }
                             else if item.partial { Text("未正常结束 · 选择后恢复有效片段").font(.caption).foregroundStyle(.orange) }
                         }.padding(.vertical, 4).tag(item.url)
+                            .contentShape(Rectangle())
+                            .onTapGesture { selectRecording(item.url) }
                             .contextMenu {
                                 Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([item.url]) }
                                 Button("移到废纸篓", role: .destructive) { pendingTrash = item }
@@ -135,12 +194,26 @@ struct RecordingLibraryView: View {
                 }
                 Text("录制只保存在本机，不会自动上传。")
                     .font(.caption).foregroundStyle(.secondary)
-            }.padding().frame(minWidth: 230, idealWidth: 290, maxWidth: 370)
-            VStack(spacing: 12) {
+        }
+        .padding(metrics.pagePadding)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .accessibilityIdentifier("mac.recordings.library")
+    }
+
+    private func playbackColumn(metrics: MacWorkspaceMetrics, showsBack: Bool) -> some View {
+            VStack(spacing: metrics.sectionSpacing) {
+                if showsBack {
+                    HStack(spacing: AppleDesign.Spacing.xs) {
+                        Button("录制列表", systemImage: "chevron.left") { navigation.showLibrary() }
+                            .accessibilityIdentifier("mac.recordings.back")
+                        Spacer()
+                        Button("打开录制文件…", action: openFile)
+                    }
+                }
                 if let document = player.document {
-                    HStack {
+                    HStack(spacing: AppleDesign.Spacing.xs) {
                         VStack(alignment: .leading) {
-                            Text(document.header.name).font(.headline)
+                            Text(document.header.name).font(.headline).lineLimit(1).help(document.header.name)
                             Text(document.header.date, style: .date).font(.caption).foregroundStyle(.secondary)
                         }
                         Spacer()
@@ -161,52 +234,70 @@ struct RecordingLibraryView: View {
                         description: Text("连接 SSH 后，在终端工具栏点击“录制”。也可以打开本地 .sdrec 文件。"))
                 }
                 if let message = player.message { Text(message).foregroundStyle(.orange).font(.callout) }
-            }.padding().frame(minWidth: 420, maxWidth: .infinity, maxHeight: .infinity)
-        }
-        .task { store.refresh() }
-        .onDisappear { player.close() }
-        .onChange(of: selection) { _, url in
-            guard let url else { return }
-            guard !store.activeURLs.contains(url) else { player.close(); player.message = "请先停止并保存录制。"; return }
-            do { player.open(url, lease: try RecordingSettings.shared.lease()) }
-            catch { store.message = RecordingError.directory.localizedDescription }
-        }
-        .sheet(isPresented: $export) {
-            if let doc = player.document { GIFExportView(document: doc) }
-        }
-        .confirmationDialog("将录制移到废纸篓？", isPresented: Binding(get: { pendingTrash != nil }, set: { if !$0 { pendingTrash = nil } })) {
-            Button("移到废纸篓", role: .destructive) {
-                if let item = pendingTrash {
-                    if player.document?.url == item.url { player.close(); selection = nil }
-                    store.trash(item)
-                }
-                pendingTrash = nil
             }
-            Button("取消", role: .cancel) { pendingTrash = nil }
-        } message: { Text("可以从系统废纸篓恢复。") }
+            .padding(metrics.pagePadding)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .accessibilityIdentifier("mac.recordings.playback")
     }
     private func playbackControls(duration: Double) -> some View {
-        VStack {
+        VStack(spacing: AppleDesign.Spacing.xs) {
             Slider(value: Binding(get: { player.position }, set: { player.seek($0) }), in: 0...max(0.001, duration))
                 .accessibilityLabel("回放时间轴")
-            HStack {
-                Button { player.seek(player.position - 10) } label: { Image(systemName: "gobackward.10") }.accessibilityLabel("后退十秒")
-                Button { player.toggle() } label: { Image(systemName: player.playing ? "pause.fill" : "play.fill") }
-                    .accessibilityLabel(player.playing ? "暂停" : "播放")
-                Button { player.seek(player.position + 10) } label: { Image(systemName: "goforward.10") }.accessibilityLabel("前进十秒")
-                Text("\(recordingTime(player.position)) / \(recordingTime(duration))").font(.caption.monospacedDigit())
-                Spacer()
-                Picker("速度", selection: $player.speed) {
-                    ForEach([0.25, 0.5, 1, 2, 4, 8], id: \.self) { Text("\($0.formatted())×").tag($0) }
-                }.frame(width: 120)
-                Toggle("跳过空闲", isOn: $player.skipIdle).help("将超过两秒的输出空闲压缩为两秒")
-            }.controlSize(.regular)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: AppleDesign.Spacing.xs) {
+                    transportControls(duration: duration)
+                    Spacer(minLength: AppleDesign.Spacing.xs)
+                    playbackOptions
+                }
+                VStack(alignment: .leading, spacing: AppleDesign.Spacing.xs) {
+                    transportControls(duration: duration)
+                    HStack { Spacer(minLength: 0); playbackOptions }
+                }
+            }
+            .controlSize(.regular)
         }
     }
+
+    private func transportControls(duration: Double) -> some View {
+        HStack(spacing: AppleDesign.Spacing.xs) {
+            Button { player.seek(player.position - 10) } label: { Image(systemName: "gobackward.10") }.accessibilityLabel("后退十秒")
+            Button { player.toggle() } label: { Image(systemName: player.playing ? "pause.fill" : "play.fill") }
+                .accessibilityLabel(player.playing ? "暂停" : "播放")
+            Button { player.seek(player.position + 10) } label: { Image(systemName: "goforward.10") }.accessibilityLabel("前进十秒")
+            Text("\(recordingTime(player.position)) / \(recordingTime(duration))")
+                .font(.caption.monospacedDigit()).fixedSize()
+        }
+    }
+
+    private var playbackOptions: some View {
+        HStack(spacing: AppleDesign.Spacing.xs) {
+            Picker("速度", selection: $player.speed) {
+                ForEach([0.25, 0.5, 1, 2, 4, 8], id: \.self) { Text("\($0.formatted())×").tag($0) }
+            }.frame(width: 120)
+            Toggle("跳过空闲", isOn: $player.skipIdle).help("将超过两秒的输出空闲压缩为两秒").fixedSize()
+        }
+    }
+
+    private func selectRecording(_ url: URL) {
+        let previous = navigation.selection
+        navigation.open(url)
+        guard !store.activeURLs.contains(url) else { player.close(); player.message = "请先停止并保存录制。"; return }
+        guard player.document?.url != url, !(player.loading && previous == url) else { return }
+        do { player.open(url, lease: try RecordingSettings.shared.lease()) }
+        catch {
+            player.close()
+            player.message = RecordingError.directory.localizedDescription
+        }
+    }
+
     private func openFile() {
         let panel = NSOpenPanel(); panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [UTType(filenameExtension: "sdrec") ?? .data, UTType(filenameExtension: "partial") ?? .data]
         guard panel.runModal() == .OK, let url = panel.url else { return }
+        let previous = navigation.selection
+        navigation.open(url)
+        guard !store.activeURLs.contains(url) else { player.close(); player.message = "请先停止并保存录制。"; return }
+        guard player.document?.url != url, !(player.loading && previous == url) else { return }
         let scoped = url.startAccessingSecurityScopedResource()
         player.open(url, lease: RecordingDirectoryLease(url, scoped: scoped))
     }
@@ -232,43 +323,52 @@ struct GIFExportView: View {
             errorMessage: error,
             saveDisabled: running,
             maxContentWidth: 620,
-            scrollsContent: false,
+            scrollsContent: true,
             onCancel: {
                 if running { task?.cancel() } else { dismiss() }
             },
             onSave: startExport
         ) {
-            VStack(spacing: 12) {
-            if let preview { Image(decorative: preview, scale: 1).resizable().scaledToFit().frame(height: 190) }
-            Form {
-                HStack {
+            VStack(alignment: .leading, spacing: AppleDesign.Spacing.sm) {
+                if let preview {
+                    GeometryReader { geometry in
+                        Image(decorative: preview, scale: 1)
+                            .resizable().scaledToFit()
+                            .frame(width: geometry.size.width, height: 190)
+                    }
+                    .frame(height: 190)
+                    .accessibilityLabel("GIF 导出预览")
+                }
+                Form {
                     TextField("开始（秒）", value: $options.start, format: .number.grouping(.never))
                         .accessibilityIdentifier("mac.recording-config.start")
                     TextField("结束（秒）", value: $options.end, format: .number.grouping(.never))
                         .accessibilityIdentifier("mac.recording-config.end")
+                    Stepper("帧率：\(options.fps) FPS", value: $options.fps, in: 1...30)
+                    Stepper("画质：\(options.quality) / 30", value: $options.quality, in: 1...30)
+                    TextField("水印（可选）", text: $options.watermark)
+                        .accessibilityIdentifier("mac.recording-config.watermark")
                 }
-                Stepper("帧率：\(options.fps) FPS", value: $options.fps, in: 1...30)
-                Stepper("画质：\(options.quality) / 30", value: $options.quality, in: 1...30)
-                TextField("水印（可选）", text: $options.watermark)
-                    .accessibilityIdentifier("mac.recording-config.watermark")
+                .formStyle(.columns)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .disabled(running)
                 let size = options.dimensions(document)
                 Text("\(size.width) × \(size.height) 像素 · 原尺寸 \(Int(options.scale * 100))% · 最多五分钟")
                     .font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
                 Text("画质决定像素缩放，水印占用独立底部区域。分享前请检查画面中是否包含敏感信息。")
                     .font(.caption).foregroundStyle(.secondary)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .disabled(running)
-            if running { ProgressView(value: progress) }
-            if let savedURL {
-                HStack {
-                    Button("复制 GIF 文件") { NSPasteboard.general.clearContents(); NSPasteboard.general.writeObjects([savedURL as NSURL]) }
-                    ShareLink(item: savedURL) { Label("分享", systemImage: "square.and.arrow.up") }
-                    Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([savedURL]) }
+                    .fixedSize(horizontal: false, vertical: true)
+                if running { ProgressView(value: progress) }
+                if let savedURL {
+                    HStack(spacing: AppleDesign.Spacing.xs) {
+                        Button("复制 GIF 文件") { NSPasteboard.general.clearContents(); NSPasteboard.general.writeObjects([savedURL as NSURL]) }
+                        ShareLink(item: savedURL) { Label("分享", systemImage: "square.and.arrow.up") }
+                        Button("在 Finder 中显示") { NSWorkspace.shared.activateFileViewerSelecting([savedURL]) }
+                    }
                 }
             }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(maxWidth: .infinity, alignment: .leading)
         }
         .frame(minWidth: 520, idealWidth: 620, minHeight: 420, idealHeight: 560)
         .background(.background)

@@ -222,6 +222,11 @@ struct ServerEditorView: View {
     @State private var sshTestFeedback: SSHTestFeedback?
     @State private var advanced = SSHAdvancedSettingsDraft.default
     @State private var showsRoute = false
+    /// The stored host as this form first loaded it; saves compare with it.
+    @State private var baseline: ServerEditorBaseline?
+    /// Advanced settings as this form loaded them; every save writes the
+    /// whole set, so a newer value saved elsewhere must not be reverted.
+    @State private var advancedBaseline: SSHAdvancedSettingsDraft?
     @FocusState private var focusedField: ServerEditorFocusField?
 
     init(server: ServerRecord?, onSave: ((ServerRecord) -> Void)? = nil) {
@@ -245,6 +250,7 @@ struct ServerEditorView: View {
         _notes = State(initialValue: server?.notes ?? "")
         _enableDashboardMonitor = State(initialValue: server?.enableDashboardMonitor ?? true)
         _defaultSFTPPath = State(initialValue: server?.defaultSFTPPath ?? ".")
+        _baseline = State(initialValue: server.map(ServerEditorBaseline.init))
     }
 
     var body: some View {
@@ -389,7 +395,10 @@ struct ServerEditorView: View {
         .interactiveDismissDisabled(isValidating)
         .task {
             applySelectedIdentity()
-            if let server { advanced = SSHAdvancedSettingsRecord.load(serverID: server.id, in: modelContext) }
+            if let server, advancedBaseline == nil {
+                advanced = SSHAdvancedSettingsRecord.load(serverID: server.id, in: ModelContext(modelContext.container))
+                advancedBaseline = advanced
+            }
         }
         .alert(
             appState.pendingTrust?.replacing == true ? "主机密钥已变化" : "确认 SSH 主机指纹",
@@ -698,6 +707,22 @@ struct ServerEditorView: View {
         try advanced.validate()
         let record: ServerRecord
         if let server {
+            // Editing must update the entity this form was opened for. If it
+            // was deleted (or recreated under the same UUID) elsewhere, throw
+            // before any write; the surrounding Keychain transaction then
+            // restores the credentials it changed.
+            let serverID = server.id
+            let persisted = try ModelContext(modelContext.container)
+                .fetch(FetchDescriptor<ServerRecord>(predicate: #Predicate { $0.id == serverID })).first
+            // Another form may have saved this host since this one opened;
+            // never write the older draft over it.
+            guard let persisted, persisted.persistentModelID == server.persistentModelID,
+                  let baseline, ServerEditorBaseline(persisted) == baseline,
+                  let advancedBaseline,
+                  SSHAdvancedSettingsRecord.load(serverID: serverID, in: ModelContext(modelContext.container)) == advancedBaseline
+            else {
+                throw ServerEditorStaleError()
+            }
             record = server
             record.name = name.trimmingCharacters(in: .whitespacesAndNewlines)
             record.host = host.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -736,6 +761,8 @@ struct ServerEditorView: View {
             try SSHAdvancedSettingsRecord.upsert(serverID: record.id, settings: advanced, in: modelContext)
             try MachineOrganization.include(names: [record.groupName], tags: record.tags, context: modelContext)
             try modelContext.save()
+            baseline = ServerEditorBaseline(record)
+            advancedBaseline = advanced
             // Update only cached configuration and monitoring membership after
             // persistence succeeds. Existing terminal/session controllers keep
             // their current generation and consume this on the next connection.
@@ -785,5 +812,31 @@ private enum ValidationError: LocalizedError {
 
     var errorDescription: String? {
         "使用密码认证时必须提供密码。"
+    }
+}
+
+struct ServerEditorStaleError: LocalizedError {
+    var errorDescription: String? {
+        "此主机在打开编辑器后已在其他位置删除、重建或修改，未保存任何更改，也未写入凭据；已保存的新内容保持不变，当前草稿仍保留在表单中。请关闭编辑器后重新打开以载入最新内容。"
+    }
+}
+
+/// Every stored host field the SSH form edits, captured when it opens.
+/// Verification status and connection timestamps are not form edits.
+struct ServerEditorBaseline: Equatable {
+    let entity: PersistentIdentifier
+    let name, host, username, authentication, privateKeyPath, groupName, tagsText, notes, defaultSFTPPath: String
+    let port: Int
+    let identityID: UUID?
+    let enableDashboardMonitor: Bool
+
+    @MainActor
+    init(_ server: ServerRecord) {
+        entity = server.persistentModelID
+        name = server.name; host = server.host; username = server.username
+        authentication = server.authenticationRawValue; privateKeyPath = server.privateKeyPath
+        groupName = server.groupName; tagsText = server.tagsText; notes = server.notes
+        defaultSFTPPath = server.defaultSFTPPath; port = server.port; identityID = server.identityID
+        enableDashboardMonitor = server.enableDashboardMonitor
     }
 }

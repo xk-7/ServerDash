@@ -60,17 +60,18 @@ struct ProfessionalConnectionsView: View {
     }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: AppleDesign.Spacing.lg) {
-                header
-                importCard
-                proxyCard
-                routeCard
-                if !routeOnly { tunnelRuleCard }
+        GeometryReader { geometry in
+            let metrics = MacWorkspaceMetrics(size: geometry.size)
+            ScrollView {
+                VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
+                    header
+                    importCard(metrics: metrics)
+                    proxyCard(metrics: metrics)
+                    routeCard(metrics: metrics)
+                    if !routeOnly { tunnelRuleCard(metrics: metrics) }
+                }
+                .macPageContent(metrics: metrics, maximumWidth: AppleDesign.Layout.readingWidth)
             }
-            .padding(AppleDesign.Spacing.lg)
-            .frame(maxWidth: AppleDesign.Layout.readingWidth, alignment: .leading)
-            .frame(maxWidth: .infinity)
         }
         .task {
             if configURL == nil,
@@ -122,9 +123,15 @@ struct ProfessionalConnectionsView: View {
         ) { EmptyView() }
     }
 
-    private var importCard: some View {
+    private func fieldLayout(metrics: MacWorkspaceMetrics) -> AnyLayout {
+        metrics.isNarrow
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: AppleDesign.Spacing.sm))
+            : AnyLayout(HStackLayout(alignment: .top, spacing: AppleDesign.Spacing.md))
+    }
+
+    private func importCard(metrics: MacWorkspaceMetrics) -> some View {
         MonitorSectionPanel(title: "SSH Config 导入") {
-            VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: metrics.cardContentSpacing) {
                 HStack {
                     Text(configURL?.path ?? "尚未选择文件")
                         .font(.caption.monospaced())
@@ -140,7 +147,7 @@ struct ProfessionalConnectionsView: View {
                                 : "隔离验收仅使用合成 SSH Config"
                         )
                 }
-                HStack {
+                fieldLayout(metrics: metrics).callAsFunction {
                     TextField("Host 别名", text: $alias)
                         .textFieldStyle(.roundedBorder)
                         .accessibilityIdentifier("mac.editor.route.alias")
@@ -150,7 +157,8 @@ struct ProfessionalConnectionsView: View {
                             Text(server.displayName).tag(Optional(server.id))
                         }
                     }
-                    .frame(width: 220)
+                    .frame(width: metrics.isNarrow ? nil : 220)
+                    .frame(maxWidth: metrics.isNarrow ? .infinity : nil, alignment: .leading)
                     .disabled(routeOnly)
                     Button("解析") { parseConfig() }
                         .disabled(alias.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || configURL == nil)
@@ -163,7 +171,7 @@ struct ProfessionalConnectionsView: View {
                 }
 
                 if let importResult {
-                    importReport(importResult)
+                    importReport(importResult, metrics: metrics)
                     if importResult.route.importedProxyCommand != nil {
                         Toggle("我已核验导入的 ProxyCommand，允许它作为本机命令执行", isOn: $approveProxyCommand)
                             .toggleStyle(.checkbox)
@@ -179,12 +187,12 @@ struct ProfessionalConnectionsView: View {
                     }
                 }
             }
-            .padding(8)
+            .padding(metrics.isCompact ? AppleDesign.Spacing.xxs : AppleDesign.Spacing.xs)
         }
     }
 
     @ViewBuilder
-    private func importReport(_ result: SSHConfigRouteImport) -> some View {
+    private func importReport(_ result: SSHConfigRouteImport, metrics: MacWorkspaceMetrics) -> some View {
         VStack(alignment: .leading, spacing: 10) {
             Divider()
             Text("最终解析值")
@@ -194,17 +202,18 @@ struct ProfessionalConnectionsView: View {
                     Text(report.alias)
                         .font(.subheadline.weight(.semibold))
                     ForEach(report.values) { value in
-                        HStack(alignment: .firstTextBaseline) {
+                        fieldLayout(metrics: metrics).callAsFunction {
                             Text(value.field.title)
-                                .frame(width: 140, alignment: .leading)
+                                .frame(width: metrics.isNarrow ? nil : 140, alignment: .leading)
                             Text(value.value)
                                 .font(.system(.caption, design: .monospaced))
                                 .textSelection(.enabled)
-                            Spacer()
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .fixedSize(horizontal: false, vertical: true)
                             Text(value.source.display)
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
-                                .lineLimit(1)
+                                .lineLimit(metrics.isNarrow ? 2 : 1)
                                 .truncationMode(.middle)
                         }
                     }
@@ -237,7 +246,7 @@ struct ProfessionalConnectionsView: View {
         }
     }
 
-    private var routeCard: some View {
+    private func routeCard(metrics: MacWorkspaceMetrics) -> some View {
         MonitorSectionPanel(title: "已保存路线") {
             VStack(alignment: .leading, spacing: 10) {
                 if visibleRoutes.isEmpty {
@@ -245,7 +254,7 @@ struct ProfessionalConnectionsView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(visibleRoutes) { record in
-                        HStack {
+                        fieldLayout(metrics: metrics).callAsFunction {
                             VStack(alignment: .leading, spacing: 3) {
                                 Text(record.name).font(.headline)
                                 Text(routeSummary(record))
@@ -255,7 +264,7 @@ struct ProfessionalConnectionsView: View {
                                     .font(.caption2.monospaced())
                                     .foregroundStyle(.tertiary)
                             }
-                            Spacer()
+                            .frame(maxWidth: .infinity, alignment: .leading)
                             if let server = servers.first(where: { $0.id == record.serverID }) {
                                 Text(server.displayName)
                                     .font(.caption)
@@ -268,14 +277,15 @@ struct ProfessionalConnectionsView: View {
                     }
                 }
             }
-            .padding(8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(metrics.isCompact ? AppleDesign.Spacing.xxs : AppleDesign.Spacing.xs)
         }
     }
 
-    private var proxyCard: some View {
+    private func proxyCard(metrics: MacWorkspaceMetrics) -> some View {
         MonitorSectionPanel(title: "SOCKS5 / HTTP CONNECT 代理") {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
+            VStack(alignment: .leading, spacing: metrics.cardContentSpacing) {
+                fieldLayout(metrics: metrics).callAsFunction {
                     Picker("代理类型", selection: $proxyKind) {
                         Text("SOCKS5").tag(NetworkProxyKind.socks5)
                         Text("HTTP CONNECT").tag(NetworkProxyKind.httpConnect)
@@ -287,7 +297,7 @@ struct ProfessionalConnectionsView: View {
                             Text(server.displayName).tag(Optional(server.id))
                         }
                     }
-                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .frame(maxWidth: .infinity, alignment: metrics.isNarrow ? .leading : .trailing)
                     .disabled(routeOnly)
                 }
                 HStack(alignment: .top, spacing: AppleDesign.Spacing.md) {
@@ -302,15 +312,15 @@ struct ProfessionalConnectionsView: View {
                     }
                     .frame(width: 100)
                 }
-                HStack {
+                fieldLayout(metrics: metrics).callAsFunction {
                     TextField("代理用户名（可选）", text: $proxyUsername)
                     SecureField("代理密码（可选）", text: $proxySecret)
                 }
-                HStack(alignment: .top, spacing: AppleDesign.Spacing.md) {
+                fieldLayout(metrics: metrics).callAsFunction {
                     Text("需要认证时，请同时填写用户名和密码。凭据保存在 macOS 钥匙串中；当前代理链路没有 TLS，带凭据时仅允许 127.0.0.1 或 ::1。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                    Spacer(minLength: 0)
+                        .frame(maxWidth: .infinity, alignment: .leading)
                     Button("保存代理路线") { saveProxyRoute() }
                         .buttonStyle(.borderedProminent)
                         .disabled(
@@ -325,14 +335,14 @@ struct ProfessionalConnectionsView: View {
                 }
             }
             .textFieldStyle(.roundedBorder)
-            .padding(8)
+            .padding(metrics.isCompact ? AppleDesign.Spacing.xxs : AppleDesign.Spacing.xs)
         }
     }
 
-    private var tunnelRuleCard: some View {
+    private func tunnelRuleCard(metrics: MacWorkspaceMetrics) -> some View {
         MonitorSectionPanel(title: "端口转发") {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
+            VStack(alignment: .leading, spacing: metrics.cardContentSpacing) {
+                fieldLayout(metrics: metrics).callAsFunction {
                     TextField("规则名称", text: $ruleName)
                     Picker("服务器", selection: $selectedServerID) {
                         Text("选择服务器").tag(Optional<UUID>.none)
@@ -345,7 +355,8 @@ struct ProfessionalConnectionsView: View {
                             Text(item.title).tag(item)
                         }
                     }
-                    .frame(width: 155)
+                    .frame(width: metrics.isNarrow ? nil : 155)
+                    .frame(maxWidth: metrics.isNarrow ? .infinity : nil, alignment: .leading)
                 }
                 HStack(alignment: .top, spacing: AppleDesign.Spacing.md) {
                     VStack(alignment: .leading, spacing: AppleDesign.Spacing.xxs) {
@@ -393,20 +404,20 @@ struct ProfessionalConnectionsView: View {
                 } else {
                     Divider()
                     ForEach(ruleRecords) { record in
-                        tunnelRow(record)
+                        tunnelRow(record, metrics: metrics)
                         if record.id != ruleRecords.last?.id { Divider() }
                     }
                 }
             }
             .textFieldStyle(.roundedBorder)
-            .padding(8)
+            .padding(metrics.isCompact ? AppleDesign.Spacing.xxs : AppleDesign.Spacing.xs)
         }
     }
 
-    private func tunnelRow(_ record: PortForwardRuleRecord) -> some View {
+    private func tunnelRow(_ record: PortForwardRuleRecord, metrics: MacWorkspaceMetrics) -> some View {
         let rule = record.rule
         let snapshot = appState.portForwardSnapshots[record.id]
-        return HStack {
+        return fieldLayout(metrics: metrics).callAsFunction {
             VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text(record.name).font(.headline)
@@ -427,7 +438,7 @@ struct ProfessionalConnectionsView: View {
                         .foregroundStyle(.tertiary)
                 }
             }
-            Spacer()
+            .frame(maxWidth: .infinity, alignment: .leading)
             if snapshot?.state == .ready || snapshot?.state == .reconnecting || snapshot?.state == .starting {
                 Button("停止") { stop(record) }
             } else {

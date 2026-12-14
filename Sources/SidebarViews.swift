@@ -13,7 +13,7 @@ struct AppSidebar: View {
             HStack(spacing: AppleDesign.Spacing.sm) {
                 Image(systemName: "server.rack")
                     .font(.title2.weight(.medium))
-                    .frame(width: 36, height: 36)
+                    .frame(width: 28, height: 28)
                     .background(Color.appSurface, in: RoundedRectangle(cornerRadius: AppleDesign.Radius.thumbnail))
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: 2) {
@@ -22,7 +22,8 @@ struct AppSidebar: View {
                 }
                 Spacer(minLength: 0)
             }
-            .padding(AppleDesign.Spacing.md)
+            .padding(.horizontal, AppleDesign.Spacing.md)
+            .padding(.vertical, AppleDesign.Spacing.sm)
 
             List(selection: selectionBinding) {
                 Section("工作区") {
@@ -56,11 +57,11 @@ struct AppSidebar: View {
                 }
             }
             .listStyle(.sidebar)
-            .environment(\.defaultMinListRowHeight, 36)
+            .environment(\.defaultMinListRowHeight, 32)
             .scrollContentBackground(.hidden)
 
             Divider().padding(.horizontal, AppleDesign.Spacing.md)
-            VStack(alignment: .leading, spacing: AppleDesign.Spacing.sm) {
+            VStack(alignment: .leading, spacing: AppleDesign.Spacing.xs) {
                 HStack {
                     Label(
                         appState.refreshInterval > 0 ? "自动刷新" : "手动刷新",
@@ -85,7 +86,8 @@ struct AppSidebar: View {
                 .help("打开设置")
             }
             .buttonStyle(.borderless)
-            .padding(AppleDesign.Spacing.md)
+            .padding(.horizontal, AppleDesign.Spacing.md)
+            .padding(.vertical, AppleDesign.Spacing.sm)
         }
         .background(AppleChromeBackground())
     }
@@ -109,51 +111,78 @@ struct ServerBrowserControls: View {
     @Binding var tag: String
     @Binding var sortRawValue: String
     @Binding var monitoringRawValue: String
+    var compact = false
+    var focus: FocusState<Bool>.Binding? = nil
+
+    private var activeFilterCount: Int {
+        [!group.isEmpty, !tag.isEmpty, monitoringRawValue != ServerMonitorFilter.all.rawValue]
+            .filter { $0 }.count
+    }
+
+    private var hasFilters: Bool { !search.isEmpty || activeFilterCount > 0 }
 
     var body: some View {
         VStack(alignment: .leading, spacing: AppleDesign.Spacing.sm) {
-            HStack(spacing: AppleDesign.Spacing.sm) {
-                AppleSearchField(prompt: "搜索名称、地址、用户、标签或备注（空格组合）", text: $search)
+            let rowLayout = compact
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: AppleDesign.Spacing.xs))
+                : AnyLayout(HStackLayout(alignment: .center, spacing: AppleDesign.Spacing.sm))
+            rowLayout {
+                AppleSearchField(prompt: "搜索名称、地址、用户、标签或备注（空格组合）", text: $search, focus: focus)
                     .frame(maxWidth: .infinity)
-                Menu {
-                    Picker("分组", selection: $group) {
-                        Text("全部分组").tag("")
-                        ForEach(catalog.groups) { option in
-                            Text(String(repeating: "　", count: option.depth) + option.name + "（\(option.count)）")
-                                .tag(option.id)
+                    .accessibilityIdentifier("dashboard.browser.search")
+                HStack(spacing: AppleDesign.Spacing.sm) {
+                    if compact {
+                        Menu {
+                            groupPicker
+                            tagPicker
+                            monitoringPicker
+                            Divider()
+                            sortingPicker
+                            if activeFilterCount > 0 {
+                                Divider()
+                                Button("清除筛选", systemImage: "xmark.circle") {
+                                    group = ""; tag = ""; monitoringRawValue = "all"
+                                }
+                            }
+                        } label: {
+                            Label(activeFilterCount == 0 ? "筛选与排序" : "筛选与排序（\(activeFilterCount)）",
+                                  systemImage: "line.3.horizontal.decrease.circle")
                         }
+                        .accessibilityIdentifier("dashboard.filters.compact")
+                        if hasFilters {
+                            Button("清除筛选", action: clearFilters).buttonStyle(.borderless)
+                        }
+                        Spacer(minLength: 0)
+                    } else {
+                        Menu {
+                            groupPicker
+                        } label: {
+                            Label(catalog.group(id: group)?.name ?? "全部分组", systemImage: "folder")
+                                .lineLimit(1)
+                        }
+                        .frame(maxWidth: 150)
+                        .help(group.isEmpty ? "按分组筛选服务器" : (catalog.group(id: group)?.name ?? "全部分组"))
+                        .accessibilityIdentifier("dashboard.groups.filter")
+                        Menu {
+                            monitoringPicker
+                        } label: {
+                            Label((ServerMonitorFilter(rawValue: monitoringRawValue) ?? .all).title,
+                                  systemImage: "line.3.horizontal.decrease.circle")
+                        }
+                        .help("按监控开关筛选；不改变采集设置")
+                        Menu {
+                            sortingPicker
+                        } label: {
+                            Image(systemName: "arrow.up.arrow.down")
+                        }
+                        .fixedSize()
+                        .help("排序：\((ServerBrowserSort(rawValue: sortRawValue) ?? .name).title)")
+                        .accessibilityLabel("服务器排序")
                     }
-                } label: {
-                    Label(catalog.group(id: group)?.name ?? "全部分组", systemImage: "folder")
-                        .lineLimit(1)
                 }
-                .frame(maxWidth: 150)
-                .help(group.isEmpty ? "按分组筛选服务器" : (catalog.group(id: group)?.name ?? "全部分组"))
-                .accessibilityIdentifier("dashboard.groups.filter")
-                Menu {
-                    Picker("监控范围", selection: $monitoringRawValue) {
-                        ForEach(ServerMonitorFilter.allCases) { Text($0.title).tag($0.rawValue) }
-                    }
-                } label: {
-                    Label((ServerMonitorFilter(rawValue: monitoringRawValue) ?? .all).title,
-                          systemImage: "line.3.horizontal.decrease.circle")
-                }
-                .help("按监控开关筛选；不改变采集设置")
-                Menu {
-                    Picker("排序", selection: $sortRawValue) {
-                        ForEach(ServerBrowserSort.allCases) { Text($0.title).tag($0.rawValue) }
-                    }
-                    if sortRawValue != ServerBrowserSort.name.rawValue {
-                        Button("恢复默认排序") { sortRawValue = ServerBrowserSort.name.rawValue }
-                    }
-                } label: {
-                    Image(systemName: "arrow.up.arrow.down")
-                }
-                .fixedSize()
-                .help("排序：\((ServerBrowserSort(rawValue: sortRawValue) ?? .name).title)")
-                .accessibilityLabel("服务器排序")
+                .fixedSize(horizontal: !compact, vertical: false)
             }
-            if !catalog.tags.isEmpty || !tag.isEmpty || !group.isEmpty || !search.isEmpty || monitoringRawValue != "all" {
+            if !compact && (!catalog.tags.isEmpty || hasFilters) {
                 HStack(spacing: AppleDesign.Spacing.sm) {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: AppleDesign.Spacing.xs) {
@@ -165,8 +194,8 @@ struct ServerBrowserControls: View {
                         }
                         .padding(.vertical, AppleDesign.Spacing.xxs)
                     }
-                    if !tag.isEmpty || !group.isEmpty || !search.isEmpty || monitoringRawValue != "all" {
-                        Button("清除筛选") { group = ""; tag = ""; search = ""; monitoringRawValue = "all" }
+                    if hasFilters {
+                        Button("清除筛选", action: clearFilters)
                             .buttonStyle(.borderless)
                             .help("清除全部筛选")
                     }
@@ -174,6 +203,40 @@ struct ServerBrowserControls: View {
             }
         }
     }
+
+    private var groupPicker: some View {
+        Picker("分组", selection: $group) {
+            Text("全部分组").tag("")
+            ForEach(catalog.groups) { option in
+                Text(String(repeating: "　", count: option.depth) + option.name + "（\(option.count)）")
+                    .tag(option.id)
+            }
+        }
+    }
+
+    private var tagPicker: some View {
+        Picker("标签", selection: $tag) {
+            Text("全部标签").tag("")
+            ForEach(catalog.tags) { Text("\($0.name)（\($0.count)）").tag($0.id) }
+        }
+    }
+
+    private var monitoringPicker: some View {
+        Picker("监控范围", selection: $monitoringRawValue) {
+            ForEach(ServerMonitorFilter.allCases) { Text($0.title).tag($0.rawValue) }
+        }
+    }
+
+    @ViewBuilder private var sortingPicker: some View {
+        Picker("排序", selection: $sortRawValue) {
+            ForEach(ServerBrowserSort.allCases) { Text($0.title).tag($0.rawValue) }
+        }
+        if sortRawValue != ServerBrowserSort.name.rawValue {
+            Button("恢复默认排序") { sortRawValue = ServerBrowserSort.name.rawValue }
+        }
+    }
+
+    private func clearFilters() { group = ""; tag = ""; search = ""; monitoringRawValue = "all" }
 
     private func tagButton(_ title: String, value: String) -> some View {
         Button { tag = value } label: {

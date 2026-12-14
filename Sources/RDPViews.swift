@@ -47,6 +47,9 @@ struct RDPEditorView: View {
     @State private var settings = RDPSettings()
     @State private var error: String?
     @State private var loaded = false
+    /// The stored record as this form loaded it. Saves compare against it,
+    /// never against the shared (possibly already updated) model object.
+    @State private var baseline: RDPEditorBaseline?
     @State private var invalidStoredSettings = false
     @FocusState private var focusedField: RDPEditorFocusField?
     var body: some View {
@@ -173,6 +176,7 @@ struct RDPEditorView: View {
     private func load() {
         guard !loaded else { return }; loaded = true
         guard let record else { return }
+        baseline = RDPEditorBaseline(record)
         name = record.name; host = record.host; port = String(record.port); username = record.username; domain = record.domain
         group = record.groupName; tags = record.tagsText; notes = record.notes; savePassword = record.credentialReference != nil
         do { settings = try record.settings() } catch { self.error = error.localizedDescription; invalidStoredSettings = true }
@@ -188,6 +192,16 @@ struct RDPEditorView: View {
     }
     private func save(intent: ConnectionEditorCommitIntent) {
         var newCredential: UUID?
+        // Same lease a deletion of this machine holds for its whole run.
+        let releaseLease: () -> Void
+        do {
+            releaseLease = try KeychainMutationTransaction.acquireExclusiveLease(
+                [MachineDeletionCoordination.rdpRecord(record?.id ?? UUID())])
+        } catch {
+            self.error = "此 RDP 机器正在删除或保存，请稍后重试。"
+            return
+        }
+        defer { releaseLease() }
         do {
             guard let portNumber = Int(port), port.allSatisfy(\.isNumber) else { throw RDPValidationError.invalidPort }
             let candidate = try RDPConnectionRecord(id: record?.id ?? UUID(), name: name.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -195,8 +209,9 @@ struct RDPEditorView: View {
                 username: username.trimmingCharacters(in: .whitespacesAndNewlines), domain: domain.trimmingCharacters(in: .whitespacesAndNewlines),
                 groupName: group, tagsText: tags, notes: notes, settings: settings)
             let config = try candidate.configuration()
-            let oldCredential = record?.credentialReference
-            let sameDestination = record.map { $0.host.lowercased() == config.host.lowercased() && $0.port == config.port && $0.username == config.username && $0.domain == config.domain } ?? false
+            if record != nil, baseline == nil { throw RDPStaleEditorError() }
+            let oldCredential = baseline?.credentialReference
+            let sameDestination = baseline.map { $0.host.lowercased() == config.host.lowercased() && $0.port == config.port && $0.username == config.username && $0.domain == config.domain } ?? false
             if savePassword && !password.isEmpty {
                 let id = UUID(); try RDPCredentials.save(password, id: id); newCredential = id; candidate.credentialReference = id
             } else if savePassword && sameDestination { candidate.credentialReference = oldCredential }
@@ -204,6 +219,14 @@ struct RDPEditorView: View {
             let writer = ModelContext(context.container)
             let id = candidate.id
             let existing = try writer.fetch(FetchDescriptor<RDPConnectionRecord>(predicate: #Predicate { $0.id == id })).first
+            if let record {
+                // Editing must update the very entity this form was opened for.
+                // A deleted, recreated or concurrently re-keyed record is stale.
+                guard let existing, existing.persistentModelID == record.persistentModelID,
+                      RDPEditorBaseline(existing) == baseline else {
+                    throw RDPStaleEditorError()
+                }
+            }
             let saved = existing ?? candidate
             if existing == nil { writer.insert(saved) }
             saved.name = candidate.name; saved.host = candidate.host; saved.port = candidate.port
@@ -230,6 +253,29 @@ struct RDPEditorView: View {
     }
 }
 
+struct RDPStaleEditorError: LocalizedError {
+    var errorDescription: String? {
+        "此 RDP 机器在打开编辑器后已在其他位置删除、重建或修改，未保存任何更改，已保存的新内容和密码保持不变。请关闭编辑器后重新打开。"
+    }
+}
+
+/// Every stored field an RDP form edits, captured when the form loads.
+struct RDPEditorBaseline: Equatable {
+    let entity: PersistentIdentifier
+    let name, host, username, domain, groupName, tagsText, notes: String
+    let port: Int
+    let settingsData: Data
+    let credentialReference: UUID?
+
+    @MainActor
+    init(_ record: RDPConnectionRecord) {
+        entity = record.persistentModelID
+        name = record.name; host = record.host; username = record.username; domain = record.domain
+        groupName = record.groupName; tagsText = record.tagsText; notes = record.notes
+        port = record.port; settingsData = record.settingsData; credentialReference = record.credentialReference
+    }
+}
+
 struct RDPMachineDetail: View {
     @EnvironmentObject private var appState: AppState
     @Environment(\.modelContext) private var context
@@ -237,17 +283,23 @@ struct RDPMachineDetail: View {
     let onBack: () -> Void
     @State private var editing = false
     @State private var deleting = false
+    /// Frozen when the confirmation opens; confirming never rebuilds it.
+    @State private var deletionTarget: MachineDeletionTarget?
     @State private var error: String?
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            HStack {
+        GeometryReader { geometry in
+            let metrics = MacWorkspaceMetrics(size: geometry.size)
+            ScrollView {
+                VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
+            HStack(spacing: AppleDesign.Spacing.xs) {
                 Button("机器", systemImage: "chevron.left", action: onBack)
                 Spacer()
                 Button("编辑", systemImage: "pencil") { editing = true }
-                Button("删除", systemImage: "trash", role: .destructive) { deleting = true }
+                Button("删除", systemImage: "trash", role: .destructive) { deletionTarget = .rdp(record); deleting = true }
             }
-            Label(record.displayName, systemImage: "desktopcomputer").font(.largeTitle.bold())
-            Text("RDP · \(record.username)@\(record.host):\(record.port)").font(.title3).textSelection(.enabled)
+            Label(record.displayName, systemImage: "desktopcomputer").font(.title2.bold())
+            Text("RDP · \(record.username)@\(record.host):\(record.port)")
+                .font(.callout.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
             if !record.domain.isEmpty { LabeledContent("域", value: record.domain) }
             if let settings = try? record.settings() {
                 LabeledContent("显示", value: "\(settings.width) × \(settings.height) · \(settings.colorDepth) 位")
@@ -256,23 +308,32 @@ struct RDPMachineDetail: View {
             }
             Text("RDP 不参与 SSH 监控或 SSH 会话导入导出。Windows 实机兼容性仍待验收。")
                 .foregroundStyle(.secondary)
-            HStack {
+            HStack(spacing: AppleDesign.Spacing.xs) {
                 Button("连接远程桌面", systemImage: "play.fill") { appState.openRDP(record) }.buttonStyle(.borderedProminent)
                 Button("新建 RDP 标签") { appState.openRDP(record, newTab: true) }
             }
             if let error { Text(error).foregroundStyle(.red) }
-            Spacer()
-        }.padding(28)
+                }
+                .macPageContent(metrics: metrics, maximumWidth: 960)
+            }
+        }
             .sheet(isPresented: $editing) { RDPEditorView(record: record) { value, connect, password in if connect { appState.openRDP(value, newTab: true, password: password) } } }
             .confirmationDialog("删除 RDP 机器并关闭其会话？", isPresented: $deleting) {
                 Button("删除并取消传输", role: .destructive) {
-                    do {
-                        let credential = record.credentialReference
-                        appState.removeRDP(record.id)
-                        context.delete(record); try context.save()
-                        if let credential { try? RDPCredentials.delete(credential) }
-                        onBack()
-                    } catch { self.error = error.localizedDescription }
+                    // Shared engine: isolated save first, sessions closed and the
+                    // credential removed only after it succeeds; failures stay visible.
+                    guard let target = deletionTarget else { return }
+                    deletionTarget = nil
+                    let store = SwiftDataMachineDeletionStore(container: context.container)
+                    let runtime = AppStateMachineDeletionRuntime(appState: appState)
+                    Task {
+                        let report = await MachineDeletionCoordinator.shared.delete([target], store: store, runtime: runtime)
+                        if report.deletedKeys.contains(target.key) {
+                            onBack()
+                        } else {
+                            self.error = report.details
+                        }
+                    }
                 }
             }
     }

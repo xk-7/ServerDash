@@ -334,6 +334,20 @@ struct MonitoringHistorySeries: Sendable {
     let gaps: [MonitoringGapInterval]
 }
 
+#if os(macOS)
+/// Values copied while the app-owned context is on MainActor. JSON is decoded by the query worker.
+struct MonitoringHistoryQueryPayload: Sendable {
+    let id: UUID
+    let date: Date
+    let data: Data
+}
+
+struct MonitoringHistoryQueryPage<Value: Sendable>: Sendable {
+    let values: [Value]
+    let lastID: UUID?
+}
+#endif
+
 struct MonitoringStorageSummary: Equatable, Sendable {
     let rawSampleCount: Int
     let aggregateCount: Int
@@ -716,6 +730,96 @@ final class MonitoringHistoryRepository {
             gaps: gaps
         )
     }
+
+    #if os(macOS)
+    func queryPointUpperBound(serverID: UUID, from start: Date, to end: Date,
+                              resolution: MonitoringResolution) throws -> UUID? {
+        if resolution == .raw {
+            var descriptor = FetchDescriptor<MonitoringSampleRecord>(predicate: #Predicate {
+                $0.serverID == serverID && $0.capturedAt >= start && $0.capturedAt <= end
+            }, sortBy: [SortDescriptor(\.id, order: .reverse)])
+            descriptor.fetchLimit = 1
+            return try fetchHistory(descriptor).first?.id
+        }
+        let seconds = resolution.rawValue
+        var descriptor = FetchDescriptor<MonitoringAggregateRecord>(predicate: #Predicate {
+            $0.serverID == serverID && $0.resolutionSeconds == seconds &&
+                $0.bucketEnd >= start && $0.bucketStart <= end
+        }, sortBy: [SortDescriptor(\.id, order: .reverse)])
+        descriptor.fetchLimit = 1
+        return try fetchHistory(descriptor).first?.id
+    }
+
+    func queryPointPage(serverID: UUID, from start: Date, to end: Date,
+                        resolution: MonitoringResolution, after: UUID?, through upper: UUID,
+                        limit: Int) throws -> MonitoringHistoryQueryPage<MonitoringHistoryQueryPayload> {
+        if resolution == .raw {
+            var descriptor: FetchDescriptor<MonitoringSampleRecord>
+            if let after {
+                descriptor = FetchDescriptor(predicate: #Predicate {
+                    $0.serverID == serverID && $0.capturedAt >= start && $0.capturedAt <= end &&
+                        $0.id > after && $0.id <= upper
+                }, sortBy: [SortDescriptor(\.id)])
+            } else {
+                descriptor = FetchDescriptor(predicate: #Predicate {
+                    $0.serverID == serverID && $0.capturedAt >= start && $0.capturedAt <= end && $0.id <= upper
+                }, sortBy: [SortDescriptor(\.id)])
+            }
+            descriptor.fetchLimit = max(1, min(256, limit))
+            let records = try fetchHistory(descriptor)
+            return MonitoringHistoryQueryPage(values: records.map {
+                MonitoringHistoryQueryPayload(id: $0.id, date: $0.capturedAt, data: $0.metricValuesData)
+            }, lastID: records.last?.id)
+        }
+        let seconds = resolution.rawValue
+        var descriptor: FetchDescriptor<MonitoringAggregateRecord>
+        if let after {
+            descriptor = FetchDescriptor(predicate: #Predicate {
+                $0.serverID == serverID && $0.resolutionSeconds == seconds &&
+                    $0.bucketEnd >= start && $0.bucketStart <= end && $0.id > after && $0.id <= upper
+            }, sortBy: [SortDescriptor(\.id)])
+        } else {
+            descriptor = FetchDescriptor(predicate: #Predicate {
+                $0.serverID == serverID && $0.resolutionSeconds == seconds &&
+                    $0.bucketEnd >= start && $0.bucketStart <= end && $0.id <= upper
+            }, sortBy: [SortDescriptor(\.id)])
+        }
+        descriptor.fetchLimit = max(1, min(256, limit))
+        let records = try fetchHistory(descriptor)
+        return MonitoringHistoryQueryPage(values: records.map {
+            MonitoringHistoryQueryPayload(id: $0.id, date: $0.bucketEnd, data: $0.statisticsData)
+        }, lastID: records.last?.id)
+    }
+
+    func queryGapUpperBound(serverID: UUID, from start: Date, to end: Date) throws -> UUID? {
+        var descriptor = FetchDescriptor<MonitoringGapRecord>(predicate: #Predicate {
+            $0.serverID == serverID && $0.startedAt <= end && ($0.endedAt ?? end) >= start
+        }, sortBy: [SortDescriptor(\.id, order: .reverse)])
+        descriptor.fetchLimit = 1
+        return try fetchHistory(descriptor).first?.id
+    }
+
+    func queryGapPage(serverID: UUID, from start: Date, to end: Date, after: UUID?,
+                      through upper: UUID, limit: Int) throws -> MonitoringHistoryQueryPage<MonitoringGapInterval> {
+        var descriptor: FetchDescriptor<MonitoringGapRecord>
+        if let after {
+            descriptor = FetchDescriptor(predicate: #Predicate {
+                $0.serverID == serverID && $0.startedAt <= end && ($0.endedAt ?? end) >= start &&
+                    $0.id > after && $0.id <= upper
+            }, sortBy: [SortDescriptor(\.id)])
+        } else {
+            descriptor = FetchDescriptor(predicate: #Predicate {
+                $0.serverID == serverID && $0.startedAt <= end && ($0.endedAt ?? end) >= start && $0.id <= upper
+            }, sortBy: [SortDescriptor(\.id)])
+        }
+        descriptor.fetchLimit = max(1, min(256, limit))
+        let records = try fetchHistory(descriptor)
+        return MonitoringHistoryQueryPage(values: records.map {
+            MonitoringGapInterval(id: $0.id, start: max(start, $0.startedAt),
+                                  end: min(end, max($0.endedAt ?? end, $0.startedAt)), reason: $0.reason)
+        }, lastID: records.last?.id)
+    }
+    #endif
 
     func storageSummary(policy: MonitoringRetentionPolicy = .default) throws -> MonitoringStorageSummary {
         if let cachedStorage { return Self.summary(cachedStorage, quota: policy.diskQuotaBytes) }

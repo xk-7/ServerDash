@@ -26,12 +26,56 @@ enum WorkbenchMachine: Identifiable {
     var createdAt: Date { switch self { case .ssh(let r): r.createdAt; case .rdp(let r): r.createdAt; case .vnc(let r): r.createdAt; case .serial(let r): r.createdAt } }
     @MainActor var lastOpened: Date? { switch self { case .ssh(let r): r.lastConnectedAt; case .rdp(let r): RDPConnectionActivityStore.shared.lastConnectedAt(for: r.id); case .vnc(let r): r.lastLaunchedAt; case .serial(let r): r.lastConnectedAt } }
     var symbol: String { switch self { case .ssh: "terminal"; case .rdp, .vnc: "desktopcomputer"; case .serial: "cable.connector" } }
+    var connectionAccessibilityLabel: String {
+        kind == "VNC" ? "打开 \(name) 的屏幕共享" : "连接 \(name)"
+    }
     func setGroup(_ name: String) {
         switch self { case .ssh(let r): r.groupName = name; case .rdp(let r): r.groupName = name; case .vnc(let r): r.groupName = name; case .serial(let r): r.groupName = name }
     }
     func setTags(_ names: [String]) {
         let value = names.joined(separator: ",")
         switch self { case .ssh(let r): r.tagsText = value; case .rdp(let r): r.tagsText = value; case .vnc(let r): r.tagsText = value; case .serial(let r): r.tagsText = value }
+    }
+}
+
+/// Captures only eligible records before a batch changes the current filter results.
+@MainActor
+struct MachineBatchMonitoring {
+    private let targets: [ServerRecord]
+
+    init(machines: [WorkbenchMachine], selectedIDs: Set<String>) {
+        var seen: Set<UUID> = []
+        targets = machines.compactMap { machine in
+            guard selectedIDs.contains(machine.id), case .ssh(let server) = machine,
+                  seen.insert(server.id).inserted else { return nil }
+            return server
+        }
+    }
+
+    var count: Int { targets.count }
+    func changeCount(enabled: Bool) -> Int { targets.filter { $0.enableDashboardMonitor != enabled }.count }
+
+    @discardableResult
+    func apply(enabled: Bool, save: () throws -> Void, reconcile: () -> Void) throws -> Int {
+        let changed = targets.filter { $0.enableDashboardMonitor != enabled }
+        guard !changed.isEmpty else { return 0 }
+        let previous = changed.map { ($0, $0.enableDashboardMonitor) }
+        changed.forEach { $0.enableDashboardMonitor = enabled }
+        do {
+            try save()
+        } catch {
+            // Restore only this operation's fields; unrelated pending edits belong to their owners.
+            previous.forEach { $0.0.enableDashboardMonitor = $0.1 }
+            throw error
+        }
+        reconcile()
+        return changed.count
+    }
+}
+
+enum MachineBatchActionScope {
+    static func targets(clickedID: String, selection: Set<String>) -> Set<String> {
+        selection.contains(clickedID) ? selection : [clickedID]
     }
 }
 
@@ -54,15 +98,25 @@ struct MachineManagementView: View {
     @SceneStorage("machines.filter.protocol") private var protocolFilter = "all"
     @SceneStorage("machines.groups.visible") private var showsGroups = true
     @State private var organization = false
-    @State private var batchEdit = false
+    @State private var batchRequest: MachineBatchOrganizationRequest?
     @State private var batchGroup = ""
     @State private var batchTag = ""
+    @State private var batchError: String?
     @State private var confirmDelete = false
+    @State private var deleteRequest: MachineBatchOrganizationRequest?
+    /// Targets frozen when the confirmation opened: browser ID and the
+    /// record, content and credential revisions the user is looking at.
+    @State private var frozenDeletion: [(browserID: String, target: MachineDeletionTarget)] = []
+    @State private var isDeleting = false
+    @State private var deletionDetails: String?
     @State private var selectedImport: SessionTransferSource?
     @State private var exportSelection = false
+    @State private var exportServers: [ServerRecord] = []
     @State private var localTransfer: LocalConfigurationTransferMode?
     @State private var showsSync = false
     @State private var error: String?
+    @State private var operationFeedback: String?
+    @FocusState private var searchFocused: Bool
     @State private var editingRDP: RDPConnectionRecord?
     @State private var editingVNC: VNCConnectionRecord?
     @State private var editingSerial: SerialConnectionRecord?
@@ -87,7 +141,6 @@ struct MachineManagementView: View {
         servers.map(WorkbenchMachine.ssh) + rdpMachines.map(WorkbenchMachine.rdp) +
         vnc.map(WorkbenchMachine.vnc) + serial.map(WorkbenchMachine.serial)
     }
-    private var selected: [WorkbenchMachine] { all.filter { selection.contains($0.id) } }
     private var filterState: MachineBrowserFilterState {
         .init(search: searchText, groupID: selectedGroupID, tagID: selectedTagID,
               kind: protocolFilter, monitoring: monitoring, sort: sort)
@@ -119,9 +172,8 @@ struct MachineManagementView: View {
         let machines = all
         let groupItems = groups.map { MachineBrowserGroup(id: $0.id, name: $0.name, parentID: $0.parentID) }
         let items = machines.map(\.browserItem)
-        let projection = projectionCache.resolve(items: items, groups: groupItems)
-        let catalog = DashboardFilterCatalog(
-            projection: projection, items: items,
+        let catalog = projectionCache.dashboardCatalog(
+            items: items, groups: groupItems,
             tags: tags.map { DashboardCatalogTag(id: $0.id, name: $0.name) }
         )
         var resolvedFilters = filterState
@@ -148,7 +200,7 @@ struct MachineManagementView: View {
             .sheet(isPresented: $showsSync) { WebDAVSyncView() }
             .sheet(item: $localTransfer) { LocalConfigurationTransferView(mode: $0) }
         let transferSheets = organizationSheets
-            .sheet(isPresented: $exportSelection) { SessionExportWizard(servers: selected.compactMap { if case .ssh(let r) = $0 { return r }; return nil }) }
+            .sheet(isPresented: $exportSelection) { SessionExportWizard(servers: exportServers) }
             .sheet(item: $selectedImport) { source in SessionImportWizard(existingServers: servers, initialSource: source) }
         let editorSheets = transferSheets
             .sheet(item: $editingRDP) { record in
@@ -158,11 +210,15 @@ struct MachineManagementView: View {
             }
             .sheet(item: $editingVNC) { VNCEditorView(record: $0) }
             .sheet(item: $editingSerial) { SerialEditorView(record: $0) }
-            .sheet(isPresented: $batchEdit) { batchEditor }
+            .sheet(item: $batchRequest) { batchEditor(request: $0) }
         return editorSheets
-            .confirmationDialog("删除所选 \(selection.count) 台主机？", isPresented: $confirmDelete) {
+            .focusedSceneValue(\.browserSearchActions, BrowserSearchActions { searchFocused = true })
+            .confirmationDialog("删除所选 \(deleteRequest?.count ?? 0) 台主机？", isPresented: $confirmDelete) {
                 Button("删除主机", role: .destructive) { deleteSelected() }
             } message: { Text("配置及专用凭据会被移除，活动连接会关闭。共享身份会保留。") }
+            .alert("删除未全部完成", isPresented: Binding(get: { deletionDetails != nil }, set: { if !$0 { deletionDetails = nil } })) {
+                Button("好", role: .cancel) {}
+            } message: { Text(deletionDetails ?? "") }
             .alert("操作失败", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
                 Button("好", role: .cancel) {}
             } message: { Text(error ?? "") }
@@ -174,18 +230,19 @@ struct MachineManagementView: View {
         tagColors: [String: Color]
     ) -> some View {
         GeometryReader { geometry in
-            let metrics = MacWorkspaceMetrics(size: geometry.size)
             let layout = MachineBrowserLayout(
                 contentWidth: geometry.size.width,
-                prefersGroups: showsGroups && !metrics.isCompact
+                prefersGroups: showsGroups
             )
+            let metrics = MacWorkspaceMetrics(width: layout.browserWidth, height: geometry.size.height)
             HStack(spacing: 0) {
                 if layout.showsGroupPanel {
                     groupPanel(catalog: catalog, tagColors: tagColors).frame(width: 190)
                     Divider()
                 }
                 VStack(spacing: 0) {
-                    filters(compact: metrics.isCompact || !layout.showsGroupPanel,
+                    filters(compact: layout.usesCompactFilters,
+                            showsGroupPanel: layout.showsGroupPanel,
                             filtered: filtered, catalog: catalog, metrics: metrics)
                     Divider()
                     if filtered.isEmpty { emptyState }
@@ -204,8 +261,7 @@ struct MachineManagementView: View {
 
     @ToolbarContentBuilder private var hostToolbar: some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
-            if MacWorkspaceMetrics(size: availableSize).isCompact ||
-                MachineBrowserLayout(contentWidth: availableSize.width, prefersGroups: showsGroups).usesCompactToolbar {
+            if MachineBrowserLayout(contentWidth: availableSize.width, prefersGroups: showsGroups).usesCompactToolbar {
                 Menu {
                     Toggle("隐私模式", isOn: $hideIP)
                     Menu("导入") { importActions }
@@ -239,53 +295,98 @@ struct MachineManagementView: View {
         Button("SSH 兼容格式…", action: onExport).disabled(servers.isEmpty)
     }
 
-    private func filters(compact: Bool, filtered: [WorkbenchMachine],
+    private func filters(compact: Bool, showsGroupPanel: Bool, filtered: [WorkbenchMachine],
                          catalog: DashboardFilterCatalog, metrics: MacWorkspaceMetrics) -> some View {
         VStack(spacing: metrics.cardContentSpacing) {
-            if compact {
+            let rowLayout = compact
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: AppleDesign.Spacing.xs))
+                : AnyLayout(HStackLayout(alignment: .center, spacing: AppleDesign.Spacing.xs))
+            rowLayout {
                 HStack {
                     groupVisibilityButton
-                    AppleSearchField(prompt: "搜索主机、地址、标签或备注", text: $searchText)
+                    AppleSearchField(prompt: "搜索主机、地址、标签或备注", text: $searchText, focus: $searchFocused)
+                        .accessibilityIdentifier("machines.browser.search")
                 }
+                .frame(maxWidth: .infinity)
                 HStack {
-                    protocolPicker.frame(width: 112)
-                    organizationFilterMenu(catalog: catalog)
-                    sortAndMonitoringMenu
-                    Spacer(minLength: 0)
-                    viewModePicker
-                }
-            } else {
-                HStack {
-                    groupVisibilityButton
-                    AppleSearchField(prompt: "搜索主机、地址、标签或备注", text: $searchText)
-                    protocolPicker.frame(width: 120)
-                    sortAndMonitoringMenu
-                    viewModePicker
-                }
-                if !showsGroups {
-                    HStack {
-                        groupPicker(catalog: catalog)
-                        tagPicker(catalog: catalog)
+                    protocolPicker.frame(width: compact ? 112 : 120)
+                    if compact || !showsGroupPanel {
+                        organizationFilterMenu(catalog: catalog)
                     }
+                    sortAndMonitoringMenu
+                    if compact { Spacer(minLength: 0) }
+                    viewModePicker
                 }
+                .fixedSize(horizontal: !compact, vertical: false)
             }
             HStack {
                 Toggle("全选", isOn: Binding(get: { !filtered.isEmpty && selection.count == filtered.count },
                                              set: { selection = $0 ? Set(filtered.map(\.id)) : [] }))
                     .toggleStyle(.checkbox)
                     .accessibilityIdentifier("machines.selection.all")
-                Text(selection.isEmpty ? "\(filtered.count) 台" : "已选 \(selection.count) 台")
+                Text("显示 \(filtered.count)/\(all.count) 台 · 已选 \(selection.count) 台")
                     .foregroundStyle(.secondary)
                     .accessibilityIdentifier("machines.selection.summary")
                 if !selection.isEmpty {
-                    Button("整理") { batchGroup = ""; batchTag = ""; batchEdit = true }
-                    Button("导出配置包") { localTransfer = .exportSelected(selection) }
-                    Button("删除", role: .destructive) { confirmDelete = true }
+                    if compact {
+                        Menu("所选操作") {
+                            batchActions(for: selection)
+                        }
+                        .accessibilityIdentifier("machines.selection.actions")
+                    } else {
+                        organizeButton(for: selection)
+                        Menu("监控（\(MachineBatchMonitoring(machines: all, selectedIDs: selection).count) 台 SSH）") {
+                            batchMonitoringActions(for: selection)
+                        }
+                        .accessibilityIdentifier("machines.monitoring.menu")
+                        Menu("导出") { batchExportActions(for: selection) }
+                        deleteButton(for: selection)
+                    }
                 }
                 Spacer()
                 if hasFilters { Button("清除筛选", action: clearFilters) }
             }.font(.caption).buttonStyle(.borderless)
-        }.padding(metrics.cardPadding)
+            if hasFilters {
+                let summary = activeFilterSummary(catalog: catalog)
+                Text(summary)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(1).truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .help(summary)
+                    .accessibilityIdentifier("machines.filters.summary")
+            }
+            PendingCredentialCleanupBanner()
+            if let operationFeedback {
+                HStack(alignment: .top, spacing: AppleDesign.Spacing.xs) {
+                    Label(operationFeedback, systemImage: isDeleting ? "hourglass" : "checkmark.circle")
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityIdentifier("machines.operation.feedback")
+                    Button { self.operationFeedback = nil } label: { Image(systemName: "xmark") }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("关闭操作提示")
+                }
+                .font(.caption)
+            }
+        }
+        .padding(.horizontal, metrics.pagePadding)
+        .padding(.vertical, metrics.cardPadding)
+    }
+
+    private func activeFilterSummary(catalog: DashboardFilterCatalog) -> String {
+        var conditions: [String] = []
+        if !searchText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            conditions.append("搜索：\(searchText)")
+        }
+        if protocolFilter != "all" { conditions.append("协议：\(protocolFilter.uppercased())") }
+        let groupID = catalog.resolvedGroupID(selectedGroupID, legacyName: legacySelectedGroup)
+        let tagID = catalog.resolvedTagID(selectedTagID, legacyName: legacySelectedTag)
+        if let group = catalog.groups.first(where: { $0.id == groupID }) { conditions.append("分组：\(group.name)") }
+        if let tag = catalog.tags.first(where: { $0.id == tagID }) { conditions.append("标签：\(tag.name)") }
+        if let filter = ServerMonitorFilter(rawValue: monitoring), filter != .all {
+            conditions.append("监控：\(filter.title)")
+        }
+        return conditions.joined(separator: " · ")
     }
 
     private var groupVisibilityButton: some View {
@@ -426,7 +527,23 @@ struct MachineManagementView: View {
                 Image(systemName: item.symbol).font(.title3).foregroundStyle(.secondary)
                 protocolBadge(item.kind)
                 Spacer()
-                machineStatus(item)
+                ZStack(alignment: .trailing) {
+                    // Reserve the same two status lines for every protocol.
+                    VStack(spacing: 3) {
+                        ServerStatusBadge(status: .unknown)
+                        HStack(spacing: 4) {
+                            Text("—")
+                            Button {} label: {
+                                Image(systemName: "arrow.clockwise")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                        .font(.caption)
+                    }
+                    .hidden()
+                    machineStatus(item)
+                        .lineLimit(1)
+                }
                 Toggle("选择 \(item.name)", isOn: selectionBinding(item))
                     .labelsHidden().toggleStyle(.checkbox)
             }
@@ -439,6 +556,8 @@ struct MachineManagementView: View {
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, metrics.isCompact ? 7 : 9)
             }
+            .accessibilityLabel(item.connectionAccessibilityLabel)
+            .accessibilityIdentifier("machines.connect.\(item.id)")
         }
         .background(selection.contains(item.id) ? Color.appAccent.opacity(0.06) : .clear)
         .applePanel(padding: 0, radius: AppleDesign.Radius.card)
@@ -447,37 +566,50 @@ struct MachineManagementView: View {
                 .stroke(selection.contains(item.id) ? Color.appAccent : .clear, lineWidth: 2)
                 .allowsHitTesting(false)
         }
-        .contextMenu { itemMenu(item) }
+        .contextMenu { machineContextMenu(item) }
         .id(item.uuid)
     }
 
     private func machineGridDetails(_ item: WorkbenchMachine, tagColors: [String: Color],
                                     metrics: MacWorkspaceMetrics) -> some View {
         Button { show(item) } label: {
-            VStack(alignment: .leading, spacing: metrics.cardContentSpacing) {
-                Text(item.name).font(.headline).lineLimit(1).help(item.name)
-                Text(hideIP ? "连接地址已隐藏" : item.address)
-                    .font(.caption.monospaced()).foregroundStyle(.secondary)
-                    .lineLimit(1).truncationMode(.middle)
-                    .help(hideIP ? "连接地址已隐藏" : item.address)
-                machineSystem(item)
-                if !item.notes.isEmpty {
-                    Text(item.notes).font(.caption).foregroundStyle(.secondary)
-                        .lineLimit(metrics.isCompact ? 1 : 2).help(item.notes)
+            VStack(alignment: .leading, spacing: AppleDesign.Spacing.xs) {
+                VStack(alignment: .leading, spacing: AppleDesign.Spacing.xxs) {
+                    Text(item.name).font(.headline).lineLimit(1).help(item.name)
+                    Text(hideIP ? "连接地址已隐藏" : item.address)
+                        .font(.caption.monospaced()).foregroundStyle(.secondary)
+                        .lineLimit(1).truncationMode(.middle)
+                        .help(hideIP ? "连接地址已隐藏" : item.address)
+                    HStack(spacing: AppleDesign.Spacing.xs) {
+                        machineSystem(item)
+                            .lineLimit(1)
+                        Spacer(minLength: 0)
+                        if item.kind == "VNC", let date = item.lastOpened {
+                            Text(date, style: .relative)
+                                .lineLimit(1)
+                                .help("最后启动时间")
+                        }
+                    }
+                    .font(.caption).foregroundStyle(.secondary)
                 }
-                HStack {
-                    Text(item.group).lineLimit(1).help(item.group)
-                    Spacer()
-                    if item.kind == "VNC", let date = item.lastOpened {
-                        Text(date, style: .relative).help("最后启动时间")
+                Text(item.notes.isEmpty ? " " : item.notes)
+                    .font(.caption).foregroundStyle(.secondary)
+                    .lineLimit(metrics.isCompact ? 1 : 2, reservesSpace: true)
+                    .help(item.notes)
+                    .accessibilityHidden(item.notes.isEmpty)
+                HStack(spacing: AppleDesign.Spacing.xs) {
+                    Text(item.group)
+                        .lineLimit(1)
+                        .help(item.group)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    if !item.tags.isEmpty {
+                        tagSummary(item.tags, colors: tagColors)
+                            .lineLimit(1)
+                            .help(item.tags.joined(separator: "、"))
+                            .frame(maxWidth: .infinity, alignment: .trailing)
                     }
                 }
                 .font(.caption).foregroundStyle(.secondary)
-                if !item.tags.isEmpty {
-                    tagSummary(item.tags, colors: tagColors)
-                        .font(.caption).lineLimit(1)
-                        .help(item.tags.joined(separator: "、"))
-                }
             }
             .frame(maxWidth: .infinity, minHeight: metrics.isCompact ? 74 : 94, alignment: .topLeading)
             .padding(metrics.cardPadding)
@@ -521,21 +653,22 @@ struct MachineManagementView: View {
             TableColumn("") { machineConnectButton($0) }.width(36)
                 .customizationID("connect").disabledCustomizationBehavior(.visibility)
         }.contextMenu(forSelectionType: String.self) { ids in
-            if ids.count == 1, let item = all.first(where: { ids.contains($0.id) }) { itemMenu(item) }
-            if !ids.isEmpty {
-                Button("整理所选主机") { selection = ids; batchGroup = ""; batchTag = ""; batchEdit = true }
-                Button("导出所选主机配置包") { selection = ids; localTransfer = .exportSelected(ids) }
-                Button("导出所选 SSH") { selection = ids; exportSelection = true }
-                    .disabled(!all.contains { ids.contains($0.id) && $0.kind == "SSH" })
-                Button("删除所选主机", role: .destructive) { selection = ids; confirmDelete = true }
-            }
+            if ids.count == 1, let item = all.first(where: { ids.contains($0.id) }) {
+                machineContextMenu(item)
+            } else if !ids.isEmpty { batchActions(for: ids) }
         } primaryAction: { ids in if let item = all.first(where: { ids.contains($0.id) }) { show(item) } }
+            .environment(\.defaultMinListRowHeight, compact ? 74 : 66)
             .accessibilityIdentifier("machines.browser.table")
             // Native macOS Table does not write wheel positions through
             // SwiftUI's scrollPosition binding. Share the SFTP AppKit bridge.
             .background(MacNativeTableScrollBridge(
                 rowIDs: filtered.map(\.id),
-                anchor: tableScrollAnchor(filtered: filtered)
+                anchor: tableScrollAnchor(filtered: filtered),
+                // All text is line-limited. Stable native heights avoid
+                // estimated offscreen rows shifting the leading host when
+                // responsive columns add or remove the fourth detail line.
+                fixedRowHeight: compact ? 74 : 66,
+                layoutKey: "compact=\(compact);density=\(metrics.isCompact)"
             ))
     }
 
@@ -575,18 +708,50 @@ struct MachineManagementView: View {
                 }
             }
         }.padding(.vertical, metrics.tableRowPadding).onTapGesture(count: 2) { show(item) }
-            .contextMenu { itemMenu(item) }
+            .contextMenu { machineContextMenu(item) }
     }
     private func machineConnectButton(_ item: WorkbenchMachine) -> some View {
         Button { connect(item) } label: { Image(systemName: "bolt.horizontal") }
             .help(item.kind == "VNC" ? "打开系统屏幕共享" : "连接 \(item.name)")
+            .accessibilityLabel(item.connectionAccessibilityLabel)
+            .accessibilityIdentifier("machines.connect.\(item.id)")
+    }
+
+    @ViewBuilder private func batchMonitoringActions(for ids: Set<String>) -> some View {
+        let batch = MachineBatchMonitoring(machines: all, selectedIDs: ids)
+        Button("启用监控（\(batch.changeCount(enabled: true)) 台 SSH）", systemImage: "play.circle") {
+            setMonitoring(true, selectedIDs: ids)
+        }
+        .disabled(isDeleting || batch.changeCount(enabled: true) == 0)
+        .accessibilityIdentifier("machines.monitoring.enable")
+        Button("暂停监控（\(batch.changeCount(enabled: false)) 台 SSH）", systemImage: "pause.circle") {
+            setMonitoring(false, selectedIDs: ids)
+        }
+        .disabled(isDeleting || batch.changeCount(enabled: false) == 0)
+        .accessibilityIdentifier("machines.monitoring.pause")
+    }
+
+    private func setMonitoring(_ enabled: Bool, selectedIDs: Set<String>) {
+        let batch = MachineBatchMonitoring(machines: all, selectedIDs: selectedIDs)
+        guard !isDeleting else { return }
+        operationFeedback = nil
+        do {
+            let changedCount = try batch.apply(enabled: enabled, save: { try context.save() }) {
+                Task { await appState.reconcileMonitoringMembership() }
+            }
+            if changedCount > 0 {
+                operationFeedback = "已\(enabled ? "启用" : "暂停") \(changedCount) 台 SSH 主机的监控。"
+            }
+        } catch {
+            self.error = "监控设置未保存：\(error.localizedDescription)"
+        }
     }
     private var emptyState: some View {
         VStack(spacing: 18) {
             Spacer()
             Image(systemName: "server.rack").font(.largeTitle).foregroundStyle(.secondary)
             Text(hasFilters ? "没有匹配的主机" : "还没有任何主机").font(.title2.weight(.semibold))
-            Text(hasFilters ? "调整搜索、协议、分组或标签。" : "新建主机，或导入已有连接配置。").foregroundStyle(.secondary)
+            Text(hasFilters ? "调整搜索、协议、分组、标签或监控筛选。" : "新建主机，或导入已有连接配置。").foregroundStyle(.secondary)
             if !hasFilters {
                 LazyVGrid(columns: [GridItem(.adaptive(minimum: 175))], spacing: 12) {
                     ForEach(SessionTransferSource.allCases.filter { [.xShell, .finalShell, .secureCRT, .mobaXterm, .xTerminal, .putty].contains($0) }) { source in
@@ -632,11 +797,71 @@ struct MachineManagementView: View {
     }
     @ViewBuilder private func itemMenu(_ item: WorkbenchMachine) -> some View {
         Button(item.kind == "VNC" ? "打开屏幕共享" : "快速连接") { connect(item) }
+            .accessibilityLabel(item.connectionAccessibilityLabel)
         Button("详情") { show(item) }
         Button("编辑") {
             switch item { case .ssh(let r): onEdit(r); case .rdp(let r): editingRDP = r; case .vnc(let r): editingVNC = r; case .serial(let r): editingSerial = r }
         }
-        Button("删除", role: .destructive) { selection = [item.id]; confirmDelete = true }
+    }
+
+    @ViewBuilder private func machineContextMenu(_ item: WorkbenchMachine) -> some View {
+        itemMenu(item)
+        Divider()
+        batchActions(for: MachineBatchActionScope.targets(clickedID: item.id, selection: selection))
+    }
+
+    @ViewBuilder private func batchActions(for ids: Set<String>) -> some View {
+        organizeButton(for: ids)
+        batchExportActions(for: ids)
+        batchMonitoringActions(for: ids)
+        Divider()
+        deleteButton(for: ids)
+    }
+
+    private func organizeButton(for ids: Set<String>) -> some View {
+        Button("整理 \(ids.count) 台主机") {
+            batchGroup = ""
+            batchTag = ""
+            batchError = nil
+            batchRequest = MachineBatchOrganizationRequest(selectedIDs: ids)
+        }
+        .disabled(isDeleting || ids.isEmpty)
+        .accessibilityIdentifier("machines.organization.open")
+    }
+
+    @ViewBuilder private func batchExportActions(for ids: Set<String>) -> some View {
+        Button("导出 \(ids.count) 台主机配置包…") {
+            do {
+                _ = try MachineBatchOrganizationRequest(selectedIDs: ids).resolve(machines: all)
+                localTransfer = .exportSelected(ids)
+            } catch { self.error = error.localizedDescription }
+        }
+        .disabled(isDeleting || ids.isEmpty)
+        let sshCount = all.filter { ids.contains($0.id) && $0.kind == "SSH" }.count
+        Button("导出 \(sshCount) 台 SSH 兼容格式…") {
+            do {
+                let machines = try MachineBatchOrganizationRequest(selectedIDs: ids).resolve(machines: all)
+                exportServers = machines.compactMap { if case .ssh(let server) = $0 { return server }; return nil }
+                exportSelection = true
+            } catch { self.error = error.localizedDescription }
+        }
+        .disabled(isDeleting || sshCount == 0)
+    }
+
+    private func deleteButton(for ids: Set<String>) -> some View {
+        Button("删除 \(ids.count) 台主机…", role: .destructive) {
+            let request = MachineBatchOrganizationRequest(selectedIDs: ids)
+            do {
+                // Bind the confirmation to what is shown now; confirming later
+                // never re-resolves the selection against newer records.
+                let victims = try request.resolve(machines: all)
+                frozenDeletion = try victims.map { ($0.id, try $0.deletionTarget(context: context)) }
+            } catch { self.error = error.localizedDescription; return }
+            deleteRequest = request
+            confirmDelete = true
+        }
+        .disabled(isDeleting || ids.isEmpty)
+        .accessibilityIdentifier("machines.selection.delete")
     }
     private func show(_ item: WorkbenchMachine) {
         scrollAnchor = item.uuid
@@ -650,58 +875,82 @@ struct MachineManagementView: View {
         case .serial(let r): do { try WorkbenchConnectionLauncher.openSerial(r, appState: appState) } catch { self.error = error.localizedDescription }
         }
     }
-    private var batchEditor: some View {
-        VStack(spacing: 16) {
-            Text("整理 \(selection.count) 台主机").font(.title2)
+    private func batchEditor(request: MachineBatchOrganizationRequest) -> some View {
+        let plan = MachineBatchOrganizationPlan(
+            groupInput: batchGroup, tagInput: batchTag,
+            groupNames: groups.map(\.name), tagNames: tags.map(\.name)
+        )
+        let preview = Result { try plan.changeCount(machines: all, selectedIDs: request.selectedIDs) }
+        return VStack(alignment: .leading, spacing: 16) {
+            Text("整理 \(request.count) 台主机").font(.title2)
             Form {
                 TextField("移动到分组（留空不变）", text: $batchGroup)
+                    .accessibilityIdentifier("machines.organization.group")
                 TextField("添加标签（逗号分隔）", text: $batchTag)
+                    .accessibilityIdentifier("machines.organization.tags")
             }.formStyle(.grouped)
-            HStack { Button("取消") { batchEdit = false }; Spacer(); Button("应用") {
-                for item in selected {
-                    let input = MachineOrganization.cleanName(batchGroup)
-                    let name = groups.first { $0.name.localizedCaseInsensitiveCompare(input) == .orderedSame }?.name ?? input
-                    if !name.isEmpty { item.setGroup(name) }
-                    let added = batchTag.split(whereSeparator: { ",，;；".contains($0) }).map { value in
-                        let input = MachineOrganization.cleanName(String(value))
-                        return tags.first { $0.name.localizedCaseInsensitiveCompare(input) == .orderedSame }?.name ?? input
-                    }.filter { !$0.isEmpty }
-                    if !added.isEmpty { item.setTags(Array(Set(item.tags + added)).sorted()) }
+            Group {
+                switch preview {
+                case .success(let count): Text(count == 0 ? "没有需要修改的主机。" : "将修改 \(count) 台主机。")
+                case .failure(let error): Text(error.localizedDescription)
                 }
+            }
+            .font(.caption).foregroundStyle(.secondary)
+            .accessibilityIdentifier("machines.organization.preview")
+            if let batchError {
+                Text(batchError).font(.caption).foregroundStyle(.red).fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("machines.organization.error")
+            }
+            HStack { Button("取消") { batchRequest = nil }.keyboardShortcut(.cancelAction); Spacer(); Button("应用") {
                 do {
-                    try MachineOrganization.include(names: selected.map(\.group), tags: selected.flatMap(\.tags), context: context)
-                    try context.save(); batchEdit = false
-                } catch { self.error = error.localizedDescription }
-            }.buttonStyle(.borderedProminent) }
-        }.padding(20).frame(width: 440, height: 250)
+                    let currentPlan = MachineBatchOrganizationPlan(
+                        groupInput: batchGroup, tagInput: batchTag,
+                        groupNames: groups.map(\.name), tagNames: tags.map(\.name)
+                    )
+                    let count = try currentPlan.apply(machines: all, selectedIDs: request.selectedIDs, context: context)
+                    operationFeedback = "已整理 \(count) 台主机。"
+                    batchRequest = nil
+                } catch { batchError = "整理未保存：\(error.localizedDescription)" }
+            }
+            .buttonStyle(.borderedProminent)
+            .keyboardShortcut(.defaultAction)
+            .disabled(((try? preview.get()) ?? 0) == 0)
+            .accessibilityIdentifier("machines.organization.apply") }
+        }
+        .padding(20).frame(width: 480, height: 340)
+        .onChange(of: batchGroup) { _, _ in batchError = nil }
+        .onChange(of: batchTag) { _, _ in batchError = nil }
     }
     private func deleteSelected() {
-        let victims = selected
+        guard !isDeleting, deleteRequest != nil, !frozenDeletion.isEmpty else { return }
+        let frozen = frozenDeletion
+        frozenDeletion = []
+        let targets = frozen.map(\.target)
+        isDeleting = true
+        operationFeedback = "正在删除 \(targets.count) 台主机…"
+        let store = SwiftDataMachineDeletionStore(container: context.container)
+        let runtime = AppStateMachineDeletionRuntime(appState: appState)
         Task {
-            do {
-                for item in victims {
-                    switch item {
-                    case .ssh(let r):
-                        let id = r.id
-                        let rules = try context.fetch(FetchDescriptor<PortForwardRuleRecord>())
-                            .filter { $0.serverID == id }
-                        try await appState.stopPortForwards(ruleIDs: rules.map(\.id), serverID: id)
-                        for rule in rules { context.delete(rule) }
-                        for route in try context.fetch(FetchDescriptor<ConnectionRouteRecord>()) where route.serverID == id {
-                            if let account = route.route?.proxy?.secretAccount { try? KeychainService.deleteSecret(account: account) }
-                            context.delete(route)
-                        }
-                        for advanced in try context.fetch(FetchDescriptor<SSHAdvancedSettingsRecord>()) where advanced.serverID == id { context.delete(advanced) }
-                        try KeychainService.deletePassword(for: id)
-                        try? KeychainService.deleteSecret(account: KeychainService.passphraseAccount(for: id))
-                        appState.removeRuntimeData(for: id); context.delete(r)
-                    case .rdp(let r): appState.removeRDP(r.id); if let id = r.credentialReference { try RDPCredentials.delete(id) }; context.delete(r)
-                    case .vnc(let r): context.delete(r)
-                    case .serial(let r): appState.closeWorkspaceTabs(appState.terminalRegistry.workspace.tabs.filter { $0.serverID == r.id }); context.delete(r)
-                    }
-                }
-                try context.save(); selection = []
-            } catch { self.error = error.localizedDescription }
+            defer { isDeleting = false }
+            let report = await MachineDeletionCoordinator.shared.delete(targets, store: store, runtime: runtime)
+            // Deselect only machines that are really gone; kept ones stay selected.
+            // Protocol and UUID together identify a machine (tables may share UUIDs).
+            let deletedKeys = report.deletedKeys
+            selection.subtract(frozen.filter { deletedKeys.contains($0.target.key) }.map(\.browserID))
+            self.deleteRequest = nil
+            operationFeedback = report.summary
+            if !report.isCompleteSuccess, !report.details.isEmpty { deletionDetails = report.details }
+        }
+    }
+}
+
+extension WorkbenchMachine {
+    @MainActor func deletionTarget(context: ModelContext) throws -> MachineDeletionTarget {
+        switch self {
+        case .ssh(let record): try .ssh(record, context: context)
+        case .rdp(let record): .rdp(record)
+        case .vnc(let record): .vnc(record)
+        case .serial(let record): .serial(record)
         }
     }
 }

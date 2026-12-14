@@ -9,7 +9,8 @@ struct AIAssistantPanel: View {
     @ObservedObject var controller: TerminalSessionController
     var isActive: () -> Bool = { true }
     var body: some View {
-        AIChatView(mode: .ops, controller: controller, pane: controller.ai, isActive: isActive)
+        AIChatView(mode: .ops, controller: controller, pane: controller.ai,
+                   isActive: isActive, isEmbeddedInInspector: true)
             .id(controller.id)
     }
 }
@@ -35,6 +36,7 @@ struct AIChatView: View {
     @ObservedObject var workspace = AIWorkspace.shared
     @ObservedObject var settings = AISettings.shared
     var isActive: () -> Bool = { true }
+    var isEmbeddedInInspector = false
     @Environment(\.openWindow) private var openWindow
     @State private var showingSettings = false
     @State private var showingConversations = false
@@ -66,19 +68,21 @@ struct AIChatView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            Divider()
-            if let error = workspace.storageError {
-                HStack(alignment: .top) {
-                    Label(error, systemImage: "exclamationmark.triangle").font(.caption)
-                    Button("管理") { showingConversations = true }
-                    if !workspace.loaded { Button("重试") { Task { await workspace.load() } } }
-                }.padding(10).foregroundStyle(Color.appWarning)
+        GeometryReader { geometry in
+            VStack(spacing: 0) {
+                header
+                Divider()
+                if let error = workspace.storageError {
+                    HStack(alignment: .top, spacing: AppleDesign.Spacing.xs) {
+                        Label(error, systemImage: "exclamationmark.triangle").font(.caption)
+                        Button("管理") { showingConversations = true }
+                        if !workspace.loaded { Button("重试") { Task { await workspace.load() } } }
+                    }.padding(AppleDesign.Spacing.sm).foregroundStyle(Color.appWarning)
+                }
+                messageList
+                Divider()
+                composer(maximumLines: geometry.size.height < MacWorkspaceMetrics.compactHeight ? 5 : 8)
             }
-            messageList
-            Divider()
-            composer
         }
         .background(Color.appGround)
         .task {
@@ -120,8 +124,9 @@ struct AIChatView: View {
                 Text("终端附件预览").font(.headline)
                 Text("最多 16 KiB；发送时重新采集当前可见屏幕。可能包含密码、令牌或业务数据，不提供可靠自动脱敏。关闭自动附件后仍可手动粘贴内容。").font(.caption).foregroundStyle(.secondary)
                 ScrollView { Text(contextPreview ?? "").font(.callout.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading) }
-                HStack { Spacer(); Button("完成") { contextPreview = nil }.keyboardShortcut(.defaultAction) }
-            }.padding(20).frame(width: 640, height: 480)
+                HStack(spacing: AppleDesign.Spacing.xs) { Spacer(); Button("完成") { contextPreview = nil }.keyboardShortcut(.defaultAction) }
+            }.padding(AppleDesign.Spacing.md)
+                .frame(minWidth: 400, idealWidth: 640, minHeight: 360, idealHeight: 480)
         }
         .alert("允许向 AI 服务附带终端上下文？", isPresented: $showingConsent) {
             Button("允许此连接") {
@@ -149,10 +154,17 @@ struct AIChatView: View {
     }
 
     private var header: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("AI 助手", systemImage: "sparkles").font(.headline)
+        VStack(alignment: .leading, spacing: AppleDesign.Spacing.xs) {
+            HStack(spacing: AppleDesign.Spacing.xs) {
+                if isEmbeddedInInspector {
+                    Text(mode.title).font(.caption.weight(.semibold)).foregroundStyle(Color.accentColor)
+                } else {
+                    Label("AI 助手", systemImage: "sparkles").font(.headline)
+                }
                 Spacer()
+                if isEmbeddedInInspector, mode == .ops {
+                    generalConversationButton
+                }
                 Button { showingConversations = true } label: { Image(systemName: "bubble.left.and.bubble.right") }
                     .help("对话管理（最多 50 个）").accessibilityLabel("AI 对话管理")
                 Button { newConversation() } label: { Image(systemName: "square.and.pencil") }
@@ -160,17 +172,19 @@ struct AIChatView: View {
                 Button { showingSettings = true } label: { Image(systemName: "gearshape") }
                     .help("AI 设置").accessibilityLabel("AI 设置")
             }.buttonStyle(.borderless)
-            HStack {
-                Text(mode.title).font(.caption.weight(.semibold)).foregroundStyle(Color.accentColor)
-                if mode == .ops {
-                    Text(controller?.serverName ?? "").font(.caption).lineLimit(1)
-                    Spacer()
-                    Button("通用对话 ↗") { openWindow(id: "ai-general") }.font(.caption).buttonStyle(.borderless)
-                } else {
-                    Text("不读取终端上下文").font(.caption).foregroundStyle(.secondary)
+            if !isEmbeddedInInspector {
+                HStack(spacing: AppleDesign.Spacing.xs) {
+                    Text(mode.title).font(.caption.weight(.semibold)).foregroundStyle(Color.accentColor)
+                    if mode == .ops {
+                        Text(controller?.serverName ?? "").font(.caption).lineLimit(1)
+                        Spacer()
+                        generalConversationButton
+                    } else {
+                        Text("不读取终端上下文").font(.caption).foregroundStyle(.secondary)
+                    }
                 }
             }
-            HStack {
+            HStack(spacing: AppleDesign.Spacing.xs) {
                 Menu {
                     ForEach(AIProviderID.allCases) { provider in
                         Button(provider.title) { selectProvider(provider) }
@@ -189,7 +203,13 @@ struct AIChatView: View {
                 Button("为新地址新建对话") { newConversation(profile: settings.profile(activeProfile.provider)) }
                     .font(.caption).buttonStyle(.bordered)
             }
-        }.padding(12)
+        }.padding(AppleDesign.Spacing.sm)
+    }
+
+    private var generalConversationButton: some View {
+        Button("通用对话 ↗") { openWindow(id: "ai-general") }
+            .font(.caption).buttonStyle(.borderless)
+            .help("在独立窗口打开通用对话")
     }
 
     private var messageList: some View {
@@ -205,7 +225,7 @@ struct AIChatView: View {
                             ForEach(["生成 Shell 命令", "解释命令", "分析错误日志", "编写 Bash / Python / Ansible 脚本"], id: \.self) { title in
                                 Button(title) { draft.wrappedValue = title + "：" }.buttonStyle(.bordered)
                             }
-                        }.padding(.vertical, 24)
+                        }.padding(.vertical, AppleDesign.Spacing.md)
                     }
                     ForEach(chat?.messages ?? []) { message in
                         messageRow(message)
@@ -214,7 +234,7 @@ struct AIChatView: View {
                         Label(error, systemImage: "exclamationmark.circle").font(.caption).foregroundStyle(Color.appWarning)
                     }
                     Color.clear.frame(height: 1).id("bottom")
-                }.padding(12)
+                }.padding(AppleDesign.Spacing.sm)
             }
             .onChange(of: chat?.messages.last?.text) { _, _ in if followsOutput { proxy.scrollTo("bottom", anchor: .bottom) } }
             .onChange(of: chat?.messages.count) { _, _ in if followsOutput { proxy.scrollTo("bottom", anchor: .bottom) } }
@@ -223,7 +243,7 @@ struct AIChatView: View {
 
     private func messageRow(_ message: AIMessage) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
+            HStack(spacing: AppleDesign.Spacing.xs) {
                 Label(message.role == .user ? "你" : "AI", systemImage: message.role == .user ? "person.crop.circle" : "sparkles")
                     .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
                 if message.state == .streaming { ProgressView().controlSize(.mini) }
@@ -248,13 +268,13 @@ struct AIChatView: View {
                     }
                 }
             }
-        }.padding(12)
+        }.padding(AppleDesign.Spacing.sm)
             .background(message.role == .user ? Color.accentColor.opacity(0.07) : Color.primary.opacity(0.035), in: RoundedRectangle(cornerRadius: 12))
     }
 
     private func codeCard(_ block: AICodeBlock, message: AIMessage, complete: Bool) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
+            HStack(spacing: AppleDesign.Spacing.xs) {
                 Text(block.language.isEmpty ? "代码" : block.language).font(.caption2.weight(.semibold)).foregroundStyle(.secondary)
                 Spacer()
                 Button("复制代码") { copy(block.text) }
@@ -262,7 +282,7 @@ struct AIChatView: View {
             Text(block.text).font(.callout.monospaced()).textSelection(.enabled).frame(maxWidth: .infinity, alignment: .leading)
             if complete, message.state == .complete, block.isShell, AICommandTarget.isSingleCommand(block.text),
                let target = workspace.commandTargets[message.id], targetIsCurrent(target) {
-                HStack {
+                HStack(spacing: AppleDesign.Spacing.xs) {
                     Button("填入命令栏") {
                         guard targetIsCurrent(target), let controller else { return }
                         controller.hostView.tools.command = block.text
@@ -271,13 +291,13 @@ struct AIChatView: View {
                     Button("执行…") { pendingCommand = .init(target: target, command: block.text) }
                 }.font(.caption).buttonStyle(.bordered)
             }
-        }.padding(10).background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
+        }.padding(AppleDesign.Spacing.sm).background(Color.primary.opacity(0.045), in: RoundedRectangle(cornerRadius: 8))
     }
 
-    private var composer: some View {
+    private func composer(maximumLines: Int) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             if mode == .ops {
-                HStack {
+                HStack(spacing: AppleDesign.Spacing.xs) {
                     Toggle("附带可见终端", isOn: Binding(get: { authorized }, set: { if $0 { showingConsent = true } else { pane.revoke() } }))
                         .toggleStyle(.checkbox).disabled(controller?.status != .connected || destinationChanged)
                     Spacer()
@@ -285,7 +305,7 @@ struct AIChatView: View {
                         .disabled(controller == nil).buttonStyle(.borderless)
                 }.font(.caption)
                 if pane.selectedText != nil {
-                    HStack {
+                    HStack(spacing: AppleDesign.Spacing.xs) {
                         Label("已附选区 · 仅本次发送", systemImage: "text.quote").font(.caption)
                         Spacer()
                         Button { contextPreview = pane.selectedText } label: { Image(systemName: "eye") }.accessibilityLabel("查看选区附件")
@@ -294,9 +314,9 @@ struct AIChatView: View {
                 }
             }
             TextField("描述需求，或粘贴命令与日志…", text: draft, axis: .vertical)
-                .lineLimit(3...8).textFieldStyle(.roundedBorder)
+                .lineLimit(3...maximumLines).textFieldStyle(.roundedBorder)
                 .accessibilityLabel("AI 消息输入")
-            HStack {
+            HStack(spacing: AppleDesign.Spacing.xs) {
                 Toggle("跟随回复", isOn: $followsOutput).toggleStyle(.checkbox).font(.caption)
                 Spacer()
                 if chat?.messages.isEmpty == false {
@@ -310,7 +330,7 @@ struct AIChatView: View {
                 }
             }
             Text("聊天保存在本机；发送内容交由所配置的 AI 服务处理。请勿提交秘密。").font(.caption2).foregroundStyle(.secondary)
-        }.padding(12)
+        }.padding(AppleDesign.Spacing.sm)
     }
 
     private func newConversation(profile: AIProviderProfile? = nil) {

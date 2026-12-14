@@ -14,6 +14,7 @@ struct DashboardOverviewView: View {
     @Query(sort: \MachineGroupRecord.name) private var groups: [MachineGroupRecord]
     @Query(sort: \MachineTagRecord.name) private var tags: [MachineTagRecord]
     @State private var projectionCache = MachineBrowserProjectionCache()
+    @FocusState private var searchFocused: Bool
 
     let servers: [ServerRecord]
     @Binding var scrollAnchor: UUID?
@@ -84,21 +85,12 @@ struct DashboardOverviewView: View {
                             metrics: metrics
                         )
 
-                        if metrics.isCompact {
-                            DashboardCompactFilters(
-                                catalog: catalog,
-                                search: $searchText,
-                                group: $selectedGroupID,
-                                tag: $selectedTagID,
-                                sortRawValue: $sortRawValue,
-                                monitoringRawValue: $monitoringRawValue
-                            )
-                        } else {
-                            ServerBrowserControls(
-                                catalog: catalog, search: $searchText, group: $selectedGroupID,
-                                tag: $selectedTagID, sortRawValue: $sortRawValue, monitoringRawValue: $monitoringRawValue
-                            )
-                        }
+                        ServerBrowserControls(
+                            catalog: catalog, search: $searchText, group: $selectedGroupID,
+                            tag: $selectedTagID, sortRawValue: $sortRawValue,
+                            monitoringRawValue: $monitoringRawValue,
+                            compact: metrics.isNarrow, focus: $searchFocused
+                        )
 
                         HStack {
                             Text("服务器概览")
@@ -160,12 +152,10 @@ struct DashboardOverviewView: View {
                         }
                     }
                 }
-                .padding(metrics.pagePadding)
-                .frame(maxWidth: AppleDesign.Layout.contentWidth, alignment: .leading)
-                .frame(maxWidth: .infinity)
+                .macPageContent(metrics: metrics)
             }
             .scrollPosition(id: $scrollAnchor, anchor: .center)
-            .toolbar { dashboardToolbar(compact: metrics.isCompact) }
+            .toolbar { dashboardToolbar(compact: metrics.isNarrow) }
             .onChange(of: visibleServers.map(\.id)) { _, ids in
                 if let scrollAnchor, !ids.contains(scrollAnchor) { self.scrollAnchor = ids.first }
             }
@@ -174,6 +164,9 @@ struct DashboardOverviewView: View {
                 reconcileStoredFilters(with: catalog)
             }
         }
+        .focusedSceneValue(\.browserSearchActions, servers.isEmpty ? nil : BrowserSearchActions {
+            searchFocused = true
+        })
     }
 
     @ToolbarContentBuilder
@@ -266,14 +259,19 @@ private struct DashboardSummaryCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: metrics.cardContentSpacing) {
-            Label(title, systemImage: icon)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
-            Text(value)
-                .font((metrics.isCompact ? Font.title2 : .largeTitle).weight(.semibold))
-                .foregroundStyle(tint)
-                .monospacedDigit()
+            HStack(alignment: .firstTextBaseline, spacing: AppleDesign.Spacing.xs) {
+                Label(title, systemImage: icon)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .help(title)
+                Spacer(minLength: AppleDesign.Spacing.xs)
+                Text(value)
+                    .font((metrics.isCompact ? Font.title2 : .largeTitle).weight(.semibold))
+                    .foregroundStyle(tint)
+                    .monospacedDigit()
+                    .fixedSize(horizontal: true, vertical: false)
+            }
             Text(subtitle)
                 .font(.caption)
                 .foregroundStyle(.secondary)
@@ -285,78 +283,53 @@ private struct DashboardSummaryCard: View {
     }
 }
 
-private struct DashboardCompactFilters: View {
-    let catalog: DashboardFilterCatalog
-    @Binding var search: String
-    @Binding var group: String
-    @Binding var tag: String
-    @Binding var sortRawValue: String
-    @Binding var monitoringRawValue: String
-
-    private var activeFilterCount: Int {
-        [!group.isEmpty, !tag.isEmpty, monitoringRawValue != ServerMonitorFilter.all.rawValue]
-            .filter { $0 }.count
+struct DashboardMonitoringPresentation: Equatable {
+    enum Activity: Equatable {
+        case scheduled, paused, refreshing
     }
 
-    var body: some View {
-        VStack(alignment: .leading, spacing: AppleDesign.Spacing.xs) {
-            AppleSearchField(prompt: "搜索名称、地址、用户、标签或备注（空格组合）", text: $search)
-                .frame(maxWidth: .infinity)
+    let activity: Activity
+    let hasSnapshot: Bool
+    let failureSummary: String?
 
-            HStack {
-                Menu {
-                    Picker("分组", selection: $group) {
-                        Text("全部分组").tag("")
-                        ForEach(catalog.groups) { option in
-                            Text(String(repeating: "　", count: option.depth) + option.name + "（\(option.count)）")
-                                .tag(option.id)
-                        }
-                    }
-                    Picker("标签", selection: $tag) {
-                        Text("全部标签").tag("")
-                        ForEach(catalog.tags) { option in
-                            Text("\(option.name)（\(option.count)）").tag(option.id)
-                        }
-                    }
-                    Picker("监控范围", selection: $monitoringRawValue) {
-                        ForEach(ServerMonitorFilter.allCases) { Text($0.title).tag($0.rawValue) }
-                    }
-                    Divider()
-                    Picker("排序", selection: $sortRawValue) {
-                        ForEach(ServerBrowserSort.allCases) { Text($0.title).tag($0.rawValue) }
-                    }
-                    if sortRawValue != ServerBrowserSort.name.rawValue {
-                        Button("恢复默认排序") { sortRawValue = ServerBrowserSort.name.rawValue }
-                    }
-                    if activeFilterCount > 0 {
-                        Divider()
-                        Button("清除筛选", systemImage: "xmark.circle") {
-                            group = ""
-                            tag = ""
-                            monitoringRawValue = ServerMonitorFilter.all.rawValue
-                        }
-                    }
-                } label: {
-                    Label(
-                        activeFilterCount == 0 ? "筛选与排序" : "筛选与排序（\(activeFilterCount)）",
-                        systemImage: "line.3.horizontal.decrease.circle"
-                    )
-                }
-                .accessibilityIdentifier("dashboard.filters.compact")
-
-                if !search.isEmpty || activeFilterCount > 0 {
-                    Button("清除筛选") {
-                        search = ""
-                        group = ""
-                        tag = ""
-                        monitoringRawValue = ServerMonitorFilter.all.rawValue
-                    }
-                    .buttonStyle(.borderless)
-                }
-                Spacer(minLength: 0)
-            }
+    init(monitoringEnabled: Bool, state: ServerRenderState) {
+        hasSnapshot = state.hasSnapshot
+        failureSummary = MachineStatusPresentation.failureSummary(state.error)
+        if state.isRefreshing || (monitoringEnabled && state.status == .connecting) {
+            activity = .refreshing
+        } else {
+            activity = monitoringEnabled ? .scheduled : .paused
         }
     }
+
+    var placeholderTitle: String? {
+        switch activity {
+        case .refreshing: "正在刷新资源"
+        case .paused: "自动监控已暂停"
+        case .scheduled: nil
+        }
+    }
+
+    var placeholderDetail: String? {
+        switch activity {
+        case .refreshing: "采集完成后显示资源使用情况"
+        case .paused: "可手动刷新，或在机器页启用监控"
+        case .scheduled: nil
+        }
+    }
+
+    var footerText: String? {
+        let text: String
+        switch activity {
+        case .refreshing: text = "正在刷新"
+        case .paused:
+            text = "自动监控已暂停" + (failureSummary.map { " · 最近采集失败：\($0)" } ?? "")
+        case .scheduled: return nil
+        }
+        return hasSnapshot ? "\(text) · 保留上次结果" : text
+    }
+
+    var showsFailure: Bool { activity != .refreshing && failureSummary != nil }
 }
 
 private struct VPSSummaryCard: View {
@@ -372,6 +345,9 @@ private struct VPSSummaryCard: View {
 
     private var snapshot: ServerSnapshot { runtime.renderState.snapshot }
     private var status: ServerConnectionStatus { runtime.renderState.status }
+    private var monitoringPresentation: DashboardMonitoringPresentation {
+        .init(monitoringEnabled: server.enableDashboardMonitor, state: runtime.renderState)
+    }
 
     var body: some View {
         let _ = PerformanceTrace.event(.dashboardCardBodyUpdate)
@@ -396,45 +372,54 @@ private struct VPSSummaryCard: View {
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                             .truncationMode(.middle)
-                        if !server.tags.isEmpty {
-                            Label(server.tags.joined(separator: " · "), systemImage: "tag")
-                                .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                                .help(server.tags.joined(separator: " · "))
-                        }
+                        Label(server.tags.isEmpty ? " " : server.tags.joined(separator: " · "), systemImage: "tag")
+                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                            .opacity(server.tags.isEmpty ? 0 : 1)
+                            .help(server.tags.joined(separator: " · "))
+                            .accessibilityHidden(server.tags.isEmpty)
                     }
 
-                    if runtime.renderState.hasSnapshot {
-                        HStack(spacing: AppleDesign.Spacing.md) {
-                            DashboardResourceMetric(title: "CPU", value: snapshot.cpuUsage)
-                            DashboardResourceMetric(title: "内存", value: snapshot.memoryUsage)
-                            DashboardResourceMetric(title: "磁盘", value: snapshot.diskUsage)
-                        }
-                        HStack(spacing: AppleDesign.Spacing.md) {
-                            Label(DisplayFormat.speed(snapshot.downloadBytesPerSecond), systemImage: "arrow.down")
-                            Label(DisplayFormat.speed(snapshot.uploadBytesPerSecond), systemImage: "arrow.up")
-                        }
-                        .font(.caption)
-                        .monospacedDigit()
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                    } else {
-                        HStack(spacing: AppleDesign.Spacing.sm) {
-                            if runtime.renderState.isRefreshing || status == .connecting {
-                                ProgressView().controlSize(.small)
-                            } else {
-                                Image(systemName: status == .failed ? "exclamationmark.circle" : "clock")
-                                    .foregroundStyle(.secondary)
+                    ZStack(alignment: .leading) {
+                        VStack(alignment: .leading, spacing: metrics.cardContentSpacing) {
+                            HStack(spacing: AppleDesign.Spacing.md) {
+                                DashboardResourceMetric(title: "CPU", value: snapshot.cpuUsage)
+                                DashboardResourceMetric(title: "内存", value: snapshot.memoryUsage)
+                                DashboardResourceMetric(title: "磁盘", value: snapshot.diskUsage)
                             }
-                            VStack(alignment: .leading, spacing: AppleDesign.Spacing.xxs) {
-                                Text(status == .failed ? "暂时无法采集" : "等待首次资源采集")
-                                    .font(.callout.weight(.medium))
-                                if !metrics.isCompact {
-                                    Text("采集完成后显示资源使用情况")
-                                        .font(.caption)
+                            HStack(spacing: AppleDesign.Spacing.md) {
+                                Label(DisplayFormat.speed(snapshot.downloadBytesPerSecond), systemImage: "arrow.down")
+                                Label(DisplayFormat.speed(snapshot.uploadBytesPerSecond), systemImage: "arrow.up")
+                            }
+                            .font(.caption)
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                        }
+                        .opacity(runtime.renderState.hasSnapshot ? 1 : 0)
+                        .accessibilityHidden(!runtime.renderState.hasSnapshot)
+                        if !runtime.renderState.hasSnapshot {
+                            HStack(spacing: AppleDesign.Spacing.sm) {
+                                if monitoringPresentation.activity == .refreshing {
+                                    ProgressView().controlSize(.small)
+                                } else {
+                                    Image(systemName: monitoringPresentation.activity == .paused
+                                          ? "pause.circle" : status == .failed ? "exclamationmark.circle" : "clock")
                                         .foregroundStyle(.secondary)
                                 }
+                                VStack(alignment: .leading, spacing: AppleDesign.Spacing.xxs) {
+                                    Text(monitoringPresentation.placeholderTitle
+                                         ?? (status == .failed ? "暂时无法采集" : "等待首次资源采集"))
+                                        .font(.callout.weight(.medium))
+                                        .lineLimit(1)
+                                    if !metrics.isCompact {
+                                        Text(monitoringPresentation.placeholderDetail ?? "采集完成后显示资源使用情况")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                            .lineLimit(1)
+                                    }
+                                }
+                                Spacer(minLength: 0)
                             }
-                            Spacer(minLength: 0)
                         }
                     }
                 }
@@ -451,12 +436,15 @@ private struct VPSSummaryCard: View {
             HStack(spacing: AppleDesign.Spacing.xs) {
                 Text(footerText)
                     .font(.caption)
-                    .foregroundStyle(status == .failed || status == .offline ? Color.appError : .secondary)
+                    .foregroundStyle(monitoringPresentation.showsFailure ||
+                                     (monitoringPresentation.footerText == nil && (status == .failed || status == .offline))
+                                     ? Color.appError : .secondary)
                     .lineLimit(1)
                     .help(footerText)
                 if runtime.renderState.error != nil {
                     Button(action: onRetry) {
                         Image(systemName: "arrow.clockwise")
+                            .font(.caption)
                     }
                     .buttonStyle(.borderless)
                     .help("重试 \(server.displayName) 的监控")
@@ -480,6 +468,7 @@ private struct VPSSummaryCard: View {
     }
 
     private var footerText: String {
+        if let text = monitoringPresentation.footerText { return text }
         if let summary = MachineStatusPresentation.failureSummary(runtime.renderState.error) { return summary }
         if runtime.renderState.isStale(refreshInterval: refreshInterval) { return "数据已过期 · 保留上次结果" }
         guard runtime.renderState.hasSnapshot else { return server.verificationStatus.title }
@@ -576,6 +565,7 @@ private enum ServerDetailOverlay: String, Identifiable {
 
 private struct ServerDetailHeader: View {
     @EnvironmentObject private var appState: AppState
+    @Environment(\.macWorkspaceMetrics) private var metrics
 
     let server: ServerRecord
     @ObservedObject var runtime: ServerRuntimeState
@@ -657,58 +647,82 @@ private struct ServerDetailHeader: View {
     }
 
     private var standardHeader: some View {
-        VStack(alignment: .leading, spacing: AppleDesign.Spacing.md) {
-            HStack(spacing: AppleDesign.Spacing.sm) {
-                Button(action: onBack) {
-                    Image(systemName: "chevron.backward")
+        VStack(alignment: .leading, spacing: metrics.cardContentSpacing) {
+            if metrics.isNarrow {
+                HStack(spacing: AppleDesign.Spacing.sm) {
+                    serverIdentity
+                    ServerStatusBadge(status: status)
                 }
-                .help("返回\(backTitle)")
-                .accessibilityLabel("返回\(backTitle)")
-                .keyboardShortcut("[", modifiers: .command)
-
-                VStack(alignment: .leading, spacing: AppleDesign.Spacing.xxs) {
-                    Text(server.displayName)
-                        .font(.title2.weight(.semibold))
-                        .lineLimit(1)
-                        .help(server.displayName)
-                    Text(headerSubtitle)
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                        .truncationMode(.middle)
-                        .help(headerSubtitle)
+                HStack(spacing: AppleDesign.Spacing.sm) {
+                    modePicker
+                    Spacer(minLength: AppleDesign.Spacing.xs)
+                    serverActions
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                ServerStatusBadge(status: status)
-            }
-            HStack(spacing: AppleDesign.Spacing.sm) {
-                Picker("视图", selection: $mode) {
-                    ForEach(DetailMode.allCases) { item in
-                        Text(item.title).tag(item)
-                    }
+            } else {
+                HStack(spacing: AppleDesign.Spacing.sm) {
+                    serverIdentity
+                    ServerStatusBadge(status: status)
+                    modePicker
+                    serverActions
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .frame(width: 230)
-                Spacer(minLength: AppleDesign.Spacing.xs)
-                Menu {
-                    Button("事件日志", systemImage: "list.bullet.rectangle", action: onEventLog)
-                    if runtime.renderState.diagnostics != nil {
-                        Button("诊断", systemImage: "stethoscope", action: onDiagnostics)
-                    }
-                    Divider()
-                    Button("编辑服务器", systemImage: "pencil", action: onEdit)
-                    Button("删除服务器", systemImage: "trash", role: .destructive, action: onDelete)
-                } label: {
-                    Label("更多", systemImage: "ellipsis.circle")
-                }
-                .help("服务器操作")
             }
         }
         .buttonStyle(.bordered)
         .controlSize(.regular)
-        .padding(AppleDesign.Spacing.lg)
+        .padding(.horizontal, metrics.pagePadding)
+        .padding(.vertical, metrics.pageHeaderPadding)
         .background(Color.appGround)
+    }
+
+    private var serverIdentity: some View {
+        HStack(spacing: AppleDesign.Spacing.sm) {
+            Button(action: onBack) {
+                Image(systemName: "chevron.backward")
+            }
+            .help("返回\(backTitle)")
+            .accessibilityLabel("返回\(backTitle)")
+            .keyboardShortcut("[", modifiers: .command)
+
+            VStack(alignment: .leading, spacing: AppleDesign.Spacing.xxs) {
+                Text(server.displayName)
+                    .font(.title3.weight(.semibold))
+                    .lineLimit(1)
+                    .help(server.displayName)
+                Text(headerSubtitle)
+                    .font(.caption.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(headerSubtitle)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+        }
+    }
+
+    private var modePicker: some View {
+        Picker("视图", selection: $mode) {
+            ForEach(DetailMode.allCases) { item in
+                Text(item.title).tag(item)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .frame(width: 230)
+    }
+
+    private var serverActions: some View {
+        Menu {
+            Button("事件日志", systemImage: "list.bullet.rectangle", action: onEventLog)
+            if runtime.renderState.diagnostics != nil {
+                Button("诊断", systemImage: "stethoscope", action: onDiagnostics)
+            }
+            Divider()
+            Button("编辑服务器", systemImage: "pencil", action: onEdit)
+            Button("删除服务器", systemImage: "trash", role: .destructive, action: onDelete)
+        } label: {
+            Label("更多", systemImage: "ellipsis.circle")
+        }
+        .fixedSize()
+        .help("服务器操作")
     }
 }

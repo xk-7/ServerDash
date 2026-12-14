@@ -516,6 +516,8 @@ struct MachineBrowserLayout: Equatable {
     let contentWidth: CGFloat
     let prefersGroups: Bool
     var showsGroupPanel: Bool { prefersGroups && contentWidth >= 900 }
+    var browserWidth: CGFloat { max(0, contentWidth - (showsGroupPanel ? 191 : 0)) }
     var usesCompactToolbar: Bool { contentWidth < 760 }
-    var usesCompactTable: Bool { contentWidth - (showsGroupPanel ? 191 : 0) < 760 }
+    var usesCompactFilters: Bool { browserWidth < 760 }
+    var usesCompactTable: Bool { browserWidth < 760 }
 }
