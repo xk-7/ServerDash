@@ -197,6 +197,57 @@ final class MacBatchMonitoringTests: XCTestCase {
         XCTAssertEqual(remainingQueue, 0)
     }
 
+    func testReconfiguringAnotherHostDoesNotCancelARunningManualRefreshOfAPausedHost() async throws {
+        let pausedID = UUID(), otherID = UUID()
+        let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 1_000))
+        let probe = BatchMonitoringOperationProbe()
+        let coordinator = MonitoringCoordinator(maximumConcurrency: 2, clock: clock, jitter: { _ in 0 }) {
+            await probe.run(serverID: $0, origin: $1)
+        }
+        addTeardownBlock {
+            await coordinator.stop()
+            await probe.finishAll()
+        }
+        await coordinator.configure(targets: [.init(serverID: pausedID, enabled: false),
+                                              .init(serverID: otherID, enabled: false)], interval: 5)
+        let manual = Task { await coordinator.refresh(serverIDs: [pausedID]) }
+        try await Self.waitForSchedule { await probe.startedIDs() == [pausedID] }
+
+        // Batch-enable only the other host, then pause it again.
+        await coordinator.configure(targets: [.init(serverID: pausedID, enabled: false),
+                                              .init(serverID: otherID, enabled: true)], interval: 5)
+        await coordinator.configure(targets: [.init(serverID: pausedID, enabled: false),
+                                              .init(serverID: otherID, enabled: false)], interval: 5)
+        let cancelled = await probe.wasCancelled(serverID: pausedID)
+        XCTAssertFalse(cancelled, "an unrelated host's switch must not cancel B's manual refresh")
+
+        await probe.finish(serverID: pausedID)
+        let result = await manual.value
+        XCTAssertEqual(result, [pausedID: true], "the waiter receives exactly one result")
+        let waiters = await coordinator.waiterCount(for: pausedID)
+        XCTAssertEqual(waiters, 0)
+    }
+
+    func testPausingAHostStillCancelsItsOwnRunningCollection() async throws {
+        let serverID = UUID()
+        let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 1_000))
+        let probe = BatchMonitoringOperationProbe()
+        let coordinator = MonitoringCoordinator(maximumConcurrency: 1, clock: clock, jitter: { _ in 0 }) {
+            await probe.run(serverID: $0, origin: $1)
+        }
+        addTeardownBlock {
+            await coordinator.stop()
+            await probe.finishAll()
+        }
+        await coordinator.configure(targets: [.init(serverID: serverID, enabled: true)], interval: 0)
+        let manual = Task { await coordinator.refresh(serverIDs: [serverID]) }
+        try await Self.waitForSchedule { await probe.startedIDs() == [serverID] }
+        await coordinator.configure(targets: [.init(serverID: serverID, enabled: false)], interval: 0)
+        try await Self.waitForSchedule { await probe.wasCancelled(serverID: serverID) }
+        await probe.finish(serverID: serverID)
+        _ = await manual.value
+    }
+
     func testEnablingBatchWithZeroIntervalKeepsAutomaticCollectionOff() async throws {
         let serverID = UUID()
         let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 1_000))

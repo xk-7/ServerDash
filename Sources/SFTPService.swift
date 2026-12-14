@@ -251,6 +251,9 @@ enum SFTPService {
                 "ls -la"
             ]
         )
+        // `cd` can fail with exit status 0; `pwd` would then report the
+        // default directory, so never fall back to the requested path.
+        try SFTPCommandOutput.requireWorkingDirectory(in: output)
         return SFTPListingParser.parse(output, fallbackPath: path)
     }
 
@@ -330,6 +333,8 @@ enum SFTPService {
             return "\(flag) \(quote(request.item.path)) \(quote(request.destination.path))"
         }
         guard !commands.isEmpty else { return .init(completedCount: 0, skippedCount: plan.skippedCount) }
+        // A leftover from an interrupted attempt must not pass as a new download.
+        let before = plan.requests.map { LocalFileStamp.read($0.destination) }
         try await runTransfer(
             config: config,
             commands: commands,
@@ -337,8 +342,9 @@ enum SFTPService {
             message: requests.count == 1 ? "正在下载 \(requests[0].item.name)" : "正在下载 \(requests.count) 个项目",
             onProgress: onProgress
         )
-        for request in plan.requests where !FileManager.default.fileExists(atPath: request.destination.path) {
-            throw SFTPError.commandFailed("传输未完成，未将半成品标为成功：\(request.destination.lastPathComponent)")
+        for (request, stamp) in zip(plan.requests, before)
+        where !LocalFileStamp.showsNewWrite(before: stamp, after: LocalFileStamp.read(request.destination)) {
+            throw SFTPError.commandFailed("传输未完成，未将半成品或原有文件标为成功：\(request.destination.lastPathComponent)")
         }
         return .init(completedCount: plan.requests.count, skippedCount: plan.skippedCount)
     }
@@ -570,7 +576,7 @@ enum SFTPService {
                     cleanupPaths: plan.cleanupPaths
                 )
             )
-            if let commandError = firstCommandError(in: result.output + "\n" + result.error) {
+            if let commandError = SFTPCommandOutput.firstError(in: result.output + "\n" + result.error) {
                 throw SFTPError.commandFailed(commandError)
             }
             EventLogStore.append(
@@ -599,24 +605,6 @@ enum SFTPService {
             }
             throw SFTPError.commandFailed(error.localizedDescription)
         }
-    }
-
-    private static func firstCommandError(in output: String) -> String? {
-        output
-            .split(whereSeparator: \.isNewline)
-            .map(String.init)
-            .first { line in
-                let lowered = line.lowercased()
-                let firstFieldCount = line.split(whereSeparator: \.isWhitespace).first?.count ?? 0
-                let looksLikeListingRow = line.first.map { "bcdlps-".contains($0) } == true &&
-                    firstFieldCount >= 10
-                return !looksLikeListingRow && (
-                    lowered.contains("no such file") ||
-                    lowered.contains("permission denied") ||
-                    lowered.contains("couldn't") ||
-                    lowered.contains("failure")
-                )
-            }
     }
 }
 #endif

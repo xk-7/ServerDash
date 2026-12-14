@@ -116,6 +116,7 @@ actor MonitoringCoordinator {
         }
 
         for target in newTargets {
+            let wasEnabled = targets[target.serverID]?.enabled
             var state = targets[target.serverID] ?? TargetState(enabled: target.enabled)
             state.enabled = target.enabled
             targets[target.serverID] = state
@@ -123,7 +124,10 @@ actor MonitoringCoordinator {
                 if queue[target.serverID]?.automatic == true {
                     queue[target.serverID] = nil
                 }
-                if !target.enabled {
+                // Pausing stops the host's in-flight collection. A host that was
+                // already paused keeps its explicit manual refresh when an
+                // unrelated host's setting triggers a full reconfiguration.
+                if !target.enabled, wasEnabled == true {
                     running[target.serverID]?.cancel()
                 }
                 continue

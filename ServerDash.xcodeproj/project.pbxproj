@@ -29,6 +29,7 @@
 		11451376950FE07972E8F2CB /* SDRDPDrive.m in Sources */ = {isa = PBXBuildFile; fileRef = EF4EC42BA41F0214F837F806 /* SDRDPDrive.m */; };
 		123A75844F7F041F51633423 /* WorkbenchSessions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11DB9D7F5DE97522DA79B858 /* WorkbenchSessions.swift */; };
 		128724D3D69B69FDB6A53EFC /* Persistence.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5C7B9A7128821971D27B4E3F /* Persistence.swift */; };
+		14FB88380FC31582846CC983 /* SFTPTransferSafetyTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 64CA7BD7F448D9DD9FBF26B3 /* SFTPTransferSafetyTests.swift */; };
 		150FAAA83E9938CD5772D8F8 /* DashboardViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 72AFCD45B23730D303190D42 /* DashboardViews.swift */; };
 		15AD4B51E5A64D1F495B0F96 /* MacBrowserInteractionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = B3CA28405A7468E1EECCBAEF /* MacBrowserInteractionTests.swift */; };
 		16E2A68CCD0B239B99975F29 /* ServerDashMacQAUITests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DA27016CD9ED76222AA17710 /* ServerDashMacQAUITests.swift */; };
@@ -85,6 +86,7 @@
 		4042AA886B035EE13EBA6C2B /* Carbon.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 74A8C9C138CB51DC85E3205D /* Carbon.framework */; };
 		40EB379556A25D1A004CDBD9 /* RecordingViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37DFE6F809A7AB41F2393A65 /* RecordingViews.swift */; };
 		42A3B1EA12DE009C08D483F5 /* MobileResourcesViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3D64E3A954F3D57AEEDF9DC6 /* MobileResourcesViews.swift */; };
+		44AA6EA856DF19D11C65D5FA /* SFTPTransferSafety.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6BF2D469C00B31FCAB598AAB /* SFTPTransferSafety.swift */; };
 		465B4F4A51D5FBC0D9AE514C /* MacUIFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 986EB0B64C937DFD5B1A7C8F /* MacUIFixture.swift */; };
 		47C2DBEA833D164D9A253A12 /* DesktopFileSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = A9327787B88863BC6CEE1DB2 /* DesktopFileSettingsView.swift */; };
 		49121B8027B6FA1B6167B5FD /* LocalConfigurationTransferTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B8AA14FDFD50B3551CACDBE /* LocalConfigurationTransferTests.swift */; };
@@ -205,6 +207,7 @@
 		A1B90C798827061F66FBBFB5 /* RemoteEditorPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = 99BAB55891E4B7F4F99FC091 /* RemoteEditorPresentation.swift */; };
 		A3869BB7EE97264CDC332C07 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E675A39B0515887894D4CEDF /* Security.framework */; };
 		A6419A733A367966CAEEFE2B /* MacSFTPPerformanceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 3DAA7FF0474C58E5561CE093 /* MacSFTPPerformanceTests.swift */; };
+		A8AB583B9554B515CBD91DA1 /* SFTPTransferSafety.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6BF2D469C00B31FCAB598AAB /* SFTPTransferSafety.swift */; };
 		A9914B9E052A436D3FB52216 /* WorkbenchSessions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 11DB9D7F5DE97522DA79B858 /* WorkbenchSessions.swift */; };
 		AA0898F99F51DA03F757A37B /* TerminalToolsViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED575547C74EBA0B07883934 /* TerminalToolsViews.swift */; };
 		AADDFE9AF2318C0561DD2F16 /* RecordingTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 89EC7D51D0C23C05C379049A /* RecordingTests.swift */; };
@@ -407,11 +410,13 @@
 		5E40E4D9B4517CE05FFE15D3 /* MacSettingsPolishTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacSettingsPolishTests.swift; sourceTree = "<group>"; };
 		60BA641DDE28754C1E7F14AA /* Services.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Services.swift; sourceTree = "<group>"; };
 		62C29A0F998D5E8D81D38A6B /* TerminalSessions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TerminalSessions.swift; sourceTree = "<group>"; };
+		64CA7BD7F448D9DD9FBF26B3 /* SFTPTransferSafetyTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SFTPTransferSafetyTests.swift; sourceTree = "<group>"; };
 		65817D53C671FAEC8753F42E /* windows-self-signed.pem */ = {isa = PBXFileReference; path = "windows-self-signed.pem"; sourceTree = "<group>"; };
 		659F4C0B2DD0598AE5F53192 /* AIAssistantTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIAssistantTests.swift; sourceTree = "<group>"; };
 		6799CCA26301904D11052EBA /* SessionTransfer.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionTransfer.swift; sourceTree = "<group>"; };
 		69ADA9AF1D698CBD1A5FF7DC /* ProfessionalConnectionsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProfessionalConnectionsView.swift; sourceTree = "<group>"; };
 		69DFF908A3A8D318995EC034 /* PortForwarding.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PortForwarding.swift; sourceTree = "<group>"; };
+		6BF2D469C00B31FCAB598AAB /* SFTPTransferSafety.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SFTPTransferSafety.swift; sourceTree = "<group>"; };
 		6CD7A617B045488424A8CE6F /* ServerDashMacQA.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = ServerDashMacQA.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		6D8B4CE6BA3CE8A22BAA9165 /* SDRDPClient.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = SDRDPClient.h; sourceTree = "<group>"; };
 		6FE1E7D6FFE095FB47F50E5D /* AIClient.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIClient.swift; sourceTree = "<group>"; };
@@ -673,6 +678,7 @@
 				F84C18F14529B79AC72BFE6C /* SessionTransferAdapters.swift */,
 				A8D631EF7AAC344FFBC9D7FA /* SessionTransferViews.swift */,
 				943DE456AB8EBE7128B9AF0E /* SFTPService.swift */,
+				6BF2D469C00B31FCAB598AAB /* SFTPTransferSafety.swift */,
 				416A177BFB4C9F62AA81F9D3 /* SFTPView.swift */,
 				CDC9EAAE3C61DFAD5E81F985 /* SidebarViews.swift */,
 				A2842B41AFC38BF899197783 /* SSHConfigImport.swift */,
@@ -842,6 +848,7 @@
 				7AAFA5678E5B901A677C53A8 /* SessionTransferTests.swift */,
 				3E4C417166A2EC3A005E080A /* SFTPBrowserPresentationTests.swift */,
 				45D37D64D57E276367308FDA /* SFTPListingParserTests.swift */,
+				64CA7BD7F448D9DD9FBF26B3 /* SFTPTransferSafetyTests.swift */,
 				735EFA378239958E015D2E5F /* TerminalAppearanceTests.swift */,
 				C2201D6DF0A9858C22471EB5 /* TerminalMacPolishTests.swift */,
 				E0AADE01DBF7D87730E73D03 /* TerminalWorkbenchTests.swift */,
@@ -1177,6 +1184,7 @@
 				6104C2400D9714B569AED565 /* SDRDPDirectory.m in Sources */,
 				496D95432BCBBD1802F67C68 /* SDRDPDrive.m in Sources */,
 				1DD6167D45D75A6CA479734F /* SFTPService.swift in Sources */,
+				44AA6EA856DF19D11C65D5FA /* SFTPTransferSafety.swift in Sources */,
 				C624E5A873EFCE0225B2F22F /* SFTPView.swift in Sources */,
 				255213F397E2ED879AC43A6D /* SSHConfigImport.swift in Sources */,
 				FD1930F093E1A658CA6FC0F5 /* SSHSessionSupport.swift in Sources */,
@@ -1287,6 +1295,7 @@
 				C24AEDE77ACC06F7A69835C6 /* SDRDPDirectory.m in Sources */,
 				11451376950FE07972E8F2CB /* SDRDPDrive.m in Sources */,
 				098E45B02502D9790809F82C /* SFTPService.swift in Sources */,
+				A8AB583B9554B515CBD91DA1 /* SFTPTransferSafety.swift in Sources */,
 				8337F5C0775D2F2D90598D21 /* SFTPView.swift in Sources */,
 				353EE0A683BFBA566FFF96EF /* SSHConfigImport.swift in Sources */,
 				29DA14A0245D1BD4D80075A4 /* SSHSessionSupport.swift in Sources */,
@@ -1355,6 +1364,7 @@
 				A06BB609BCCEEBB1387E60A6 /* ResourceModelTests.swift in Sources */,
 				A1B5BF85E47C2C8F57A2CB8D /* SFTPBrowserPresentationTests.swift in Sources */,
 				9AB76B8335AFE9FE81BF7D78 /* SFTPListingParserTests.swift in Sources */,
+				14FB88380FC31582846CC983 /* SFTPTransferSafetyTests.swift in Sources */,
 				F78CB9A2EEACF35A4CC05A5D /* SessionTransferTests.swift in Sources */,
 				68253F969FDC84F4EE5B33DF /* TerminalAppearanceTests.swift in Sources */,
 				F67A8032119544FEFF5F680F /* TerminalMacPolishTests.swift in Sources */,

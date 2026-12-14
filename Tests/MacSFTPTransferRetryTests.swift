@@ -11,6 +11,10 @@ private final class TransferRetryProbe {
     var failNext = false
     var partiallyWritten: [String] = []
     var onList: (() -> Void)?
+    /// Runs where production waits for host trust, just before writing.
+    var onAuthorize: (() throws -> Void)?
+    /// Simulates a directory alias whose resolved location changes between reads.
+    var resolvedPath: [String: String] = [:]
     var heldDirectoryPath: String?
     var directoryContinuation: CheckedContinuation<SFTPDirectoryListing, Error>?
     var holdExecution = false
@@ -29,7 +33,7 @@ private final class TransferRetryProbe {
             if path == heldDirectoryPath {
                 return try await withCheckedThrowingContinuation { directoryContinuation = $0 }
             }
-            return .init(path: path == "." ? "/original" : path,
+            return .init(path: resolvedPath[path] ?? (path == "." ? "/original" : path),
                          items: existingNames.sorted().map { item($0, directory: path) })
         }, execute: { [self] config, request, policy, names, onProgress in
             executions.append((config, request, policy, names))
@@ -57,7 +61,7 @@ private final class TransferRetryProbe {
                 }
             }
             return .init(completedCount: request.count - skipped, skippedCount: skipped)
-        })
+        }, authorize: { [self] in try onAuthorize?() })
     }
 
     func completeHeld() {
@@ -520,6 +524,137 @@ final class MacSFTPTransferRetryTests: XCTestCase {
         let result = try await SFTPService.upload(localURLs: [first, missingDuplicate], to: "/fixture",
             config: f.server.connectionConfig, policy: .skip, existingNames: [first.lastPathComponent])
         XCTAssertEqual(result, .init(completedCount: 0, skippedCount: 2))
+    }
+
+    func testConflictConfirmationStopsWhenTheFrozenDirectoryNowResolvesElsewhere() async throws {
+        let f = try fixture()
+        defer { f.controller.close() }
+        f.probe.existingNames = [f.sources[0].lastPathComponent]
+        f.controller.enqueueUploads(f.sources)
+        await settle(f.controller)
+        XCTAssertTrue(f.controller.showingConflict)
+        // While the overwrite prompt is open, the alias is repointed.
+        f.probe.resolvedPath["/original"] = "/other"
+        f.controller.resolveConflict(.overwrite)
+        await settle(f.controller)
+        XCTAssertEqual(f.probe.listings.last?.1, "/original", "the recheck reads the frozen directory")
+        XCTAssertTrue(f.probe.executions.isEmpty, "overwrite consent must not move to /other")
+        XCTAssertFalse(f.controller.showingConflict)
+        XCTAssertNil(f.controller.failedTransfer, "an unsafe batch is not offered for retry")
+        XCTAssertTrue(f.controller.errorMessage?.contains("/other") == true)
+        XCTAssertTrue(f.controller.errorMessage?.contains("未传输") == true)
+    }
+
+    func testWholeBatchRetryStopsWhenTheResolvedDirectoryChanges() async throws {
+        let f = try fixture()
+        defer { f.controller.close() }
+        f.controller.currentPath = "."
+        f.probe.failNext = true
+        f.controller.upload(f.sources, policy: .overwrite)
+        await settle(f.controller)
+        XCTAssertEqual(f.controller.failedTransfer?.request, .upload(localURLs: f.sources, remoteDirectory: "/original"))
+        f.probe.resolvedPath["/original"] = "/other"
+        f.controller.retryFailedTransfer()
+        await settle(f.controller)
+        XCTAssertEqual(f.probe.executions.count, 1, "the retry must not write anywhere")
+        XCTAssertNil(f.controller.failedTransfer)
+        XCTAssertTrue(f.controller.errorMessage?.contains("/other") == true)
+    }
+
+    func testRetryWithRenameAndUnchangedDirectoryStillSucceeds() async throws {
+        let f = try fixture()
+        defer { f.controller.close() }
+        f.probe.failNext = true
+        f.controller.upload(f.sources, policy: .overwrite)
+        await settle(f.controller)
+        f.probe.existingNames = [f.sources[0].lastPathComponent]
+        f.probe.resolvedPath["/original"] = "/original/"
+        f.controller.retryFailedTransfer()
+        await settle(f.controller)
+        XCTAssertTrue(f.controller.showingConflict)
+        f.controller.resolveConflict(.rename)
+        await settle(f.controller)
+        XCTAssertEqual(f.probe.executions.count, 2)
+        XCTAssertEqual(f.probe.executions.last?.1, .upload(localURLs: f.sources, remoteDirectory: "/original"))
+        XCTAssertEqual(f.probe.executions.last?.2, .rename)
+        XCTAssertNil(f.controller.failedTransfer)
+        XCTAssertNil(f.controller.errorMessage)
+    }
+
+    func testUploadWithoutConflictDoesNotOverwriteANameThatAppearsBeforeWriting() async throws {
+        let f = try fixture()
+        defer { f.controller.close() }
+        var reads = 0
+        f.probe.onList = { [probe = f.probe, name = f.sources[0].lastPathComponent] in
+            reads += 1
+            if reads == 2 { probe.existingNames = [name] } // created by another window
+        }
+        f.controller.enqueueUploads(f.sources)
+        await settle(f.controller)
+        XCTAssertTrue(f.probe.executions.isEmpty, "no implicit overwrite of the new remote file")
+        XCTAssertTrue(f.controller.showingConflict)
+        XCTAssertTrue(f.controller.statusMessage.contains("新的同名项目"))
+        f.controller.resolveConflict(.skip)
+        await settle(f.controller)
+        XCTAssertEqual(f.probe.executions.last?.2, .skip)
+    }
+
+    func testConfirmedOverwriteDoesNotExtendToANameThatAppearsLater() async throws {
+        let f = try fixture()
+        defer { f.controller.close() }
+        f.probe.existingNames = [f.sources[0].lastPathComponent]
+        f.controller.enqueueUploads(f.sources)
+        await settle(f.controller)
+        XCTAssertTrue(f.controller.showingConflict)
+        f.probe.existingNames = Set(f.sources.map(\.lastPathComponent))
+        f.controller.resolveConflict(.overwrite)
+        await settle(f.controller)
+        XCTAssertTrue(f.probe.executions.isEmpty, "consent covered only the first name")
+        XCTAssertTrue(f.controller.showingConflict)
+        f.controller.resolveConflict(.overwrite)
+        await settle(f.controller)
+        XCTAssertEqual(f.probe.executions.count, 1)
+        XCTAssertEqual(f.probe.executions.last?.2, .overwrite)
+    }
+
+    func testRetryDoesNotImplicitlyOverwriteANameThatAppearsBeforeWriting() async throws {
+        let f = try fixture()
+        defer { f.controller.close() }
+        f.probe.failNext = true
+        f.controller.upload(f.sources, policy: .overwrite)
+        await settle(f.controller)
+        var reads = 0
+        f.probe.onList = { [probe = f.probe, name = f.sources[1].lastPathComponent] in
+            reads += 1
+            if reads == 2 { probe.existingNames = [name] }
+        }
+        f.controller.retryFailedTransfer()
+        await settle(f.controller)
+        XCTAssertEqual(f.probe.executions.count, 1, "retry must not write over the new file")
+        XCTAssertTrue(f.controller.showingConflict)
+    }
+
+    func testDownloadProtectsALocalFileCreatedDuringTheTrustWait() async throws {
+        let f = try fixture()
+        defer { f.controller.close() }
+        let destination = f.root.appendingPathComponent("download.txt")
+        let requests = [SFTPDownloadRequest(item: f.probe.item("remote.txt"), destination: destination)]
+        f.probe.onAuthorize = { try Data("user data".utf8).write(to: destination) }
+        f.controller.enqueueDownloads(requests)
+        await settle(f.controller)
+        XCTAssertTrue(f.probe.executions.isEmpty)
+        XCTAssertTrue(f.controller.showingConflict)
+        XCTAssertEqual(try String(contentsOf: destination, encoding: .utf8), "user data")
+    }
+
+    func testRouteChangeIsPartOfTheTransferEndpoint() {
+        var config = ServerRecord(name: "fixture", host: "fixture.invalid", username: "fixture").connectionConfig
+        config.route = .direct
+        let direct = MacSFTPController.endpointIdentity(config)
+        config.route = ConnectionRoute(name: "jump", hops: [ConnectionHop(
+            name: "jump", endpoint: ConnectionEndpoint(host: "jump.invalid", port: 22, username: "fixture"),
+            credential: .sshAgent)])
+        XCTAssertNotEqual(MacSFTPController.endpointIdentity(config), direct)
     }
 }
 #endif
