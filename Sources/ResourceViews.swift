@@ -79,6 +79,15 @@ enum KeychainMutationTransaction {
 
     private static let coordinator = Coordinator()
 
+    /// Holds the same exclusive leases as an editor transaction without
+    /// mutating anything, for operations such as machine deletion that must
+    /// not race an in-flight edit or connection test. Call the returned
+    /// closure exactly once to release.
+    static func acquireExclusiveLease(_ keys: [String]) throws -> @Sendable () -> Void {
+        let lease = try coordinator.acquire(keys)
+        return { coordinator.release(lease) }
+    }
+
     static func commit(
         _ mutations: [KeychainSecretMutation],
         coordinationKeys: [String] = [],

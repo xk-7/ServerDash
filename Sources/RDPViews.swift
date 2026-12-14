@@ -272,13 +272,19 @@ struct RDPMachineDetail: View {
             .sheet(isPresented: $editing) { RDPEditorView(record: record) { value, connect, password in if connect { appState.openRDP(value, newTab: true, password: password) } } }
             .confirmationDialog("删除 RDP 机器并关闭其会话？", isPresented: $deleting) {
                 Button("删除并取消传输", role: .destructive) {
-                    do {
-                        let credential = record.credentialReference
-                        appState.removeRDP(record.id)
-                        context.delete(record); try context.save()
-                        if let credential { try? RDPCredentials.delete(credential) }
-                        onBack()
-                    } catch { self.error = error.localizedDescription }
+                    // Shared engine: isolated save first, sessions closed and the
+                    // credential removed only after it succeeds; failures stay visible.
+                    let target = MachineDeletionTarget.rdp(record)
+                    let store = SwiftDataMachineDeletionStore(container: context.container)
+                    let runtime = AppStateMachineDeletionRuntime(appState: appState)
+                    Task {
+                        let report = await MachineDeletionCoordinator.shared.delete([target], store: store, runtime: runtime)
+                        if report.deletedIDs.contains(target.id) {
+                            onBack()
+                        } else {
+                            self.error = report.details
+                        }
+                    }
                 }
             }
     }

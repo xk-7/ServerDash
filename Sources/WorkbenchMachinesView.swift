@@ -105,6 +105,7 @@ struct MachineManagementView: View {
     @State private var confirmDelete = false
     @State private var deleteRequest: MachineBatchOrganizationRequest?
     @State private var isDeleting = false
+    @State private var deletionDetails: String?
     @State private var selectedImport: SessionTransferSource?
     @State private var exportSelection = false
     @State private var exportServers: [ServerRecord] = []
@@ -212,6 +213,9 @@ struct MachineManagementView: View {
             .confirmationDialog("删除所选 \(deleteRequest?.count ?? 0) 台主机？", isPresented: $confirmDelete) {
                 Button("删除主机", role: .destructive) { deleteSelected() }
             } message: { Text("配置及专用凭据会被移除，活动连接会关闭。共享身份会保留。") }
+            .alert("删除未全部完成", isPresented: Binding(get: { deletionDetails != nil }, set: { if !$0 { deletionDetails = nil } })) {
+                Button("好", role: .cancel) {}
+            } message: { Text(deletionDetails ?? "") }
             .alert("操作失败", isPresented: Binding(get: { error != nil }, set: { if !$0 { error = nil } })) {
                 Button("好", role: .cancel) {}
             } message: { Text(error ?? "") }
@@ -348,6 +352,7 @@ struct MachineManagementView: View {
                     .help(summary)
                     .accessibilityIdentifier("machines.filters.summary")
             }
+            PendingCredentialCleanupBanner()
             if let operationFeedback {
                 HStack(alignment: .top, spacing: AppleDesign.Spacing.xs) {
                     Label(operationFeedback, systemImage: isDeleting ? "hourglass" : "checkmark.circle")
@@ -912,40 +917,33 @@ struct MachineManagementView: View {
         do { victims = try deleteRequest.resolve(machines: all) }
         catch { self.error = error.localizedDescription; return }
         guard !victims.isEmpty else { return }
+        let targets: [MachineDeletionTarget]
+        do { targets = try victims.map { try $0.deletionTarget(context: context) } }
+        catch { self.error = error.localizedDescription; return }
         isDeleting = true
         operationFeedback = "正在删除 \(victims.count) 台主机…"
+        let store = SwiftDataMachineDeletionStore(container: context.container)
+        let runtime = AppStateMachineDeletionRuntime(appState: appState)
         Task {
             defer { isDeleting = false }
-            do {
-                for item in victims {
-                    switch item {
-                    case .ssh(let r):
-                        let id = r.id
-                        let rules = try context.fetch(FetchDescriptor<PortForwardRuleRecord>())
-                            .filter { $0.serverID == id }
-                        try await appState.stopPortForwards(ruleIDs: rules.map(\.id), serverID: id)
-                        for rule in rules { context.delete(rule) }
-                        for route in try context.fetch(FetchDescriptor<ConnectionRouteRecord>()) where route.serverID == id {
-                            if let account = route.route?.proxy?.secretAccount { try? KeychainService.deleteSecret(account: account) }
-                            context.delete(route)
-                        }
-                        for advanced in try context.fetch(FetchDescriptor<SSHAdvancedSettingsRecord>()) where advanced.serverID == id { context.delete(advanced) }
-                        try KeychainService.deletePassword(for: id)
-                        try? KeychainService.deleteSecret(account: KeychainService.passphraseAccount(for: id))
-                        appState.removeRuntimeData(for: id); context.delete(r)
-                    case .rdp(let r): appState.removeRDP(r.id); if let id = r.credentialReference { try RDPCredentials.delete(id) }; context.delete(r)
-                    case .vnc(let r): context.delete(r)
-                    case .serial(let r): appState.closeWorkspaceTabs(appState.terminalRegistry.workspace.tabs.filter { $0.serverID == r.id }); context.delete(r)
-                    }
-                }
-                try context.save()
-                selection.subtract(deleteRequest.selectedIDs)
-                operationFeedback = "已删除 \(victims.count) 台主机。"
-                self.deleteRequest = nil
-            } catch {
-                operationFeedback = nil
-                self.error = error.localizedDescription
-            }
+            let report = await MachineDeletionCoordinator.shared.delete(targets, store: store, runtime: runtime)
+            // Deselect only machines that are really gone; kept ones stay selected.
+            let deletedIDs = report.deletedIDs
+            selection.subtract(victims.filter { deletedIDs.contains($0.uuid) }.map(\.id))
+            self.deleteRequest = nil
+            operationFeedback = report.summary
+            if !report.isCompleteSuccess, !report.details.isEmpty { deletionDetails = report.details }
+        }
+    }
+}
+
+extension WorkbenchMachine {
+    @MainActor func deletionTarget(context: ModelContext) throws -> MachineDeletionTarget {
+        switch self {
+        case .ssh(let record): try .ssh(record, context: context)
+        case .rdp(let record): .rdp(record)
+        case .vnc(let record): .vnc(record)
+        case .serial(let record): .serial(record)
         }
     }
 }
