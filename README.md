@@ -65,6 +65,7 @@ Mixed-protocol host configuration files can also be exported/imported locally wi
 - Docker version, container states, images, and runtime details.
 - Reorderable and hideable monitoring cards with automatic capability-based visibility.
 - Shared dashboard/machine search, group/tag/monitoring filters, and name/group/creation-date sorting on all three platforms. Space-separated terms match across names, addresses, usernames, tags, and notes without changing monitoring scope. Retry failed monitoring from the Mac toolbar (`⌘⇧R`).
+- On Mac, `⌘F` focuses dashboard or machine search, preserving input and focus across window resizing. Multi-selected SSH hosts can enable or pause automatic monitoring together; pausing retains snapshots, history, and sessions, and still allows a single manual refresh.
 - Capability probing, SSH latency, last-success timestamps, data age, and stale-data indicators.
 - The Mac monitoring coordinator provides per-server deduplication, priority scheduling, capped retry backoff, low-power behavior, and configurable 1–60 second refresh intervals or manual mode.
 - Independent per-server runtime state, incremental fleet summaries, explicit first-snapshot waiting UI, and preservation of the last successful data after a collection failure.
@@ -149,6 +150,7 @@ Export flow:
 - Upload and download files and folders.
 - Create files/folders, rename, move, and recursively delete items.
 - Byte progress, speed, remaining time, cancellation, and retry support.
+- Mac retains the latest failed batch for explicit whole-batch retransmission to its original target, with a fresh conflict check. Some items may already have completed: rename can create copies and skip checks target existence. Retry state is in memory only and clears on cancellation, success, or a new batch; transfers do not resume from a byte offset.
 - Conflict handling for overwrite, skip, or automatic rename.
 - Supports Chinese characters, spaces, special-character paths, and per-server default directories.
 - iPhone uses a compact list and iPad an adaptive grid. System file import/export provides local-file access without persisting external security-scoped paths.

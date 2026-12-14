@@ -128,10 +128,12 @@ struct MacWorkspaceMetrics: Equatable {
         return width < Self.wideWidth ? .regular : .wide
     }
 
+    /// Horizontal structure follows width; short windows only tighten spacing.
+    var isNarrow: Bool { width < Self.compactWidth }
     var isCompact: Bool { tier == .compact }
     var isWide: Bool { tier == .wide }
     var pagePadding: CGFloat { isCompact ? AppleDesign.Spacing.md : AppleDesign.Spacing.lg }
-    var gridMinimumWidth: CGFloat { isCompact ? 244 : 280 }
+    var gridMinimumWidth: CGFloat { isNarrow ? 244 : 280 }
 
     // Content density follows the usable detail area. Keep primary text at its
     // semantic size; compact windows save space through chrome and spacing.
@@ -141,6 +143,31 @@ struct MacWorkspaceMetrics: Equatable {
     var tableRowPadding: CGFloat { isCompact ? AppleDesign.Spacing.xxs / 2 : AppleDesign.Spacing.xxs }
     var inspectorPadding: CGFloat { isCompact ? AppleDesign.Spacing.xs : AppleDesign.Spacing.sm }
     var pageHeaderPadding: CGFloat { isCompact ? AppleDesign.Spacing.sm : AppleDesign.Spacing.md }
+}
+
+private struct MacWorkspaceMetricsKey: EnvironmentKey {
+    static let defaultValue = MacWorkspaceMetrics(width: 900, height: 720)
+}
+
+extension EnvironmentValues {
+    var macWorkspaceMetrics: MacWorkspaceMetrics {
+        get { self[MacWorkspaceMetricsKey.self] }
+        set { self[MacWorkspaceMetricsKey.self] = newValue }
+    }
+}
+
+extension View {
+    /// Align a page's header and contents without owning its scrolling or state.
+    func macPageContent(
+        metrics: MacWorkspaceMetrics,
+        maximumWidth: CGFloat = .infinity
+    ) -> some View {
+        self
+            .padding(metrics.pagePadding)
+            .frame(maxWidth: maximumWidth, alignment: .leading)
+            .frame(maxWidth: .infinity, alignment: .top)
+            .environment(\.macWorkspaceMetrics, metrics)
+    }
 }
 
 /// Shared native sheet chrome for macOS editors.
@@ -214,13 +241,15 @@ struct MacEditorSheetScaffold<Content: View>: View {
     var body: some View {
         NavigationStack {
             GeometryReader { geometry in
+                let metrics = MacWorkspaceMetrics(size: geometry.size)
                 Group {
                     if scrollsContent {
-                        ScrollView { scrollingSheetContent(width: geometry.size.width) }
+                        ScrollView { scrollingSheetContent(metrics: metrics) }
                     } else {
-                        nonScrollingSheetContent(width: geometry.size.width)
+                        nonScrollingSheetContent(metrics: metrics)
                     }
                 }
+                .environment(\.macWorkspaceMetrics, metrics)
             }
             .navigationTitle(title)
             .toolbar {
@@ -247,7 +276,9 @@ struct MacEditorSheetScaffold<Content: View>: View {
                 }
             }
         }
-        .frame(idealWidth: min(768, maxContentWidth + AppleDesign.Spacing.xl * 2), idealHeight: 560)
+        // Leave room for AppKit's attached-sheet title and action chrome in
+        // the minimum 620 pt content area. The editor body remains scrollable.
+        .frame(idealWidth: min(768, maxContentWidth + AppleDesign.Spacing.xl * 2), idealHeight: 520)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("\(accessibilityID).container")
         .onAppear { focusValidationTarget(for: errorMessage) }
@@ -256,32 +287,32 @@ struct MacEditorSheetScaffold<Content: View>: View {
         }
     }
 
-    private func scrollingSheetContent(width: CGFloat) -> some View {
-        VStack(alignment: .leading, spacing: AppleDesign.Spacing.md) {
+    private func scrollingSheetContent(metrics: MacWorkspaceMetrics) -> some View {
+        VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
             content
             validationError
         }
         .frame(
-            maxWidth: min(maxContentWidth, max(0, width - AppleDesign.Spacing.xl * 2)),
+            maxWidth: min(maxContentWidth, max(0, metrics.width - metrics.pagePadding * 2)),
             alignment: .leading
         )
-        .padding(AppleDesign.Spacing.lg)
+        .padding(metrics.pagePadding)
         .frame(maxWidth: .infinity, alignment: .top)
     }
 
-    private func nonScrollingSheetContent(width: CGFloat) -> some View {
+    private func nonScrollingSheetContent(metrics: MacWorkspaceMetrics) -> some View {
         content
             .frame(
-                maxWidth: min(maxContentWidth, max(0, width - AppleDesign.Spacing.xl * 2)),
+                maxWidth: min(maxContentWidth, max(0, metrics.width - metrics.pagePadding * 2)),
                 maxHeight: .infinity,
                 alignment: .topLeading
             )
-            .padding(AppleDesign.Spacing.lg)
+            .padding(metrics.pagePadding)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .safeAreaInset(edge: .bottom, spacing: 0) {
                 if errorMessage?.isEmpty == false {
                     validationError
-                        .padding(.horizontal, AppleDesign.Spacing.lg)
+                        .padding(.horizontal, metrics.pagePadding)
                         .padding(.bottom, AppleDesign.Spacing.sm)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .background(.bar)
@@ -481,6 +512,9 @@ struct AppleSectionHeader: View {
 
 /// A shared page heading that keeps actions usable at the minimum window width.
 struct AppleWorkspaceHeader<Actions: View>: View {
+#if os(macOS)
+    @Environment(\.macWorkspaceMetrics) private var metrics
+#endif
     let title: String
     let subtitle: String
     let symbol: String
@@ -498,21 +532,45 @@ struct AppleWorkspaceHeader<Actions: View>: View {
             Image(systemName: symbol)
                 .font(.title3.weight(.medium))
                 .foregroundStyle(.secondary)
-                .frame(width: 44, height: 44)
+                .frame(width: iconSize, height: iconSize)
                 .background(Color.appSurface, in: RoundedRectangle(cornerRadius: AppleDesign.Radius.thumbnail))
                 .accessibilityHidden(true)
             AppleSectionHeader(title: title, subtitle: subtitle)
         }
     }
 
+    private var iconSize: CGFloat {
+#if os(macOS)
+        32
+#else
+        44
+#endif
+    }
+
+    private var headerSpacing: CGFloat {
+#if os(macOS)
+        metrics.sectionSpacing
+#else
+        AppleDesign.Spacing.md
+#endif
+    }
+
+    private var horizontalSpacing: CGFloat {
+#if os(macOS)
+        metrics.sectionSpacing
+#else
+        AppleDesign.Spacing.lg
+#endif
+    }
+
     var body: some View {
         ViewThatFits(in: .horizontal) {
-            HStack(alignment: .center, spacing: AppleDesign.Spacing.lg) {
+            HStack(alignment: .center, spacing: horizontalSpacing) {
                 heading
                 Spacer(minLength: AppleDesign.Spacing.md)
                 actions.fixedSize(horizontal: true, vertical: false)
             }
-            VStack(alignment: .leading, spacing: AppleDesign.Spacing.md) {
+            VStack(alignment: .leading, spacing: headerSpacing) {
                 heading
                 actions
             }
@@ -525,7 +583,10 @@ struct AppleWorkspaceHeader<Actions: View>: View {
 struct AppleSearchField: View {
     let prompt: String
     @Binding var text: String
+    var focus: FocusState<Bool>.Binding? = nil
     @FocusState private var isFocused: Bool
+
+    private var effectiveFocus: FocusState<Bool>.Binding { focus ?? $isFocused }
 
     var body: some View {
         HStack(spacing: AppleDesign.Spacing.xs) {
@@ -534,7 +595,7 @@ struct AppleSearchField: View {
                 .accessibilityHidden(true)
             TextField(prompt, text: $text)
                 .textFieldStyle(.plain)
-                .focused($isFocused)
+                .focused(effectiveFocus)
                 .accessibilityLabel(prompt)
             if !text.isEmpty {
                 Button { text = "" } label: {
@@ -550,7 +611,7 @@ struct AppleSearchField: View {
         .background(Color.appSurface, in: RoundedRectangle(cornerRadius: AppleDesign.Radius.chip))
         .overlay {
             RoundedRectangle(cornerRadius: AppleDesign.Radius.chip)
-                .strokeBorder(isFocused ? Color.appAccent : Color.appHairline.opacity(0.5), lineWidth: 1)
+                .strokeBorder(effectiveFocus.wrappedValue ? Color.appAccent : Color.appHairline.opacity(0.5), lineWidth: 1)
                 .allowsHitTesting(false)
         }
     }

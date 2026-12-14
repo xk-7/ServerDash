@@ -75,9 +75,12 @@ struct SettingsView: View {
                         .padding(.vertical, metrics.pageHeaderPadding)
                     Divider()
                     detail
-                        .frame(maxWidth: page.maximumContentWidth, maxHeight: .infinity)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                        .contentMargins(.horizontal, metrics.pagePadding, for: .scrollContent)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
+                .frame(maxWidth: page.maximumContentWidth, maxHeight: .infinity, alignment: .topLeading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+                .environment(\.macWorkspaceMetrics, metrics)
                 .background(Color.appGround)
             }
         }

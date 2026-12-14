@@ -76,6 +76,66 @@ final class MachineBrowserProjectionTests: XCTestCase {
         XCTAssertEqual(cache.filterCount, 2)
     }
 
+    func testMachineCatalogReuseKeepsCountsGlobalAcrossQueryChanges() {
+        let cache = MachineBrowserProjectionCache()
+        let parent = MachineBrowserGroup(id: UUID(), name: "生产", parentID: nil)
+        let child = MachineBrowserGroup(id: UUID(), name: "数据库", parentID: parent.id)
+        let tag = DashboardCatalogTag(id: UUID(), name: "关键")
+        let items = [item("1", username: "deploy", group: parent.name, tags: [tag.name]),
+                     item("2", group: child.name, tags: [tag.name], kind: "RDP", monitoring: nil), item("3")]
+        let cases: [(MachineBrowserQuery, [String])] = [
+            (.init(search: "deploy"), ["1"]), (.init(kind: "rdp"), ["2"]),
+            (.init(group: parent.name), ["1", "2"]), (.init(search: "不存在"), [])
+        ]
+
+        for (query, expectedIDs) in cases {
+            let catalog = cache.dashboardCatalog(items: items, groups: [parent, child], tags: [tag])
+            XCTAssertEqual(cache.filteredIDs(query), expectedIDs)
+            // Directory counts describe all machines, including those outside the filtered selection.
+            XCTAssertEqual(catalog.group(id: parent.id.uuidString)?.count, 2)
+            XCTAssertEqual(catalog.group(id: child.id.uuidString)?.count, 1)
+            XCTAssertEqual(catalog.tag(id: tag.id.uuidString)?.count, 2)
+        }
+        XCTAssertEqual(cache.buildCount, 1)
+        XCTAssertEqual(cache.catalogBuildCount, 1)
+    }
+
+    func testMachineCatalogInvalidatesMembershipHierarchyAndTagRenames() {
+        let cache = MachineBrowserProjectionCache()
+        let parent = MachineBrowserGroup(id: UUID(), name: "生产", parentID: nil)
+        let child = MachineBrowserGroup(id: UUID(), name: "数据库", parentID: parent.id)
+        let tag = DashboardCatalogTag(id: UUID(), name: "关键")
+        let original = item("1", group: child.name, tags: [tag.name])
+        let first = cache.dashboardCatalog(items: [original], groups: [parent, child], tags: [tag])
+        XCTAssertEqual(first.group(id: parent.id.uuidString)?.count, 1)
+        XCTAssertEqual(first.tag(id: tag.id.uuidString)?.count, 1)
+
+        let items = [original, item("2", name: "新主机", group: parent.name, tags: ["未建目录的标签"])]
+        let added = cache.dashboardCatalog(items: items, groups: [parent, child], tags: [tag])
+        XCTAssertEqual(added.group(id: parent.id.uuidString)?.count, 2)
+        XCTAssertEqual(added.tags.first { $0.name == "未建目录的标签" }?.count, 1)
+        XCTAssertEqual(cache.filteredIDs(.init(search: "新主机")), ["2"])
+        XCTAssertEqual(cache.buildCount, 2)
+        XCTAssertEqual(cache.catalogBuildCount, 2)
+
+        let detachedChild = MachineBrowserGroup(id: child.id, name: child.name, parentID: nil)
+        let detached = cache.dashboardCatalog(items: items, groups: [parent, detachedChild], tags: [tag])
+        XCTAssertEqual(detached.group(id: parent.id.uuidString)?.count, 1)
+        XCTAssertEqual(detached.group(id: child.id.uuidString)?.depth, 0)
+        XCTAssertEqual(cache.filteredIDs(.init(group: parent.name)), ["2"])
+        XCTAssertEqual(cache.buildCount, 3)
+        XCTAssertEqual(cache.catalogBuildCount, 3)
+
+        let renamedTag = DashboardCatalogTag(id: tag.id, name: "核心")
+        let renamed = cache.dashboardCatalog(items: items, groups: [parent, detachedChild], tags: [renamedTag])
+        XCTAssertEqual(renamed.tag(id: tag.id.uuidString)?.name, "核心")
+        XCTAssertEqual(renamed.tag(id: tag.id.uuidString)?.count, 0)
+        XCTAssertEqual(renamed.tags.first { $0.name == tag.name }?.count, 1,
+                       "Existing machine tags remain available as legacy entries after a catalog-only rename")
+        XCTAssertEqual(cache.buildCount, 3)
+        XCTAssertEqual(cache.catalogBuildCount, 4)
+    }
+
     func testMalformedHierarchyCannotHideGroupsOrLoop() {
         let a = UUID(), b = UUID()
         let groups = [MachineBrowserGroup(id: a, name: "循环 A", parentID: b),
@@ -112,6 +172,28 @@ final class MachineBrowserProjectionTests: XCTestCase {
         XCTAssertFalse(summary?.contains("\n") == true)
         XCTAssertLessThanOrEqual(summary?.count ?? .max, 120)
         XCTAssertNil(MachineStatusPresentation.failureSummary("  \n "))
+    }
+
+    func testMachineFiltersUseRemainingBrowserWidth() {
+        let withGroups = MachineBrowserLayout(contentWidth: 900, prefersGroups: true)
+        XCTAssertEqual(withGroups.browserWidth, 709)
+        XCTAssertTrue(withGroups.usesCompactFilters)
+        XCTAssertFalse(withGroups.usesCompactToolbar)
+
+        let withoutGroups = MachineBrowserLayout(contentWidth: 900, prefersGroups: false)
+        XCTAssertEqual(withoutGroups.browserWidth, 900)
+        XCTAssertFalse(withoutGroups.usesCompactFilters)
+        XCTAssertFalse(withoutGroups.usesCompactTable)
+
+        let automaticallyHiddenGroups = MachineBrowserLayout(contentWidth: 800, prefersGroups: true)
+        XCTAssertFalse(automaticallyHiddenGroups.showsGroupPanel)
+        XCTAssertFalse(automaticallyHiddenGroups.usesCompactFilters)
+        XCTAssertEqual(automaticallyHiddenGroups.browserWidth, 800)
+
+        XCTAssertTrue(MachineBrowserLayout(contentWidth: 950, prefersGroups: true).usesCompactFilters)
+        XCTAssertFalse(MachineBrowserLayout(contentWidth: 951, prefersGroups: true).usesCompactFilters)
+        XCTAssertTrue(MachineBrowserLayout(contentWidth: 759, prefersGroups: false).usesCompactFilters)
+        XCTAssertFalse(MachineBrowserLayout(contentWidth: 760, prefersGroups: false).usesCompactFilters)
     }
 
     @MainActor func testThousandHostBeforeAndAfterBenchmark() throws {

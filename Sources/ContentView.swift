@@ -182,9 +182,12 @@ struct ContentView: View {
             )
             .navigationSplitViewColumnWidth(min: 210, ideal: 228, max: 260)
         } detail: {
-            detailContent
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .background(Color.appGround)
+            GeometryReader { geometry in
+                detailContent
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .background(Color.appGround)
+                    .environment(\.macWorkspaceMetrics, MacWorkspaceMetrics(size: geometry.size))
+            }
         }
         .navigationSplitViewStyle(.balanced)
         .navigationTitle("ServerDash")

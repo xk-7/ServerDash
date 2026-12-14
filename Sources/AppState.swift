@@ -1962,6 +1962,12 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Apply a saved batch of monitor toggles without bootstrapping connections or history.
+    func reconcileMonitoringMembership() async {
+        guard !didShutdown else { return }
+        await configureMonitoringSchedule()
+    }
+
     private func configureMonitoringSchedule() async {
         let targets = serverRecords.values.map {
             MonitoringScheduleTarget(

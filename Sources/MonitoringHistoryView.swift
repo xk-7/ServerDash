@@ -2,7 +2,7 @@ import Charts
 import SwiftData
 import SwiftUI
 
-enum MonitoringHistoryRange: String, CaseIterable, Identifiable {
+enum MonitoringHistoryRange: String, CaseIterable, Identifiable, Sendable {
     case day
     case week
     case month
@@ -29,6 +29,133 @@ enum MonitoringHistoryRange: String, CaseIterable, Identifiable {
     }
 }
 
+#if os(macOS)
+struct MonitoringHistorySelection: Equatable, Sendable {
+    let serverID: UUID
+    let metric: MonitoringMetric
+    let range: MonitoringHistoryRange
+    let customStart: Date
+    let customEnd: Date
+
+    var displayTitle: String {
+        let rangeTitle: String
+        if range == .custom {
+            let dates = range.dates(now: customEnd, customStart: customStart, customEnd: customEnd)
+            rangeTitle = "\(dates.0.formatted(date: .abbreviated, time: .shortened)) – " +
+                dates.1.formatted(date: .abbreviated, time: .shortened)
+        } else {
+            rangeTitle = range.title
+        }
+        return "\(metric.title) · \(rangeTitle)"
+    }
+}
+
+/// Each window owns a loader. Live arrivals coalesce without cancelling a query that can publish useful data.
+@MainActor
+final class MonitoringHistoryLoader: ObservableObject {
+    typealias Query = @MainActor (MonitoringHistorySelection) async throws -> MonitoringHistorySeries
+    @Published private(set) var series: MonitoringHistorySeries?
+    @Published private(set) var displayedSelection: MonitoringHistorySelection?
+    @Published private(set) var loadError: String?
+    @Published private(set) var isLoading = true
+    @Published private(set) var storageSummary: MonitoringStorageSummary?
+    @Published private(set) var storageError: String?
+    @Published private(set) var isSummaryLoading = false
+    private var selection: MonitoringHistorySelection?
+    private var query: Query?
+    private var request: Task<Void, Never>?
+    private var summaryRequest: Task<Void, Never>?
+    private var generation = UUID()
+    private var summaryGeneration = UUID()
+    private var pendingRefresh = false
+
+    var isDisplayingPreviousSelection: Bool {
+        guard series != nil, let selection, let displayedSelection else { return false }
+        return selection != displayedSelection
+    }
+
+    func select(_ selection: MonitoringHistorySelection, query: @escaping Query) {
+        generation = UUID()
+        request?.cancel(); request = nil
+        pendingRefresh = false
+        self.selection = selection; self.query = query
+        // A retained chart belongs to its host, even if SwiftUI reuses this loader.
+        if let displayedSelection, displayedSelection.serverID != selection.serverID {
+            series = nil
+            self.displayedSelection = nil
+        }
+        startQuery()
+    }
+
+    func refresh() {
+        guard selection != nil else { return }
+        if request != nil { pendingRefresh = true }
+        else { startQuery() }
+    }
+
+    func retry() {
+        guard let selection, let query else { return }
+        select(selection, query: query)
+    }
+
+    private func startQuery() {
+        guard let selection, let query else { return }
+        let id = generation
+        isLoading = true; loadError = nil
+        request = Task { [weak self] in
+            guard let self, self.generation == id, !Task.isCancelled else { return }
+            defer {
+                if self.generation == id { self.request = nil; self.isLoading = false }
+            }
+            repeat {
+                guard self.generation == id, !Task.isCancelled else { return }
+                self.pendingRefresh = false
+                do {
+                    let loaded = try await query(selection)
+                    guard self.generation == id, !Task.isCancelled else { return }
+                    self.series = loaded; self.loadError = nil
+                    self.displayedSelection = selection
+                } catch is CancellationError { return }
+                catch {
+                    guard self.generation == id, !Task.isCancelled else { return }
+                    self.loadError = "本地历史查询失败（MON_HISTORY_QUERY）。"
+                }
+            } while self.pendingRefresh && !Task.isCancelled && self.generation == id
+        }
+    }
+
+    func loadSummary(_ operation: @escaping @MainActor () async throws -> MonitoringStorageSummary) {
+        summaryRequest?.cancel()
+        let id = UUID(); summaryGeneration = id
+        isSummaryLoading = true; storageError = nil
+        summaryRequest = Task { [weak self] in
+            guard let self, self.summaryGeneration == id, !Task.isCancelled else { return }
+            defer {
+                if self.summaryGeneration == id { self.summaryRequest = nil; self.isSummaryLoading = false }
+            }
+            do {
+                let summary = try await operation()
+                guard self.summaryGeneration == id, !Task.isCancelled else { return }
+                self.storageSummary = summary
+            } catch is CancellationError { }
+            catch {
+                if self.summaryGeneration == id, !Task.isCancelled {
+                    self.storageError = "无法读取历史存储摘要（MON_HISTORY_SUMMARY）。"
+                }
+            }
+        }
+    }
+
+    func cancel() {
+        generation = UUID(); summaryGeneration = UUID()
+        request?.cancel(); summaryRequest?.cancel()
+        request = nil; summaryRequest = nil; pendingRefresh = false
+        selection = nil; query = nil
+        isLoading = false; isSummaryLoading = false
+    }
+}
+#endif
+
 struct MonitoringHistoryView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.dismiss) private var dismiss
@@ -42,11 +169,20 @@ struct MonitoringHistoryView: View {
     @State private var selectedRange: MonitoringHistoryRange = .day
     @State private var customStart = Date().addingTimeInterval(-24 * 60 * 60)
     @State private var customEnd = Date()
+    #if os(macOS)
+    @StateObject private var loader = MonitoringHistoryLoader()
+    private var series: MonitoringHistorySeries? { loader.series }
+    private var storageSummary: MonitoringStorageSummary? { loader.storageSummary }
+    private var loadError: String? { loader.loadError }
+    private var isLoading: Bool { loader.isLoading }
+    #else
     @State private var series: MonitoringHistorySeries?
     @State private var storageSummary: MonitoringStorageSummary?
     @State private var loadError: String?
     @State private var isLoading = true
+    #endif
     @State private var isCleaning = false
+    @State private var maintenanceError: String?
     @State private var showingCleanupConfirmation = false
     @State private var maintenanceReport: MonitoringMaintenanceReport?
     #if os(macOS)
@@ -63,13 +199,17 @@ struct MonitoringHistoryView: View {
     #endif
 
     private var queryIdentity: String {
-        [
+        var parts = [
+            serverID.uuidString,
             selectedMetric.rawValue,
             selectedRange.rawValue,
             String(customStart.timeIntervalSinceReferenceDate),
-            String(customEnd.timeIntervalSinceReferenceDate),
-            String(runtime.renderState.lastSuccessfulMonitorAt?.timeIntervalSinceReferenceDate ?? 0)
-        ].joined(separator: "|")
+            String(customEnd.timeIntervalSinceReferenceDate)
+        ]
+        #if !os(macOS)
+        parts.append(String(runtime.renderState.lastSuccessfulMonitorAt?.timeIntervalSinceReferenceDate ?? 0))
+        #endif
+        return parts.joined(separator: "|")
     }
 
     var body: some View {
@@ -78,6 +218,24 @@ struct MonitoringHistoryView: View {
                 VStack(alignment: .leading, spacing: AppleDesign.Spacing.lg) {
                     controls
                     collectionStateBanner
+                    #if os(macOS)
+                    if loader.isDisplayingPreviousSelection, let displayedSelection = loader.displayedSelection {
+                        Label("下方保留上次查询：\(displayedSelection.displayTitle)", systemImage: "clock.arrow.circlepath")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .accessibilityIdentifier("history.previous-selection")
+                    }
+                    if isLoading, series != nil {
+                        ProgressView("正在更新历史").controlSize(.small)
+                            .accessibilityIdentifier("history.refreshing")
+                    }
+                    if let loadError, series != nil {
+                        HStack {
+                            Text(loadError).font(.caption).foregroundStyle(Color.appError)
+                            Button("重试") { loader.retry() }
+                        }
+                    }
+                    #endif
                     historyContent
                     storageSection
                 }
@@ -94,7 +252,28 @@ struct MonitoringHistoryView: View {
         }
         .frame(minWidth: 820, minHeight: 620)
         .task(id: queryIdentity) {
+            #if os(macOS)
+            selectHistory()
+            #else
             await loadHistory()
+            #endif
+        }
+        .task {
+            #if os(macOS)
+            refreshStorageSummary()
+            #endif
+        }
+        .onChange(of: runtime.renderState.lastSuccessfulMonitorAt) { _, _ in
+            #if os(macOS)
+            loader.refresh()
+            #endif
+        }
+        .onDisappear {
+            #if os(macOS)
+            loader.cancel()
+            fallbackHistoryService?.cancelImmediately()
+            fallbackHistoryService = nil
+            #endif
         }
         .confirmationDialog(
             "执行历史保留策略？",
@@ -165,7 +344,7 @@ struct MonitoringHistoryView: View {
 
     @ViewBuilder
     private var historyContent: some View {
-        if isLoading {
+        if isLoading && series == nil {
             VStack(spacing: AppleDesign.Spacing.sm) {
                 ProgressView()
                 Text("正在读取本地历史")
@@ -173,13 +352,14 @@ struct MonitoringHistoryView: View {
             }
             .frame(maxWidth: .infinity, minHeight: 330)
             .applePanel()
-        } else if let loadError {
+            .accessibilityIdentifier("history.loading")
+        } else if let loadError, series == nil {
             ContentUnavailableView {
                 Label("无法读取监控历史", systemImage: "exclamationmark.triangle")
             } description: {
                 Text(loadError)
             } actions: {
-                Button("重试") { Task { await loadHistory() } }
+                Button("重试") { retryHistory() }
             }
             .frame(maxWidth: .infinity, minHeight: 330)
             .applePanel()
@@ -242,6 +422,14 @@ struct MonitoringHistoryView: View {
                                 .opacity(0.13)
                         )
                     }
+                    ForEach(Array(series.segments.enumerated()), id: \.offset) { _, segment in
+                        if segment.count == 1, let point = segment.first {
+                            PointMark(x: .value("时间", point.date),
+                                      y: .value(series.metric.title, point.average))
+                                .foregroundStyle(Color.accentColor)
+                                .symbolSize(28)
+                        }
+                    }
                 }
                 .chartLegend(.hidden)
                 .chartXAxis {
@@ -253,7 +441,8 @@ struct MonitoringHistoryView: View {
                     "\(DisplayFormat.integer(series.points.count)) 个点，" +
                     "\(DisplayFormat.integer(series.gaps.count)) 个数据缺口"
                 )
-                Text("阴影区域为真实 Data Gap；折线按缺口拆分，不连接缺口前后的旧值。")
+                .accessibilityIdentifier("history.chart")
+                Text("阴影区域为真实 Data Gap；折线按缺口拆分，不连接缺口前后的旧值，孤立片段以点显示。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -288,6 +477,20 @@ struct MonitoringHistoryView: View {
                 )
                 .font(.caption.monospacedDigit())
                 .foregroundStyle(.secondary)
+            }
+            #if os(macOS)
+            if loader.isSummaryLoading, storageSummary == nil {
+                ProgressView("正在读取存储摘要").controlSize(.small)
+            }
+            if let storageError = loader.storageError {
+                HStack {
+                    Text(storageError).font(.caption).foregroundStyle(Color.appError)
+                    Button("重试") { refreshStorageSummary() }
+                }
+            }
+            #endif
+            if let maintenanceError {
+                Text(maintenanceError).font(.caption).foregroundStyle(Color.appError)
             }
             if isCleaning {
                 ProgressView("正在聚合并清理")
@@ -347,6 +550,25 @@ struct MonitoringHistoryView: View {
             .clipShape(RoundedRectangle(cornerRadius: AppleDesign.Radius.thumbnail))
     }
 
+    #if os(macOS)
+    @MainActor
+    private func selectHistory() {
+        let service = historyService
+        let selection = MonitoringHistorySelection(serverID: serverID, metric: selectedMetric,
+            range: selectedRange, customStart: customStart, customEnd: customEnd)
+        loader.select(selection) { selected in
+            let dates = selected.range.dates(now: Date(), customStart: selected.customStart, customEnd: selected.customEnd)
+            return try await service.query(serverID: selected.serverID, metric: selected.metric,
+                                           from: dates.0, to: dates.1, pixelWidth: 900)
+        }
+    }
+
+    @MainActor
+    private func refreshStorageSummary() {
+        let service = historyService
+        loader.loadSummary { try await service.storageSummary() }
+    }
+    #else
     @MainActor
     private func loadHistory() async {
         isLoading = true
@@ -354,14 +576,8 @@ struct MonitoringHistoryView: View {
         await Task.yield()
         guard !Task.isCancelled else { return }
         do {
-            #if os(macOS)
-            let service = historyService
-            let repository = service.repository
-            let summary = try await service.storageSummary()
-            #else
             let repository = MonitoringHistoryRepository(context: modelContext)
             let summary = try repository.storageSummary()
-            #endif
             guard !Task.isCancelled else { return }
             let now = Date()
             let dates = selectedRange.dates(
@@ -384,26 +600,37 @@ struct MonitoringHistoryView: View {
         }
         isLoading = false
     }
+    #endif
+
+    @MainActor
+    private func retryHistory() {
+        #if os(macOS)
+        loader.retry()
+        #else
+        Task { await loadHistory() }
+        #endif
+    }
 
     @MainActor
     private func runMaintenance() {
         isCleaning = true
-        loadError = nil
+        maintenanceError = nil
         Task { @MainActor in
             await Task.yield()
             do {
                 #if os(macOS)
                 let service = historyService
                 maintenanceReport = try await service.performMaintenance()
-                storageSummary = try await service.storageSummary()
+                loader.refresh()
+                refreshStorageSummary()
                 #else
                 let repository = MonitoringHistoryRepository(context: modelContext)
                 maintenanceReport = try repository.performMaintenance()
                 storageSummary = try repository.storageSummary()
-                #endif
                 await loadHistory()
+                #endif
             } catch {
-                loadError = "历史清理失败；现有数据未被标记为已清理（MON_HISTORY_CLEANUP）。"
+                maintenanceError = "历史清理失败；现有数据未被标记为已清理（MON_HISTORY_CLEANUP）。"
             }
             isCleaning = false
         }

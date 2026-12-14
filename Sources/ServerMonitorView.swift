@@ -5,6 +5,7 @@ import SwiftUI
 struct ServerMonitorLayoutView: View {
     @EnvironmentObject private var appState: AppState
     @EnvironmentObject private var layoutStore: MonitorLayoutStore
+    @Environment(\.macWorkspaceMetrics) private var metrics
     @AppStorage("hideIPInformation") private var hideIPInformation = false
     @AppStorage("monitor.hideSpecialFilesystems") private var hideSpecialFilesystems = true
     @AppStorage("monitor.hideDockerMounts") private var hideDockerMounts = true
@@ -38,7 +39,7 @@ struct ServerMonitorLayoutView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: AppleDesign.Spacing.md) {
+            VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
                 monitorToolbar
                 if let error = runtime.renderState.error, status == .failed {
                     errorBanner(error)
@@ -69,7 +70,7 @@ struct ServerMonitorLayoutView: View {
                             .foregroundStyle(.secondary)
                             .multilineTextAlignment(.center)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 360)
+                    .frame(maxWidth: .infinity, minHeight: metrics.isCompact ? 280 : 360)
                     .applePanel()
                 } else if cards.isEmpty {
                     ContentUnavailableView {
@@ -80,14 +81,10 @@ struct ServerMonitorLayoutView: View {
                         Button("编辑布局") { showingLayoutEditor = true }
                             .buttonStyle(.borderedProminent)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 360)
+                    .frame(maxWidth: .infinity, minHeight: metrics.isCompact ? 280 : 360)
                     .applePanel()
                 } else {
-                    LazyVGrid(
-                        columns: [GridItem(.adaptive(minimum: 330), spacing: AppleDesign.Spacing.md, alignment: .top)],
-                        alignment: .leading,
-                        spacing: AppleDesign.Spacing.md
-                    ) {
+                    MonitorCardGridLayout {
                         ForEach(cards) { card in
                             MonitorCardShell(
                                 card: card,
@@ -102,9 +99,7 @@ struct ServerMonitorLayoutView: View {
                     }
                 }
             }
-            .padding(AppleDesign.Spacing.lg)
-            .frame(maxWidth: AppleDesign.Layout.contentWidth, alignment: .leading)
-            .frame(maxWidth: .infinity)
+            .macPageContent(metrics: metrics)
         }
         .sheet(isPresented: $showingLayoutEditor) {
             MonitorLayoutEditorView(serverID: server.id, snapshot: snapshot)
@@ -131,59 +126,79 @@ struct ServerMonitorLayoutView: View {
     }
 
     private var monitorToolbar: some View {
-        VStack(alignment: .leading, spacing: AppleDesign.Spacing.sm) {
-            VStack(alignment: .leading, spacing: AppleDesign.Spacing.xxs) {
-                Text("资源监控")
-                    .font(.headline)
-                Text(monitorStatusText)
-                    .font(.caption)
-                    .foregroundStyle(
-                        runtime.renderState.isStale(refreshInterval: appState.refreshInterval)
-                            ? Color.appWarning
-                            : .secondary
-                    )
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: AppleDesign.Spacing.md) {
+                monitorHeading
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                monitorActions
+                    .fixedSize()
             }
-            HStack(spacing: AppleDesign.Spacing.xs) {
-                Button {
-                    Task { await appState.refresh(server) }
-                } label: {
-                    Label("刷新", systemImage: "arrow.clockwise")
+            VStack(alignment: .leading, spacing: metrics.cardContentSpacing) {
+                monitorHeading
+                HStack {
+                    monitorActions
+                    Spacer(minLength: 0)
                 }
-                .disabled(runtime.renderState.isRefreshing)
-                .help("刷新此服务器的监控数据")
-                .accessibilityLabel("刷新此服务器的监控数据")
-                .accessibilityIdentifier("monitor.refresh")
-                if copiedMarkdown {
-                    Label("已复制", systemImage: "checkmark")
-                        .font(.caption)
-                        .foregroundStyle(Color.appLive)
-                        .transition(.opacity)
-                }
-                Button("编辑布局", systemImage: "rectangle.grid.2x2") {
-                    showingLayoutEditor = true
-                }
-                Button("历史", systemImage: "chart.xyaxis.line") {
-                    showingHistory = true
-                }
-                .help("查看持久化监控历史和 Data Gap")
-                Menu {
-                    Button("复制 Markdown", systemImage: "doc.on.doc") {
-                        copyMarkdown()
-                    }
-                    Toggle("隐藏 IP 信息", isOn: $hideIPInformation)
-                    Divider()
-                    Button("恢复默认布局", systemImage: "arrow.counterclockwise") {
-                        layoutStore.reset(serverID: server.id)
-                    }
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                }
-                .help("状态页操作")
-                Spacer(minLength: 0)
             }
-            .buttonStyle(.bordered)
-            .controlSize(.regular)
         }
+    }
+
+    private var monitorHeading: some View {
+        VStack(alignment: .leading, spacing: AppleDesign.Spacing.xxs) {
+            Text("资源监控")
+                .font(.headline)
+            Text(monitorStatusText)
+                .font(.caption)
+                .foregroundStyle(
+                    runtime.renderState.isStale(refreshInterval: appState.refreshInterval)
+                        ? Color.appWarning
+                        : .secondary
+                )
+                .lineLimit(1)
+                .help(monitorStatusText)
+        }
+    }
+
+    private var monitorActions: some View {
+        HStack(spacing: AppleDesign.Spacing.xs) {
+            Button {
+                Task { await appState.refresh(server) }
+            } label: {
+                Label("刷新", systemImage: "arrow.clockwise")
+            }
+            .disabled(runtime.renderState.isRefreshing)
+            .help("刷新此服务器的监控数据")
+            .accessibilityLabel("刷新此服务器的监控数据")
+            .accessibilityIdentifier("monitor.refresh")
+            if copiedMarkdown {
+                Label("已复制", systemImage: "checkmark")
+                    .font(.caption)
+                    .foregroundStyle(Color.appLive)
+                    .transition(.opacity)
+            }
+            Button("编辑布局", systemImage: "rectangle.grid.2x2") {
+                showingLayoutEditor = true
+            }
+            Button("历史", systemImage: "chart.xyaxis.line") {
+                showingHistory = true
+            }
+            .help("查看持久化监控历史和 Data Gap")
+            Menu {
+                Button("复制 Markdown", systemImage: "doc.on.doc") {
+                    copyMarkdown()
+                }
+                Toggle("隐藏 IP 信息", isOn: $hideIPInformation)
+                Divider()
+                Button("恢复默认布局", systemImage: "arrow.counterclockwise") {
+                    layoutStore.reset(serverID: server.id)
+                }
+            } label: {
+                Image(systemName: "ellipsis.circle")
+            }
+            .help("状态页操作")
+        }
+        .buttonStyle(.bordered)
+        .controlSize(.regular)
     }
 
     private var monitorStatusText: String {
@@ -287,6 +302,67 @@ struct ServerMonitorLayoutView: View {
     }
 }
 
+private struct MonitorCardGridLayout: Layout {
+    private let minimumColumnWidth: CGFloat = 330
+    private let spacing = AppleDesign.Spacing.md
+
+    private struct Measurements {
+        let width: CGFloat
+        let columnCount: Int
+        let columnWidth: CGFloat
+        let rowHeights: [CGFloat]
+    }
+
+    private func measure(width proposedWidth: CGFloat?, subviews: Subviews) -> Measurements {
+        let width = max(0, proposedWidth.flatMap { $0.isFinite ? $0 : nil } ?? minimumColumnWidth)
+        let columnCount = max(1, Int((width + spacing) / (minimumColumnWidth + spacing)))
+        let columnWidth = max(0, (width - CGFloat(columnCount - 1) * spacing) / CGFloat(columnCount))
+        let proposal = ProposedViewSize(width: columnWidth, height: nil)
+        var rowHeights: [CGFloat] = []
+
+        for index in subviews.indices {
+            let height = subviews[index].sizeThatFits(proposal).height
+            let row = index / columnCount
+            if row == rowHeights.count {
+                rowHeights.append(height)
+            } else {
+                rowHeights[row] = max(rowHeights[row], height)
+            }
+        }
+
+        return Measurements(width: width, columnCount: columnCount,
+                            columnWidth: columnWidth, rowHeights: rowHeights)
+    }
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let measurements = measure(width: proposal.width, subviews: subviews)
+        return CGSize(
+            width: measurements.width,
+            height: measurements.rowHeights.reduce(0, +)
+                + CGFloat(max(0, measurements.rowHeights.count - 1)) * spacing
+        )
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        let measurements = measure(width: bounds.width, subviews: subviews)
+        var y = bounds.minY
+
+        for index in subviews.indices {
+            let column = index % measurements.columnCount
+            let row = index / measurements.columnCount
+            let height = measurements.rowHeights[row]
+            subviews[index].place(
+                at: CGPoint(x: bounds.minX + CGFloat(column) * (measurements.columnWidth + spacing), y: y),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(width: measurements.columnWidth, height: height)
+            )
+            if column == measurements.columnCount - 1 {
+                y += height + spacing
+            }
+        }
+    }
+}
+
 private struct MonitorCardShell<Content: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.macAccessibilityOverrides) private var accessibilityOverrides
@@ -342,7 +418,9 @@ private struct MonitorCardShell<Content: View>: View {
             Divider()
             content
         }
-        .frame(maxWidth: .infinity, minHeight: 230, alignment: .topLeading)
+        // Keep the contents at their natural height while the panel fills its row.
+        .fixedSize(horizontal: false, vertical: true)
+        .frame(maxWidth: .infinity, minHeight: 230, maxHeight: .infinity, alignment: .topLeading)
         .applePanel(padding: AppleDesign.Spacing.md, radius: AppleDesign.Radius.card)
         .overlay {
             RoundedRectangle(

@@ -1,5 +1,8 @@
 import SwiftUI
 import SwiftData
+#if os(macOS)
+import AppKit
+#endif
 
 struct TerminalToolsBar: View {
     @ObservedObject var tools: TerminalTools
@@ -320,12 +323,16 @@ struct TerminalDisplaySearchBar: View {
     var body: some View {
         if search.isVisible {
             HStack(spacing: 8) {
+                #if os(macOS)
+                TerminalDisplaySearchField(text: $search.text, focusRequestID: search.focusRequestID,
+                                           onSubmit: { search.search() }, onClose: close)
+                    .frame(maxWidth: .infinity)
+                    .onChange(of: search.text) { _, _ in search.search() }
+                #else
                 TextField("搜索终端内容", text: $search.text).focused($focused)
                     .textFieldStyle(.roundedBorder).onSubmit { search.search() }
                     .onChange(of: search.text) { _, _ in search.search() }
-                    #if os(macOS)
-                    .onExitCommand { close() }
-                    #endif
+                #endif
                 if search.found == false { Text("无匹配").font(.caption).foregroundStyle(.secondary) }
                 Button { search.search(backwards: true) } label: { Image(systemName: "chevron.up").frame(width: 28, height: 30) }
                     .accessibilityLabel("上一个匹配")
@@ -333,8 +340,83 @@ struct TerminalDisplaySearchBar: View {
                     .accessibilityLabel("下一个匹配")
                 Button(action: close) { Image(systemName: "xmark").frame(width: 28, height: 30) }
                     .accessibilityLabel("关闭搜索")
-            }.padding(.horizontal, 8).padding(.vertical, 4).onAppear { focused = true }
+            }.padding(.horizontal, 8).padding(.vertical, 4)
+                #if !os(macOS)
+                .onAppear { focused = true }
+                #endif
         }
     }
     private func close() { search.close(); onClose() }
 }
+
+#if os(macOS)
+/// Focus requests are fulfilled after AppKit has attached the field and settled the hosting update.
+/// A request is consumed once, so ordinary terminal redraws cannot reclaim keyboard focus.
+private struct TerminalDisplaySearchField: NSViewRepresentable {
+    @Binding var text: String
+    let focusRequestID: UUID
+    let onSubmit: () -> Void
+    let onClose: () -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+    func makeNSView(context: Context) -> SearchField {
+        let field = SearchField()
+        field.placeholderString = "搜索终端内容"
+        field.isBezeled = true
+        field.bezelStyle = .roundedBezel
+        field.isEditable = true
+        field.isSelectable = true
+        field.identifier = NSUserInterfaceItemIdentifier("terminal.display.search")
+        field.setAccessibilityIdentifier("terminal.display.search")
+        field.setAccessibilityLabel("搜索终端内容")
+        field.delegate = context.coordinator
+        return field
+    }
+    func updateNSView(_ field: SearchField, context: Context) {
+        context.coordinator.parent = self
+        if field.stringValue != text { field.stringValue = text }
+        field.requestFocus(focusRequestID)
+    }
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: SearchField, context: Context) -> CGSize? {
+        CGSize(width: proposal.width ?? 180, height: nsView.intrinsicContentSize.height)
+    }
+
+    final class Coordinator: NSObject, NSTextFieldDelegate {
+        var parent: TerminalDisplaySearchField
+        init(_ parent: TerminalDisplaySearchField) { self.parent = parent }
+        func controlTextDidChange(_ notification: Notification) {
+            guard let field = notification.object as? NSTextField else { return }
+            parent.text = field.stringValue
+        }
+        func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
+            if selector == #selector(NSResponder.insertNewline(_:)) { parent.onSubmit(); return true }
+            if selector == #selector(NSResponder.cancelOperation(_:)) { parent.onClose(); return true }
+            return false
+        }
+    }
+
+    final class SearchField: NSTextField {
+        private var requestedFocusID: UUID?
+        private var fulfilledFocusID: UUID?
+
+        func requestFocus(_ id: UUID) {
+            guard fulfilledFocusID != id else { return }
+            requestedFocusID = id
+            scheduleFocus()
+        }
+        override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            scheduleFocus()
+        }
+        private func scheduleFocus() {
+            guard window != nil, let request = requestedFocusID else { return }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.requestedFocusID == request, self.fulfilledFocusID != request,
+                      let window = self.window, window.isKeyWindow,
+                      window.attachedSheet == nil, window.sheetParent == nil, NSApp.modalWindow == nil else { return }
+                if window.makeFirstResponder(self) { self.fulfilledFocusID = request }
+            }
+        }
+    }
+}
+#endif

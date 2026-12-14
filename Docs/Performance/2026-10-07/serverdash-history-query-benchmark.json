@@ -1,0 +1,522 @@
+[
+  {
+    "gaps" : 1000,
+    "iterations" : 30,
+    "legacyEndToEndP95MS" : 428.59104100000002,
+    "legacyMaximumMainActorUnitP95MS" : 428.59104100000002,
+    "optimizedEndToEndP95MS" : 389.33795800000001,
+    "optimizedMaximumMainActorUnitP95MS" : 9.7093749999999996,
+    "rawSamples" : [
+      {
+        "legacyEndToEndMS" : 419.76437499999997,
+        "legacyMainActorUnitMS" : 419.76437499999997,
+        "optimizedEndToEndMS" : 344.56829199999999,
+        "optimizedMaximumMainActorUnitMS" : 7.4274579999999997,
+        "optimizedTotalMainActorMS" : 304.77996199999995,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 425.78308399999997,
+        "legacyMainActorUnitMS" : 425.78308399999997,
+        "optimizedEndToEndMS" : 351.99270899999999,
+        "optimizedMaximumMainActorUnitMS" : 8.6380839999999992,
+        "optimizedTotalMainActorMS" : 311.34220499999998,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 427.11920900000001,
+        "legacyMainActorUnitMS" : 427.11920900000001,
+        "optimizedEndToEndMS" : 371.95187499999997,
+        "optimizedMaximumMainActorUnitMS" : 8.7199580000000001,
+        "optimizedTotalMainActorMS" : 330.69620500000013,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 424.565291,
+        "legacyMainActorUnitMS" : 424.565291,
+        "optimizedEndToEndMS" : 349.56425000000002,
+        "optimizedMaximumMainActorUnitMS" : 7.8160829999999999,
+        "optimizedTotalMainActorMS" : 309.705375,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 422.39104200000003,
+        "legacyMainActorUnitMS" : 422.39104200000003,
+        "optimizedEndToEndMS" : 349.85954099999998,
+        "optimizedMaximumMainActorUnitMS" : 7.9080000000000004,
+        "optimizedTotalMainActorMS" : 309.40512500000006,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 424.633083,
+        "legacyMainActorUnitMS" : 424.633083,
+        "optimizedEndToEndMS" : 348.88687499999997,
+        "optimizedMaximumMainActorUnitMS" : 7.5893750000000004,
+        "optimizedTotalMainActorMS" : 309.42371199999997,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 427.41104200000001,
+        "legacyMainActorUnitMS" : 427.41104200000001,
+        "optimizedEndToEndMS" : 352.69929100000002,
+        "optimizedMaximumMainActorUnitMS" : 7.695125,
+        "optimizedTotalMainActorMS" : 313.12663300000003,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 428.59104100000002,
+        "legacyMainActorUnitMS" : 428.59104100000002,
+        "optimizedEndToEndMS" : 349.99983300000002,
+        "optimizedMaximumMainActorUnitMS" : 7.6987079999999999,
+        "optimizedTotalMainActorMS" : 310.16962199999995,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 422.202541,
+        "legacyMainActorUnitMS" : 422.202541,
+        "optimizedEndToEndMS" : 349.378083,
+        "optimizedMaximumMainActorUnitMS" : 7.780125,
+        "optimizedTotalMainActorMS" : 309.61454000000003,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 422.46891699999998,
+        "legacyMainActorUnitMS" : 422.46891699999998,
+        "optimizedEndToEndMS" : 347.49212499999999,
+        "optimizedMaximumMainActorUnitMS" : 7.8019579999999999,
+        "optimizedTotalMainActorMS" : 307.92250000000007,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 421.37733400000002,
+        "legacyMainActorUnitMS" : 421.37733400000002,
+        "optimizedEndToEndMS" : 353.84325000000001,
+        "optimizedMaximumMainActorUnitMS" : 9.5359590000000001,
+        "optimizedTotalMainActorMS" : 313.93033300000008,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 424.76070800000002,
+        "legacyMainActorUnitMS" : 424.76070800000002,
+        "optimizedEndToEndMS" : 351.73616700000002,
+        "optimizedMaximumMainActorUnitMS" : 7.6059580000000002,
+        "optimizedTotalMainActorMS" : 311.56428900000009,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 426.87037500000002,
+        "legacyMainActorUnitMS" : 426.87037500000002,
+        "optimizedEndToEndMS" : 361.47470800000002,
+        "optimizedMaximumMainActorUnitMS" : 8.8192920000000008,
+        "optimizedTotalMainActorMS" : 321.914627,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 422.47720800000002,
+        "legacyMainActorUnitMS" : 422.47720800000002,
+        "optimizedEndToEndMS" : 348.51658400000002,
+        "optimizedMaximumMainActorUnitMS" : 7.4169999999999998,
+        "optimizedTotalMainActorMS" : 308.92867000000001,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 425.24845800000003,
+        "legacyMainActorUnitMS" : 425.24845800000003,
+        "optimizedEndToEndMS" : 350.28412500000002,
+        "optimizedMaximumMainActorUnitMS" : 8.0266249999999992,
+        "optimizedTotalMainActorMS" : 310.20645999999999,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 421.15329200000002,
+        "legacyMainActorUnitMS" : 421.15329200000002,
+        "optimizedEndToEndMS" : 342.4495,
+        "optimizedMaximumMainActorUnitMS" : 7.3791250000000002,
+        "optimizedTotalMainActorMS" : 303.12133599999999,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 420.30966699999999,
+        "legacyMainActorUnitMS" : 420.30966699999999,
+        "optimizedEndToEndMS" : 389.33795800000001,
+        "optimizedMaximumMainActorUnitMS" : 8.2209579999999995,
+        "optimizedTotalMainActorMS" : 315.53866499999987,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 423.30937499999999,
+        "legacyMainActorUnitMS" : 423.30937499999999,
+        "optimizedEndToEndMS" : 347.25349999999997,
+        "optimizedMaximumMainActorUnitMS" : 7.5964580000000002,
+        "optimizedTotalMainActorMS" : 308.71683100000001,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 419.62266699999998,
+        "legacyMainActorUnitMS" : 419.62266699999998,
+        "optimizedEndToEndMS" : 347.13283300000001,
+        "optimizedMaximumMainActorUnitMS" : 8.6881249999999994,
+        "optimizedTotalMainActorMS" : 307.50033000000002,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 421.35245800000001,
+        "legacyMainActorUnitMS" : 421.35245800000001,
+        "optimizedEndToEndMS" : 345.28137500000003,
+        "optimizedMaximumMainActorUnitMS" : 7.6412079999999998,
+        "optimizedTotalMainActorMS" : 306.07170800000011,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 421.94879200000003,
+        "legacyMainActorUnitMS" : 421.94879200000003,
+        "optimizedEndToEndMS" : 342.29062499999998,
+        "optimizedMaximumMainActorUnitMS" : 7.4499589999999998,
+        "optimizedTotalMainActorMS" : 303.86245599999995,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 422.35383400000001,
+        "legacyMainActorUnitMS" : 422.35383400000001,
+        "optimizedEndToEndMS" : 468.20316700000001,
+        "optimizedMaximumMainActorUnitMS" : 14.694417,
+        "optimizedTotalMainActorMS" : 406.3257089999999,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 442.15766600000001,
+        "legacyMainActorUnitMS" : 442.15766600000001,
+        "optimizedEndToEndMS" : 350.25604099999998,
+        "optimizedMaximumMainActorUnitMS" : 8.0368329999999997,
+        "optimizedTotalMainActorMS" : 311.10074699999996,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 419.28558299999997,
+        "legacyMainActorUnitMS" : 419.28558299999997,
+        "optimizedEndToEndMS" : 347.43883299999999,
+        "optimizedMaximumMainActorUnitMS" : 8.2331249999999994,
+        "optimizedTotalMainActorMS" : 307.94716599999998,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 420.38274999999999,
+        "legacyMainActorUnitMS" : 420.38274999999999,
+        "optimizedEndToEndMS" : 343.21962500000001,
+        "optimizedMaximumMainActorUnitMS" : 7.4269999999999996,
+        "optimizedTotalMainActorMS" : 304.17308400000007,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 424.23120799999998,
+        "legacyMainActorUnitMS" : 424.23120799999998,
+        "optimizedEndToEndMS" : 374.99149999999997,
+        "optimizedMaximumMainActorUnitMS" : 9.7093749999999996,
+        "optimizedTotalMainActorMS" : 334.17799900000006,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 423.61849999999998,
+        "legacyMainActorUnitMS" : 423.61849999999998,
+        "optimizedEndToEndMS" : 353.47533299999998,
+        "optimizedMaximumMainActorUnitMS" : 8.2174999999999994,
+        "optimizedTotalMainActorMS" : 313.77882999999997,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 423.49712499999998,
+        "legacyMainActorUnitMS" : 423.49712499999998,
+        "optimizedEndToEndMS" : 347.63483300000001,
+        "optimizedMaximumMainActorUnitMS" : 7.6450839999999998,
+        "optimizedTotalMainActorMS" : 308.27500399999997,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 422.11366600000002,
+        "legacyMainActorUnitMS" : 422.11366600000002,
+        "optimizedEndToEndMS" : 344.22916700000002,
+        "optimizedMaximumMainActorUnitMS" : 7.3934579999999999,
+        "optimizedTotalMainActorMS" : 304.34807799999999,
+        "pages" : 44
+      },
+      {
+        "legacyEndToEndMS" : 426.29091699999998,
+        "legacyMainActorUnitMS" : 426.29091699999998,
+        "optimizedEndToEndMS" : 350.46533299999999,
+        "optimizedMaximumMainActorUnitMS" : 7.554792,
+        "optimizedTotalMainActorMS" : 310.55971500000004,
+        "pages" : 44
+      }
+    ],
+    "samples" : 10000,
+    "scope" : "Same Release binary, in-memory committed data, old synchronous chart query versus bounded MainActor value reads plus background computation. Each optimized unit measures a fetch and DTO accumulation without an await; upper-bound reads are separate yielded units. End-to-end includes task scheduling. These are not window event-to-frame times or per-operation memory peaks.",
+    "testHostResourceUsage" : {
+      "peakResidentMemoryBytes" : 256278528,
+      "processIdentifier" : null,
+      "scope" : "Cumulative process-lifetime peak resident memory of the XCTest host, including earlier tests and fixtures in this process. Not a per-operation increment, not the QA app, and not the xcodebuild driver.",
+      "source" : "Darwin.getrusage(RUSAGE_SELF).ru_maxrss",
+      "unit" : "bytes"
+    },
+    "warmups" : 3
+  },
+  {
+    "gaps" : 1000,
+    "iterations" : 30,
+    "legacyEndToEndP95MS" : 4215.6584579999999,
+    "legacyMaximumMainActorUnitP95MS" : 4215.6584579999999,
+    "optimizedEndToEndP95MS" : 3580.972334,
+    "optimizedMaximumMainActorUnitP95MS" : 11.948959,
+    "rawSamples" : [
+      {
+        "legacyEndToEndMS" : 4130.2824170000004,
+        "legacyMainActorUnitMS" : 4130.2824170000004,
+        "optimizedEndToEndMS" : 3351.8512500000002,
+        "optimizedMaximumMainActorUnitMS" : 11.172542,
+        "optimizedTotalMainActorMS" : 2915.3835110000009,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 4123.4660000000003,
+        "legacyMainActorUnitMS" : 4123.4660000000003,
+        "optimizedEndToEndMS" : 3391.813208,
+        "optimizedMaximumMainActorUnitMS" : 10.669458000000001,
+        "optimizedTotalMainActorMS" : 2954.1431679999978,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 4140.6897079999999,
+        "legacyMainActorUnitMS" : 4140.6897079999999,
+        "optimizedEndToEndMS" : 3349.465917,
+        "optimizedMaximumMainActorUnitMS" : 10.457750000000001,
+        "optimizedTotalMainActorMS" : 2913.328637999999,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 4106.2069590000001,
+        "legacyMainActorUnitMS" : 4106.2069590000001,
+        "optimizedEndToEndMS" : 3350.769542,
+        "optimizedMaximumMainActorUnitMS" : 11.426208000000001,
+        "optimizedTotalMainActorMS" : 2911.6287449999968,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 4130.251792,
+        "legacyMainActorUnitMS" : 4130.251792,
+        "optimizedEndToEndMS" : 3368.0051659999999,
+        "optimizedMaximumMainActorUnitMS" : 10.734417000000001,
+        "optimizedTotalMainActorMS" : 2935.896577,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 4150.8819999999996,
+        "legacyMainActorUnitMS" : 4150.8819999999996,
+        "optimizedEndToEndMS" : 3334.7381660000001,
+        "optimizedMaximumMainActorUnitMS" : 10.660166,
+        "optimizedTotalMainActorMS" : 2887.5715910000004,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 4147.3895830000001,
+        "legacyMainActorUnitMS" : 4147.3895830000001,
+        "optimizedEndToEndMS" : 3301.471333,
+        "optimizedMaximumMainActorUnitMS" : 10.583583000000001,
+        "optimizedTotalMainActorMS" : 2863.7384910000005,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 4215.6584579999999,
+        "legacyMainActorUnitMS" : 4215.6584579999999,
+        "optimizedEndToEndMS" : 3344.614916,
+        "optimizedMaximumMainActorUnitMS" : 11.948959,
+        "optimizedTotalMainActorMS" : 2906.6802950000028,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 4146.429083,
+        "legacyMainActorUnitMS" : 4146.429083,
+        "optimizedEndToEndMS" : 3311.5728749999998,
+        "optimizedMaximumMainActorUnitMS" : 10.600125,
+        "optimizedTotalMainActorMS" : 2877.9791269999969,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 4113.4819170000001,
+        "legacyMainActorUnitMS" : 4113.4819170000001,
+        "optimizedEndToEndMS" : 3304.5787500000001,
+        "optimizedMaximumMainActorUnitMS" : 11.232208999999999,
+        "optimizedTotalMainActorMS" : 2878.9106210000004,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 4132.2362089999997,
+        "legacyMainActorUnitMS" : 4132.2362089999997,
+        "optimizedEndToEndMS" : 3479.3248750000002,
+        "optimizedMaximumMainActorUnitMS" : 10.952541999999999,
+        "optimizedTotalMainActorMS" : 3051.3682310000013,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 4208.184542,
+        "legacyMainActorUnitMS" : 4208.184542,
+        "optimizedEndToEndMS" : 3306.7801250000002,
+        "optimizedMaximumMainActorUnitMS" : 11.445957999999999,
+        "optimizedTotalMainActorMS" : 2882.4201589999993,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 4187.2410419999997,
+        "legacyMainActorUnitMS" : 4187.2410419999997,
+        "optimizedEndToEndMS" : 3396.2949589999998,
+        "optimizedMaximumMainActorUnitMS" : 10.928416,
+        "optimizedTotalMainActorMS" : 2913.0780469999982,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 4451.7348330000004,
+        "legacyMainActorUnitMS" : 4451.7348330000004,
+        "optimizedEndToEndMS" : 3736.9236660000001,
+        "optimizedMaximumMainActorUnitMS" : 11.606458999999999,
+        "optimizedTotalMainActorMS" : 3258.2291580000015,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 4206.6303749999997,
+        "legacyMainActorUnitMS" : 4206.6303749999997,
+        "optimizedEndToEndMS" : 3302.9155409999998,
+        "optimizedMaximumMainActorUnitMS" : 10.811624999999999,
+        "optimizedTotalMainActorMS" : 2870.9589549999982,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 4128.3777499999997,
+        "legacyMainActorUnitMS" : 4128.3777499999997,
+        "optimizedEndToEndMS" : 3350.3621670000002,
+        "optimizedMaximumMainActorUnitMS" : 10.906000000000001,
+        "optimizedTotalMainActorMS" : 2916.3530940000001,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 4133.7003750000003,
+        "legacyMainActorUnitMS" : 4133.7003750000003,
+        "optimizedEndToEndMS" : 3338.7012500000001,
+        "optimizedMaximumMainActorUnitMS" : 10.755583,
+        "optimizedTotalMainActorMS" : 2914.2117000000003,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 4153.4518330000001,
+        "legacyMainActorUnitMS" : 4153.4518330000001,
+        "optimizedEndToEndMS" : 3580.972334,
+        "optimizedMaximumMainActorUnitMS" : 11.439333,
+        "optimizedTotalMainActorMS" : 3028.1203830000013,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 4036.6347500000002,
+        "legacyMainActorUnitMS" : 4036.6347500000002,
+        "optimizedEndToEndMS" : 3265.266959,
+        "optimizedMaximumMainActorUnitMS" : 14.784625,
+        "optimizedTotalMainActorMS" : 2801.8551260000004,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 3982.894084,
+        "legacyMainActorUnitMS" : 3982.894084,
+        "optimizedEndToEndMS" : 3147.6284580000001,
+        "optimizedMaximumMainActorUnitMS" : 10.461959,
+        "optimizedTotalMainActorMS" : 2742.6209259999978,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 3961.7277910000003,
+        "legacyMainActorUnitMS" : 3961.7277910000003,
+        "optimizedEndToEndMS" : 3175.6913749999999,
+        "optimizedMaximumMainActorUnitMS" : 9.6489999999999991,
+        "optimizedTotalMainActorMS" : 2765.7594729999992,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 3965.219208,
+        "legacyMainActorUnitMS" : 3965.219208,
+        "optimizedEndToEndMS" : 3171.6991250000001,
+        "optimizedMaximumMainActorUnitMS" : 10.126708000000001,
+        "optimizedTotalMainActorMS" : 2764.2636410000005,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 3991.9147910000002,
+        "legacyMainActorUnitMS" : 3991.9147910000002,
+        "optimizedEndToEndMS" : 3149.1559590000002,
+        "optimizedMaximumMainActorUnitMS" : 10.019334000000001,
+        "optimizedTotalMainActorMS" : 2742.3951729999994,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 3955.5054169999999,
+        "legacyMainActorUnitMS" : 3955.5054169999999,
+        "optimizedEndToEndMS" : 3166.0540839999999,
+        "optimizedMaximumMainActorUnitMS" : 10.300958,
+        "optimizedTotalMainActorMS" : 2756.349537000001,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 3963.94625,
+        "legacyMainActorUnitMS" : 3963.94625,
+        "optimizedEndToEndMS" : 3180.2793339999998,
+        "optimizedMaximumMainActorUnitMS" : 10.143583,
+        "optimizedTotalMainActorMS" : 2775.6577620000025,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 3976.3586249999998,
+        "legacyMainActorUnitMS" : 3976.3586249999998,
+        "optimizedEndToEndMS" : 3183.2541660000002,
+        "optimizedMaximumMainActorUnitMS" : 10.367917,
+        "optimizedTotalMainActorMS" : 2773.4074460000015,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 3971.0799160000001,
+        "legacyMainActorUnitMS" : 3971.0799160000001,
+        "optimizedEndToEndMS" : 3326.5359589999998,
+        "optimizedMaximumMainActorUnitMS" : 10.417833999999999,
+        "optimizedTotalMainActorMS" : 2802.3670450000013,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 3975.6112090000001,
+        "legacyMainActorUnitMS" : 3975.6112090000001,
+        "optimizedEndToEndMS" : 3193.5567500000002,
+        "optimizedMaximumMainActorUnitMS" : 10.320957999999999,
+        "optimizedTotalMainActorMS" : 2782.8316729999997,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 3970.3329159999998,
+        "legacyMainActorUnitMS" : 3970.3329159999998,
+        "optimizedEndToEndMS" : 3168.7514169999999,
+        "optimizedMaximumMainActorUnitMS" : 9.782375,
+        "optimizedTotalMainActorMS" : 2758.4627020000007,
+        "pages" : 395
+      },
+      {
+        "legacyEndToEndMS" : 4019.4286670000001,
+        "legacyMainActorUnitMS" : 4019.4286670000001,
+        "optimizedEndToEndMS" : 3169.8255840000002,
+        "optimizedMaximumMainActorUnitMS" : 9.6410839999999993,
+        "optimizedTotalMainActorMS" : 2759.0477370000012,
+        "pages" : 395
+      }
+    ],
+    "samples" : 100000,
+    "scope" : "Same Release binary, in-memory committed data, old synchronous chart query versus bounded MainActor value reads plus background computation. Each optimized unit measures a fetch and DTO accumulation without an await; upper-bound reads are separate yielded units. End-to-end includes task scheduling. These are not window event-to-frame times or per-operation memory peaks.",
+    "testHostResourceUsage" : {
+      "peakResidentMemoryBytes" : 647839744,
+      "processIdentifier" : null,
+      "scope" : "Cumulative process-lifetime peak resident memory of the XCTest host, including earlier tests and fixtures in this process. Not a per-operation increment, not the QA app, and not the xcodebuild driver.",
+      "source" : "Darwin.getrusage(RUSAGE_SELF).ru_maxrss",
+      "unit" : "bytes"
+    },
+    "warmups" : 3
+  }
+]

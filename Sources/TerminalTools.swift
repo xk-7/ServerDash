@@ -146,10 +146,15 @@ enum TerminalShellIntegration {
 @MainActor
 final class TerminalDisplaySearch: ObservableObject {
     @Published var isVisible = false
+    @Published private(set) var focusRequestID = UUID()
     @Published var text = "" { didSet { onTextChange?() } }
     @Published private(set) var found: Bool?
     weak var terminal: SwiftTerm.TerminalView?
     var onTextChange: (() -> Void)?
+    func showAndFocus() {
+        isVisible = true
+        focusRequestID = UUID()
+    }
     func search(backwards: Bool = false) {
         guard let terminal else { return }
         guard !text.isEmpty else { terminal.clearSearch(); found = nil; return }

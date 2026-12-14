@@ -14,7 +14,9 @@ enum MacUIFixturePage: String, CaseIterable {
     case trustedHosts = "trusted-hosts"
     case connections
     case monitor
+    case history
     case sftp
+    case sftpRetry = "sftp-retry"
     case rdp
     case settings
     case ai
@@ -41,7 +43,7 @@ enum MacUIFixturePage: String, CaseIterable {
         case .snippets: .snippets
         case .trustedHosts: .trustedHosts
         case .connections: .connections
-        case .monitor, .sftp, .rdp, .settings, .ai, .editor,
+        case .monitor, .history, .sftp, .sftpRetry, .rdp, .settings, .ai, .editor,
              .importExport, .connectionEditor, .batchExecution,
              .recordingConfiguration, .empty, .error: nil
         }
@@ -62,14 +64,21 @@ struct MacUIFixtureCommands: Commands {
                 Button("仪表盘") { MacQAControlActions.perform("page.dashboard") }
                 Button("机器") { MacQAControlActions.perform("page.machines") }
                 Button("终端") { MacQAControlActions.perform("page.terminal") }
+                Button("状态监控") { MacQAControlActions.perform("page.monitor") }
+                Button("监控历史") { MacQAControlActions.perform("page.history") }
                 Button("SFTP 浏览器") { MacQAControlActions.perform("page.sftp") }
+                Button("SFTP 失败重传") { MacQAControlActions.perform("page.sftp-retry") }
                 Button("远程编辑器") { MacQAControlActions.perform("page.editor") }
+                Button("AI 助手") { MacQAControlActions.perform("page.ai") }
+                Button("录制配置") { MacQAControlActions.perform("page.recording-config") }
                 Button("设置") { MacQAControlActions.perform("page.settings") }
                 Button("空状态") { MacQAControlActions.perform("page.empty") }
                 Button("错误弹窗") { MacQAControlActions.perform("page.error") }
             }
             Menu("窗口尺寸") {
                 Button("900×620") { MacQAControlActions.perform("window.900x620") }
+                Button("1080×760") { MacQAControlActions.perform("window.1080x760") }
+                Button("1440×620") { MacQAControlActions.perform("window.1440x620") }
                 Button("1440×900") { MacQAControlActions.perform("window.1440x900") }
                 Button("1920×1080") { MacQAControlActions.perform("window.1920x1080") }
             }
@@ -101,6 +110,8 @@ private enum MacQAControlActions {
         } else if action.hasPrefix("window.") {
             let size: NSSize = switch action {
             case "window.900x620": NSSize(width: 900, height: 620)
+            case "window.1080x760": NSSize(width: 1_080, height: 760)
+            case "window.1440x620": NSSize(width: 1_440, height: 620)
             case "window.1440x900": NSSize(width: 1_440, height: 900)
             default: NSSize(width: 1_920, height: 1_080)
             }
@@ -270,6 +281,7 @@ enum MacUIFixture {
             rdpID = rdp.id
             context.insert(VNCConnectionRecord(name: "屏幕共享", host: "192.0.2.90", groupName: "开发测试"))
             context.insert(SerialConnectionRecord(name: "串口测试台", devicePath: "", groupName: "开发测试"))
+            populateResourceExamples(in: context)
         }
         try context.save()
         app.bootstrap(servers: servers, context: context)
@@ -365,6 +377,32 @@ enum MacUIFixture {
         return store
     }
 
+    /// Local chart data only; inserting it never starts collection or maintenance.
+    @MainActor static func populateHistory(serverID: UUID, in context: ModelContext,
+                                          count: Int = 10_000, now: Date = .now) throws {
+        let boundedCount = min(100_000, max(1, count))
+        let start = now.addingTimeInterval(-Double(boundedCount) * 10)
+        for index in 0..<boundedCount {
+            // Leave real holes in the synthetic series rather than painting values over gaps.
+            if index % 1_000 >= 990 { continue }
+            let value = Double(index % 100)
+            context.insert(try MonitoringSampleRecord(
+                serverID: serverID, capturedAt: start.addingTimeInterval(Double(index) * 10),
+                collectorID: "fixture", collectorVersion: "1", quality: .normal, sourceDataAge: 0,
+                metricValues: ["cpuUsage": value, "memoryUsage": 45 + value / 4,
+                               "load1": value / 20, "downloadBytesPerSecond": value * 1_024]
+            ))
+            if index % 1_000 == 989, index + 1 < boundedCount {
+                context.insert(MonitoringGapRecord(
+                    serverID: serverID, startedAt: start.addingTimeInterval(Double(index + 1) * 10),
+                    endedAt: start.addingTimeInterval(Double(min(index + 11, boundedCount)) * 10),
+                    reason: .networkInterrupted, collectorID: "fixture", collectorVersion: "1"
+                ))
+            }
+        }
+        try context.save()
+    }
+
     /// Closed, bounded QA sizes prevent arbitrary allocations through launch args.
     /// ASCII padding makes the 8 MiB variant exact in UTF-8 despite its CJK header.
     static func editorFixtureText(size: String?) -> String {
@@ -387,6 +425,29 @@ enum MacUIFixture {
         let remaining = target - prefixLength
         return prefix + String(repeating: row, count: remaining / row.utf8.count)
             + String(repeating: " ", count: remaining % row.utf8.count)
+    }
+
+    /// Display-only examples: no key material, Keychain writes, or host trust files.
+    @MainActor static func populateResourceExamples(in context: ModelContext) {
+        let key = SSHKeyRecord(
+            name: "生产环境部署专用密钥 · 长名称布局验收",
+            filePath: root.appendingPathComponent("SSH/仅用于显示的密钥路径/fixture_ed25519").path,
+            algorithm: "ED25519", fingerprint: "SHA256:offlineFixtureForLayoutOnly0123456789ABCDE"
+        )
+        context.insert(key)
+        context.insert(IdentityRecord(
+            name: "上海生产环境只读运维身份 · 长名称布局验收", username: "fixture-readonly-operator",
+            authentication: .privateKey, sshKeyID: key.id
+        ))
+        context.insert(CommandSnippetRecord(
+            title: "查看生产环境磁盘使用情况与挂载信息 · 长标题布局验收",
+            command: "df -h", category: "监控", notes: "仅用于离线界面验收，不会执行。"
+        ))
+        context.insert(TrustedHostKey(
+            host: "long-host-name-for-layout.qa.example.invalid", port: 22,
+            algorithm: "ssh-ed25519", fingerprint: "SHA256:offlineFixtureForLayoutOnly0123456789ABCDE",
+            keyLine: ""
+        ))
     }
 
     static func makeSyntheticRecording() throws -> RecordingDocument {
@@ -443,10 +504,13 @@ enum MacUIFixture {
 @MainActor
 struct MacUIFixtureRootView: View {
     @EnvironmentObject private var appState: AppState
+    @Environment(\.modelContext) private var modelContext
     @Query(sort: \ServerRecord.name) private var servers: [ServerRecord]
     @Query(sort: \SSHKeyRecord.name) private var keys: [SSHKeyRecord]
     @StateObject private var editorStore: RemoteEditorStore
     @State private var sftpController: MacSFTPController?
+    @State private var sftpFailureFixture = false
+    @State private var historyError: String?
 
     @State private var page: MacUIFixturePage
 
@@ -475,21 +539,40 @@ struct MacUIFixtureRootView: View {
                       let selectedPage = MacUIFixturePage(rawValue: rawPage) else { return }
                 selectPage(selectedPage)
             }
-            .onAppear(perform: prepareSFTPController)
-            .onChange(of: servers.first?.id) { _, _ in prepareSFTPController() }
+            .onAppear {
+                prepareSFTPController()
+                prepareHistory()
+            }
+            .onChange(of: servers.first?.id) { _, _ in
+                prepareSFTPController()
+                prepareHistory()
+            }
     }
 
     private func prepareSFTPController() {
+        let failure = page == .sftpRetry
         guard let server = servers.first,
-              sftpController?.server.id != server.id else { return }
+              sftpController?.server.id != server.id || sftpFailureFixture != failure else { return }
+        sftpController?.close()
+        sftpFailureFixture = failure
+        let operations: MacSFTPTransferOperations? = failure ? MacSFTPTransferOperations(
+            list: { _, path in .init(path: path, items: []) },
+            execute: { _, _, _, _, _ in throw SFTPError.commandFailed("离线模拟：传输连接中断。") }
+        ) : nil
         sftpController = MacSFTPController(
-            server: server, appState: appState, automaticallyConnect: false)
+            server: server, appState: appState, automaticallyConnect: false, transferOperations: operations)
     }
 
     private func selectPage(_ selectedPage: MacUIFixturePage) {
         switch selectedPage {
         case .dashboard: appState.route = .section(.dashboard)
         case .machines: appState.route = .section(.machines)
+        case .monitor:
+            if let server = servers.first {
+                appState.select(server)
+                appState.detailMode = .monitor
+                appState.route = .server(id: server.id, origin: .machines, mode: .monitor)
+            }
         case .terminal:
             if appState.terminalRegistry.controllers.isEmpty, let server = servers.first {
                 let controller = appState.terminalRegistry.open(for: server, forceNew: true, startImmediately: false)
@@ -503,6 +586,22 @@ struct MacUIFixtureRootView: View {
         default: break
         }
         page = selectedPage
+        prepareSFTPController()
+        prepareHistory()
+    }
+
+    private func prepareHistory() {
+        guard page == .history, let server = servers.first else { return }
+        let serverID = server.id
+        do {
+            let descriptor = FetchDescriptor<MonitoringSampleRecord>(
+                predicate: #Predicate { $0.serverID == serverID })
+            guard try modelContext.fetchCount(descriptor) == 0 else { return }
+            let count = MacUIFixture.argument("--fixture-history-sample-count").flatMap(Int.init) ?? 10_000
+            try MacUIFixture.populateHistory(serverID: serverID, in: modelContext, count: count)
+        } catch {
+            historyError = "无法准备离线历史夹具。"
+        }
     }
 
     @ViewBuilder
@@ -510,7 +609,16 @@ struct MacUIFixtureRootView: View {
         switch page {
         case .settings:
             SettingsView()
-        case .sftp:
+        case .history:
+            if let historyError {
+                ContentUnavailableView(historyError, systemImage: "chart.xyaxis.line")
+            } else if let server = servers.first {
+                MonitoringHistoryView(serverID: server.id, serverName: server.displayName,
+                                      runtime: appState.runtime(for: server))
+            } else {
+                MacUIFixtureStateView(kind: .empty)
+            }
+        case .sftp, .sftpRetry:
             if let server = servers.first {
                 NavigationSplitView {
                     List {
@@ -520,7 +628,7 @@ struct MacUIFixtureRootView: View {
                     .navigationSplitViewColumnWidth(min: 190, ideal: 210, max: 220)
                 } detail: {
                     if let sftpController, sftpController.server.id == server.id {
-                        MacUIFixtureSFTPHost(controller: sftpController)
+                        MacUIFixtureSFTPHost(controller: sftpController, simulateFailure: page == .sftpRetry)
                     } else {
                         ProgressView("正在准备离线文件夹")
                     }
@@ -605,12 +713,17 @@ struct MacUIFixtureRootView: View {
 @MainActor
 private struct MacUIFixtureSFTPHost: View {
     @ObservedObject var controller: MacSFTPController
+    var simulateFailure = false
 
     private var initialItem: RemoteFileItem? {
         guard !controller.items.isEmpty else { return nil }
         let selectedIndex = MacUIFixture.argument("--fixture-sftp-select-index")
             .flatMap(Int.init).map { min(controller.items.count - 1, max(0, $0)) } ?? 0
         return controller.items[selectedIndex]
+    }
+
+    private var browserStateDescription: String {
+        "初始已选：\(initialItem?.name ?? "无")；当前已选：\(controller.selectedItem?.name ?? "无")；初始滚动锚点：\(initialItem?.id ?? "无")；当前滚动锚点：\(controller.scrollAnchor ?? "无")；文件总数：\(controller.items.count)"
     }
 
     var body: some View {
@@ -652,10 +765,27 @@ private struct MacUIFixtureSFTPHost: View {
                 controller.selection = [items[selectedIndex].id]
                 controller.scrollAnchor = items[selectedIndex].id
                 controller.statusMessage = "离线夹具 · \(items.count) 项"
+                if simulateFailure {
+                    controller.download([SFTPDownloadRequest(item: items[0],
+                        destination: MacUIFixture.root.appendingPathComponent("failed-download.yaml"))], policy: .overwrite)
+                }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if MacUIFixture.argument("--fixture-sftp-select-index") != nil {
+                    // AppKit omits accessibilityValue on SwiftUI container
+                    // groups. This opt-in QA footer exposes the same state as
+                    // real text while the test also checks the native row.
+                    Text(browserStateDescription)
+                        .font(.caption2)
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(4)
+                        .background(.bar)
+                        .accessibilityIdentifier("macqa.sftp.browserState")
+                }
             }
             .accessibilityElement(children: .contain)
-            .accessibilityValue("初始已选：\(initialItem?.name ?? "无")；当前已选：\(controller.selectedItem?.name ?? "无")；初始滚动锚点：\(initialItem?.id ?? "无")；当前滚动锚点：\(controller.scrollAnchor ?? "无")；文件总数：\(controller.items.count)")
-            .accessibilityIdentifier("macqa.sftp.browserState")
+            .accessibilityIdentifier("macqa.sftp.browser")
     }
 }
 

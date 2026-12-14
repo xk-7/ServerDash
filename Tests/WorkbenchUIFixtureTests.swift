@@ -38,7 +38,9 @@ private final class WorkbenchFixtureContainerRetention {
             ("trusted-hosts", .trustedHosts, .trustedHosts),
             ("connections", .connections, .connections),
             ("monitor", .monitor, nil),
+            ("history", .history, nil),
             ("sftp", .sftp, nil),
+            ("sftp-retry", .sftpRetry, nil),
             ("rdp", .rdp, nil),
             ("settings", .settings, nil),
             ("ai", .ai, nil),
@@ -56,6 +58,20 @@ private final class WorkbenchFixtureContainerRetention {
         }
         XCTAssertEqual(MacUIFixturePage(argument: nil), .machines)
         XCTAssertEqual(MacUIFixturePage(argument: "unsupported"), .machines)
+    }
+
+    func testHistoryFixtureCreatesRealSampleHolesWithoutRemoteWork() throws {
+        let container = try fixtureContainer()
+        let serverID = UUID(), now = Date(timeIntervalSince1970: 200_000)
+        try MacUIFixture.populateHistory(serverID: serverID, in: container.mainContext, count: 1_003, now: now)
+        XCTAssertEqual(try container.mainContext.fetchCount(FetchDescriptor<MonitoringSampleRecord>()), 993)
+        let gaps = try container.mainContext.fetch(FetchDescriptor<MonitoringGapRecord>())
+        let gap = try XCTUnwrap(gaps.first)
+        XCTAssertEqual(gaps.count, 1)
+        XCTAssertEqual(gap.reason, .networkInterrupted)
+        let samples = try container.mainContext.fetch(FetchDescriptor<MonitoringSampleRecord>())
+        XCTAssertFalse(samples.contains { $0.capturedAt >= gap.startedAt && $0.capturedAt < (gap.endedAt ?? now) })
+        XCTAssertTrue(samples.allSatisfy { $0.serverID == serverID && $0.collectorID == "fixture" })
     }
 
     func testMacQARouteImportUsesOnlySyntheticConfig() throws {
@@ -130,6 +146,9 @@ private final class WorkbenchFixtureContainerRetention {
         XCTAssertTrue(servers.allSatisfy { !$0.enableDashboardMonitor })
         app.route = .section(.machines)
         app.bootstrap(servers: servers, context: container.mainContext)
+        if let server = servers.first {
+            try MacUIFixture.populateHistory(serverID: server.id, in: container.mainContext, count: 1_000)
+        }
         let snapshot = monitoringSnapshot()
         let history = monitoringHistory(snapshot.capturedAt)
         for (index, server) in servers.enumerated() {
@@ -145,6 +164,8 @@ private final class WorkbenchFixtureContainerRetention {
         }
         let layout = MonitorLayoutStore(defaults: defaults)
         var artifacts: [FixtureArtifact] = []
+        let windowSizes = [NSSize(width: 900, height: 620), NSSize(width: 1080, height: 760),
+                           NSSize(width: 1440, height: 900), NSSize(width: 1920, height: 1080)]
         for dark in [false, true] {
             let scheme: ColorScheme = dark ? .dark : .light
             let theme = dark ? "dark" : "light"
@@ -152,7 +173,7 @@ private final class WorkbenchFixtureContainerRetention {
             app.route = .section(.machines)
             for mode in ["grid", "list"] {
                 defaults.set(mode, forKey: "machineViewMode")
-                for size in [NSSize(width: 900, height: 620), NSSize(width: 1440, height: 900), NSSize(width: 1920, height: 1080)] {
+                for size in windowSizes {
                     artifacts.append(try await render(
                         ContentView().modelContainer(container).environmentObject(app).environmentObject(layout)
                             .defaultAppStorage(defaults).environment(\.colorScheme, scheme).preferredColorScheme(scheme),
@@ -160,11 +181,12 @@ private final class WorkbenchFixtureContainerRetention {
                 }
             }
             app.route = .section(.dashboard)
-            let dashboard = try await render(
-                ContentView().modelContainer(container).environmentObject(app).environmentObject(layout)
-                    .defaultAppStorage(defaults).environment(\.colorScheme, scheme).preferredColorScheme(scheme),
-                size: NSSize(width: 900, height: 620), name: "dashboard-refresh-900-\(theme)", dark: dark)
-            artifacts.append(dashboard)
+            for size in windowSizes {
+                artifacts.append(try await render(
+                    ContentView().modelContainer(container).environmentObject(app).environmentObject(layout)
+                        .defaultAppStorage(defaults).environment(\.colorScheme, scheme).preferredColorScheme(scheme),
+                    size: size, name: "dashboard-refresh-\(Int(size.width))-\(theme)", dark: dark))
+            }
 
             for destination in [
                 SidebarDestination.identities,
@@ -176,11 +198,13 @@ private final class WorkbenchFixtureContainerRetention {
                 .recordings,
             ] {
                 app.route = .section(destination)
-                artifacts.append(try await render(
-                    ContentView().modelContainer(container).environmentObject(app).environmentObject(layout)
-                        .defaultAppStorage(defaults).environment(\.colorScheme, scheme).preferredColorScheme(scheme),
-                    size: NSSize(width: 1440, height: 900),
-                    name: "\(destination.rawValue)-1440-\(theme)", dark: dark))
+                for size in windowSizes {
+                    artifacts.append(try await render(
+                        ContentView().modelContainer(container).environmentObject(app).environmentObject(layout)
+                            .defaultAppStorage(defaults).environment(\.colorScheme, scheme).preferredColorScheme(scheme),
+                        size: size,
+                        name: "\(destination.rawValue)-\(Int(size.width))-\(theme)", dark: dark))
+                }
             }
 
             let detailServer = try XCTUnwrap(servers.first)
@@ -188,20 +212,24 @@ private final class WorkbenchFixtureContainerRetention {
             for (mode, name) in [(DetailMode.monitor, "monitor"), (.sftp, "sftp")] {
                 app.detailMode = mode
                 app.route = .server(id: detailServer.id, origin: .machines, mode: mode)
-                artifacts.append(try await render(
-                    ContentView().modelContainer(container).environmentObject(app).environmentObject(layout)
-                        .defaultAppStorage(defaults).environment(\.colorScheme, scheme).preferredColorScheme(scheme),
-                    size: NSSize(width: 1440, height: 900),
-                    name: "server-\(name)-1440-\(theme)", dark: dark))
+                for size in windowSizes {
+                    artifacts.append(try await render(
+                        ContentView().modelContainer(container).environmentObject(app).environmentObject(layout)
+                            .defaultAppStorage(defaults).environment(\.colorScheme, scheme).preferredColorScheme(scheme),
+                        size: size,
+                        name: "server-\(name)-\(Int(size.width))-\(theme)", dark: dark))
+                }
             }
 
             let rdp = try XCTUnwrap(container.mainContext.fetch(FetchDescriptor<RDPConnectionRecord>()).first)
             app.select(nil)
             app.route = .rdp(rdp.id)
-            artifacts.append(try await render(
-                ContentView().modelContainer(container).environmentObject(app).environmentObject(layout)
-                    .defaultAppStorage(defaults).environment(\.colorScheme, scheme).preferredColorScheme(scheme),
-                size: NSSize(width: 1440, height: 900), name: "rdp-1440-\(theme)", dark: dark))
+            for size in windowSizes {
+                artifacts.append(try await render(
+                    ContentView().modelContainer(container).environmentObject(app).environmentObject(layout)
+                        .defaultAppStorage(defaults).environment(\.colorScheme, scheme).preferredColorScheme(scheme),
+                    size: size, name: "rdp-\(Int(size.width))-\(theme)", dark: dark))
+            }
 
             app.route = .section(.machines)
             artifacts.append(try await render(
@@ -241,6 +269,14 @@ private final class WorkbenchFixtureContainerRetention {
                     .modelContainer(container).environmentObject(app).defaultAppStorage(defaults)
                     .environment(\.colorScheme, scheme).preferredColorScheme(scheme),
                 size: NSSize(width: 340, height: 620), name: "inspector-\(dark ? "failed" : "missing")-\(theme)", dark: dark))
+
+            for size in windowSizes where size.width != 1080 {
+                artifacts.append(try await render(
+                    MonitoringHistoryView(serverID: server.id, serverName: server.displayName, runtime: runtime)
+                        .modelContainer(container).environmentObject(app).defaultAppStorage(defaults)
+                        .environment(\.colorScheme, scheme).preferredColorScheme(scheme),
+                    size: size, name: "history-\(Int(size.width))-\(theme)", dark: dark))
+            }
 
             let empty = try fixtureContainer()
             let emptyApp = fixtureApp(); emptyApp.route = .section(.machines)
@@ -507,6 +543,7 @@ private final class WorkbenchFixtureContainerRetention {
         context.insert(VNCConnectionRecord(name: "07 系统屏幕共享", host: "192.0.2.50", groupName: "开发与测试", notes: "外部客户端启动状态"))
         context.insert(SerialConnectionRecord(name: "08 ESP32 实验台串口", devicePath: "", groupName: "开发与测试", tagsText: "开发"))
         context.insert(CommandSnippetRecord(title: "查看磁盘使用", command: "df -h", category: "监控"))
+        MacUIFixture.populateResourceExamples(in: context)
         try context.save()
         return servers
     }

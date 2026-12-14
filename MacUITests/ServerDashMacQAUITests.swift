@@ -21,7 +21,7 @@ final class ServerDashMacQAUITests: XCTestCase {
         defer { app.terminate() }
         assertWindow(in: app, minimumWidth: 895, minimumHeight: 615)
 
-        let refresh = app.buttons["dashboard.refresh.all"]
+        let refresh = app.buttons["dashboard.refresh.all"].firstMatch
         XCTAssertTrue(refresh.waitForExistence(timeout: 10), "The dashboard refresh action must remain visible at 900×620.")
         XCTAssertTrue(refresh.isEnabled)
         refresh.click()
@@ -41,33 +41,47 @@ final class ServerDashMacQAUITests: XCTestCase {
         )
     }
 
-    func testMachineSelectionSurvivesNativeSidebarNavigation() {
-        let app = launch(
-            page: "machines", width: 1440, height: 900,
-            extraArguments: ["--fixture-machine-view", "list"]
-        )
+    func testMachineSelectionSurvivesViewModeAndNativeSidebarNavigation() {
+        let app = launch(page: "machines", width: 1440, height: 900)
         defer { app.terminate() }
-        let table = app.descendants(matching: .any)["machines.browser.table"]
         let summary = app.descendants(matching: .any)["machines.selection.summary"]
+        let checkbox = app.checkBoxes["选择 002 应用服务器"].firstMatch
+        XCTAssertTrue(checkbox.waitForExistence(timeout: 10))
+        XCTAssertTrue(checkbox.isHittable)
+        checkbox.click()
+        XCTAssertTrue(waitForLabel("已选 1 台", on: summary, timeout: 5))
+
+        let listMode = app.radioButtons["list.bullet"].firstMatch
+        XCTAssertTrue(listMode.waitForExistence(timeout: 5))
+        listMode.click()
+        let table = app.descendants(matching: .any)["machines.browser.table"]
         XCTAssertTrue(table.waitForExistence(timeout: 10))
-        let firstHost = table.descendants(matching: .tableRow)
-            .matching(NSPredicate(format: "label CONTAINS %@", "192.0.2.10:22"))
+        let firstHost = table.descendants(matching: .outlineRow)
+            .containing(NSPredicate(format: "label == %@", "002 应用服务器"))
             .firstMatch
         XCTAssertTrue(firstHost.waitForExistence(timeout: 5))
-        firstHost.click()
+        let selected = waitForSelected(firstHost, timeout: 5)
+        if !selected {
+            let attachment = XCTAttachment(screenshot: app.screenshot())
+            attachment.name = "Machine selection lost after switching to list"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        XCTAssertTrue(selected, "The checked machine must remain selected in the native Table after switching view mode.")
         XCTAssertTrue(firstHost.isSelected)
         XCTAssertTrue(waitForLabel("已选 1 台", on: summary, timeout: 5))
 
         let dashboard = app.descendants(matching: .any)["sidebar.dashboard"]
         XCTAssertTrue(dashboard.waitForExistence(timeout: 5))
         dashboard.click()
-        XCTAssertTrue(app.buttons["dashboard.refresh.all"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["dashboard.refresh.all"].firstMatch.waitForExistence(timeout: 5))
 
         let machines = app.descendants(matching: .any)["sidebar.machines"]
         XCTAssertTrue(machines.waitForExistence(timeout: 5))
         machines.click()
         XCTAssertTrue(table.waitForExistence(timeout: 5))
         XCTAssertTrue(firstHost.waitForExistence(timeout: 5))
+        XCTAssertTrue(waitForSelected(firstHost, timeout: 5), "The restored native Table selection must be exposed to accessibility.")
         XCTAssertTrue(firstHost.isSelected, "The same native Table row must remain selected after a sidebar round trip.")
         XCTAssertTrue(waitForLabel("已选 1 台", on: summary, timeout: 5))
     }
@@ -91,34 +105,65 @@ final class ServerDashMacQAUITests: XCTestCase {
         }
     }
 
+    func testMachineOrganizationSheetPreviewsBatchAndBlocksHostShortcuts() {
+        let app = launch(page: "machines", width: 1440, height: 900)
+        defer { app.terminate() }
+        let selectAll = app.descendants(matching: .any)["machines.selection.all"].firstMatch
+        XCTAssertTrue(selectAll.waitForExistence(timeout: 10))
+        selectAll.click()
+        let organize = app.buttons["machines.organization.open"].firstMatch
+        XCTAssertTrue(organize.waitForExistence(timeout: 5))
+        organize.click()
+        let group = app.textFields["machines.organization.group"].firstMatch
+        let apply = app.buttons["machines.organization.apply"].firstMatch
+        XCTAssertTrue(group.waitForExistence(timeout: 5))
+        XCTAssertFalse(apply.isEnabled)
+        group.click()
+        group.typeText("12345")
+        XCTAssertTrue(apply.isEnabled)
+        let preview = app.descendants(matching: .any)["machines.organization.preview"].firstMatch
+        XCTAssertTrue(waitForLabel("将修改 11 台主机。", on: preview, timeout: 5))
+        app.typeKey("n", modifierFlags: .command)
+        app.typeKey("r", modifierFlags: .command)
+        app.typeKey("r", modifierFlags: [.command, .shift])
+        XCTAssertTrue(group.exists)
+        XCTAssertEqual(group.value as? String, "12345")
+        XCTAssertEqual(app.sheets.count, 1)
+        apply.click()
+        XCTAssertTrue(waitForNonExistence(group))
+        let feedback = app.descendants(matching: .any)["machines.operation.feedback"].firstMatch
+        XCTAssertTrue(waitForLabel("已整理 11 台主机。", on: feedback, timeout: 5))
+    }
+
     func testSFTPSelectionAndScrollAnchorSurviveRealWindowResize() {
         let app = launch(
             page: "sftp", width: 1440, height: 900,
             extraArguments: [
+                "--fixture-sftp-file-count", "100",
                 "--fixture-sftp-select-index", "15",
                 "--fixture-resize-width", "900",
                 "--fixture-resize-height", "620",
             ]
         )
         defer { app.terminate() }
-        let browserState = app.descendants(matching: .any)["macqa.sftp.browserState"]
+        let browserState = app.staticTexts["macqa.sftp.browserState"].firstMatch
         XCTAssertTrue(browserState.waitForExistence(timeout: 10))
         XCTAssertTrue(waitForWindowWidth(below: 1_000, in: app, timeout: 10))
         XCTAssertTrue(app.descendants(matching: .any)["sftp.browser.table"].exists)
         XCTAssertTrue(app.descendants(matching: .any)["sftp.browser.path"].exists)
         XCTAssertTrue(app.descendants(matching: .any)["sftp.browser.search"].exists)
         XCTAssertTrue(app.descendants(matching: .any)["sftp.browser.more"].exists)
-        let value = browserState.value as? String ?? ""
+        let value = (browserState.value as? String).flatMap { $0.isEmpty ? nil : $0 } ?? browserState.label
         let initialSelection = fixtureState("初始已选", from: value)
         let currentSelection = fixtureState("当前已选", from: value)
         let initialAnchor = fixtureState("初始滚动锚点", from: value)
         let currentAnchor = fixtureState("当前滚动锚点", from: value)
-        XCTAssertEqual(initialSelection, "应用配置-15.txt", "The fixture must select the intended row: \(value)")
+        XCTAssertEqual(initialSelection, "应用配置-00015.txt", "The fixture must select the intended row: \(value)")
         XCTAssertEqual(currentSelection, initialSelection, "Resizing must preserve the selected file: \(value)")
         XCTAssertNotNil(initialAnchor)
         XCTAssertNotEqual(initialAnchor, "无")
         XCTAssertEqual(currentAnchor, initialAnchor, "Resizing must preserve the same row anchor: \(value)")
-        let selectedRow = app.staticTexts["应用配置-15.txt"].firstMatch
+        let selectedRow = app.staticTexts["应用配置-00015.txt"].firstMatch
         XCTAssertTrue(selectedRow.waitForExistence(timeout: 5))
         XCTAssertTrue(
             waitForHittable(selectedRow, timeout: 5),
@@ -291,7 +336,7 @@ final class ServerDashMacQAUITests: XCTestCase {
         ] {
             let app = launch(page: "dashboard", width: 1440, height: 900, extraArguments: [flag])
             assertFixturePage("dashboard", in: app)
-            XCTAssertTrue(app.buttons["dashboard.refresh.all"].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.buttons["dashboard.refresh.all"].firstMatch.waitForExistence(timeout: 5))
             app.terminate()
         }
     }
@@ -389,7 +434,7 @@ final class ServerDashMacQAUITests: XCTestCase {
     func testWorkbenchKeyboardShortcutsUseTheFocusedNativeActions() {
         let app = launch(page: "dashboard")
         defer { app.terminate() }
-        let refresh = app.buttons["dashboard.refresh.all"]
+        let refresh = app.buttons["dashboard.refresh.all"].firstMatch
         XCTAssertTrue(refresh.waitForExistence(timeout: 10))
 
         app.typeKey("r", modifierFlags: .command)
@@ -398,15 +443,101 @@ final class ServerDashMacQAUITests: XCTestCase {
         XCTAssertTrue(refresh.waitForExistence(timeout: 5), "⌘⇧R must run the focused failed-monitor retry action.")
 
         app.typeKey("n", modifierFlags: .command)
-        XCTAssertTrue(
-            app.descendants(matching: .any)["mac.editor.server.container"].waitForExistence(timeout: 10),
-            "⌘N should open the native server editor for the focused workbench."
-        )
-        XCTAssertTrue(app.buttons["mac.editor.server.cancel"].waitForExistence(timeout: 5))
+        let machineChooser = app.sheets.firstMatch
+        XCTAssertTrue(machineChooser.waitForExistence(timeout: 10), "⌘N should open the native machine-type chooser.")
+        let ssh = machineChooser.buttons["SSH 服务器"].firstMatch
+        XCTAssertTrue(ssh.waitForExistence(timeout: 5))
+        ssh.click()
+        assertSheet("mac.editor.server", titleIdentifier: "mac.editor.server.title",
+                    actionIdentifier: "mac.editor.server.save", in: app)
+        XCTAssertTrue(app.sheets.firstMatch.buttons["mac.editor.server.cancel"].firstMatch.waitForExistence(timeout: 5))
+    }
+
+    func testBrowserFindPreservesKeyboardFocusAcrossWindowSizes() {
+        for page in ["machines", "dashboard"] {
+            let app = launch(page: page, width: 1440, height: 900)
+            defer { app.terminate() }
+            let identifier = page == "machines" ? "machines.browser.search" : "dashboard.browser.search"
+            let search = app.textFields[identifier]
+            XCTAssertTrue(search.waitForExistence(timeout: 10))
+            app.typeKey("f", modifierFlags: .command)
+            typeKeys("fi", in: app)
+            XCTAssertEqual(search.value as? String, "fi")
+            app.typeKey(.rightArrow, modifierFlags: [])
+
+            resizeQAWindow(app, to: "900×620")
+            XCTAssertTrue(waitForWindowWidth(below: 1_000, in: app, timeout: 5))
+            typeKeys("xture", in: app)
+            XCTAssertEqual(search.value as? String, "fixture", "Resizing must preserve the active search editor.")
+
+            resizeQAWindow(app, to: "1920×1080")
+            app.typeKey("a", modifierFlags: .command)
+            typeKeys("missing-qa-token", in: app)
+            XCTAssertEqual(search.value as? String, "missing-qa-token")
+        }
+    }
+
+    func testOfflineHistoryRouteDisplaysChart() {
+        let app = launch(page: "history", extraArguments: ["--fixture-history-sample-count", "1000"])
+        defer { app.terminate() }
+        XCTAssertTrue(app.descendants(matching: .any)["history.chart"].waitForExistence(timeout: 10))
+    }
+
+    func testTerminalFindFocusAcceptsTypingAndRepeatedFindKeepsQuery() {
+        let app = launch(page: "terminal", width: 1440, height: 900)
+        defer { app.terminate() }
+        app.typeKey("f", modifierFlags: .command)
+        let search = app.textFields["terminal.display.search"]
+        XCTAssertTrue(search.waitForExistence(timeout: 10))
+        app.typeText("fixture")
+        XCTAssertEqual(search.value as? String, "fixture")
+        app.typeKey("f", modifierFlags: .command)
+        XCTAssertEqual(search.value as? String, "fixture")
+        app.typeKey(XCUIKeyboardKey.rightArrow.rawValue, modifierFlags: [])
+        app.typeText("X")
+        XCTAssertEqual(search.value as? String, "fixtureX")
+        resizeQAWindow(app, to: "900×620")
+        XCTAssertTrue(waitForWindowWidth(below: 1_000, in: app, timeout: 5))
+        app.typeText("y")
+        XCTAssertEqual(search.value as? String, "fixtureXy", "The native find editor must keep input focus when the window shrinks.")
+    }
+
+    func testOfflineSFTPFailureCanRetryAndBeDiscarded() {
+        let app = launch(page: "sftp-retry")
+        defer { app.terminate() }
+        let alert = app.sheets.firstMatch
+        XCTAssertTrue(alert.waitForExistence(timeout: 10))
+        XCTAssertTrue(alert.staticTexts["SFTP 操作失败"].firstMatch.waitForExistence(timeout: 5))
+        let retry = alert.buttons["重新传输整个批次"].firstMatch
+        XCTAssertTrue(retry.waitForExistence(timeout: 10))
+        retry.click()
+        let okay = alert.buttons["好"].firstMatch
+        XCTAssertTrue(okay.waitForExistence(timeout: 10))
+        okay.click()
+        let ignore = app.windows.firstMatch.buttons["忽略"].firstMatch
+        XCTAssertTrue(ignore.waitForExistence(timeout: 10))
+        ignore.click()
+        XCTAssertTrue(ignore.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.descendants(matching: .any)["sftp.browser.table"].exists)
+    }
+
+    private func resizeQAWindow(_ app: XCUIApplication, to title: String) {
+        app.menuBars.menuBarItems["QA 控制"].click()
+        app.menuItems["窗口尺寸"].click()
+        app.menuItems[title].click()
+    }
+
+    private func typeKeys(_ text: String, in app: XCUIApplication) {
+        // Preserve the current first responder under test. Return commits raw
+        // Latin marked text when the user's active input source is Pinyin.
+        for character in text {
+            app.typeKey(String(character), modifierFlags: [])
+        }
+        app.typeKey(.return, modifierFlags: [])
     }
 
     func testRemoteEditorKeyboardSearchEscapeAndCloseDocument() {
-        let app = launch(page: "editor")
+        let app = launch(page: "editor", extraArguments: ["--fixture-editor-documents", "1"])
         defer { app.terminate() }
         assertSheet(
             "mac.remote-editor",
@@ -418,12 +549,14 @@ final class ServerDashMacQAUITests: XCTestCase {
         app.typeKey("f", modifierFlags: .command)
         let search = app.textFields["mac.remote-editor.search.field"]
         XCTAssertTrue(search.waitForExistence(timeout: 5), "⌘F should reveal and focus the document search field.")
-        app.typeText("monitoring")
+        typeKeys("monitoring", in: app)
         XCTAssertEqual(search.value as? String, "monitoring", "⌘F should move keyboard focus into search.")
 
         app.typeKey(XCUIKeyboardKey.escape.rawValue, modifierFlags: [])
         XCTAssertTrue(waitForNonExistence(search), "Escape should close only the editor search bar.")
-        XCTAssertTrue(app.descendants(matching: .any)["mac.remote-editor.container"].exists)
+        XCTAssertTrue(app.sheets.firstMatch.exists)
+        XCTAssertTrue(app.sheets.firstMatch.buttons["mac.remote-editor.done"].firstMatch.exists,
+                      "Escape must leave the document editor's native sheet open.")
 
         app.typeKey("w", modifierFlags: .command)
         XCTAssertTrue(
@@ -554,6 +687,15 @@ final class ServerDashMacQAUITests: XCTestCase {
         return false
     }
 
+    private func waitForSelected(_ element: XCUIElement, timeout: TimeInterval) -> Bool {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if element.isSelected { return true }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+        return false
+    }
+
     private func fixtureState(_ key: String, from rawValue: String) -> String? {
         let prefix = "\(key)："
         return rawValue.split(separator: "；")
@@ -563,7 +705,7 @@ final class ServerDashMacQAUITests: XCTestCase {
 
     private func waitForLabel(_ value: String, on element: XCUIElement, timeout: TimeInterval) -> Bool {
         let expectation = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "label CONTAINS %@", value),
+            predicate: NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", value, value),
             object: element
         )
         return XCTWaiter.wait(for: [expectation], timeout: timeout) == .completed
@@ -577,10 +719,16 @@ final class ServerDashMacQAUITests: XCTestCase {
     ) {
         let sheet = app.sheets.firstMatch
         XCTAssertTrue(sheet.waitForExistence(timeout: 10), "\(identifier) should be presented as a native sheet.")
-        let container = app.descendants(matching: .any)["\(identifier).container"]
-        XCTAssertTrue(container.waitForExistence(timeout: 5), "The sheet should expose its stable container identifier.")
-        XCTAssertTrue(app.descendants(matching: .any)[titleIdentifier].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons[actionIdentifier].waitForExistence(timeout: 5))
+        // SwiftUI may fold the root identifier into its hosting AX node.
+        // Verify the title and action within the real native sheet instead.
+        let title: XCUIElement
+        switch identifier {
+        case "mac.remote-editor": title = sheet.staticTexts["远程文件编辑器"].firstMatch
+        case "mac.editor.server": title = sheet.staticTexts["添加服务器"].firstMatch
+        default: title = sheet.descendants(matching: .any)[titleIdentifier].firstMatch
+        }
+        XCTAssertTrue(title.waitForExistence(timeout: 5))
+        XCTAssertTrue(sheet.buttons[actionIdentifier].firstMatch.waitForExistence(timeout: 5))
 
         let windowFrame = app.windows.firstMatch.frame
         let sheetFrame = sheet.frame

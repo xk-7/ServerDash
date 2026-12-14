@@ -57,6 +57,133 @@ final class TerminalMacPolishTests: XCTestCase {
         XCTAssertFalse(search.isVisible); XCTAssertNil(search.found); XCTAssertNil(terminal.getSelection())
     }
 
+    @MainActor func testHostedDisplayFindFocusAcceptsTypingAndRepeatedFindKeepsTheQuery() async throws {
+        let suite = "terminal-find-focus-\(UUID())"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let config = LocalShellConfiguration(executable: "/bin/cat", arguments: [],
+            environment: ["TERM": "xterm-256color", "PATH": "/usr/bin:/bin"], workingDirectory: NSTemporaryDirectory())
+        let controller = WorkbenchSessionController(local: config, appearanceStore: TerminalAppearanceStore(defaults: defaults))
+        let search = controller.displaySearch
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 620),
+                              styleMask: [.titled, .closable, .resizable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: WorkbenchSessionPane(controller: controller))
+        host.frame = NSRect(x: 0, y: 0, width: 900, height: 570)
+        let otherField = NSTextField(string: "Another input")
+        otherField.frame = NSRect(x: 20, y: 585, width: 400, height: 24)
+        window.contentView?.addSubview(host)
+        window.contentView?.addSubview(otherField)
+        let previousKeyWindow = NSApp.keyWindow
+        defer {
+            controller.close(); window.orderOut(nil); window.close()
+            previousKeyWindow?.makeKeyAndOrderFront(nil)
+        }
+        try XCTSkipIf(NSApp.activationPolicy() == .prohibited,
+                      "Foreground focus requires an activatable XCTest host; \(activationContext(for: window))")
+        try XCTSkipUnless(window.canBecomeKey,
+                          "The native hosting window cannot become key in this test host; \(activationContext(for: window))")
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        let activationDeadline = Date().addingTimeInterval(2)
+        while !window.isKeyWindow, Date() < activationDeadline {
+            try await Task.sleep(for: .milliseconds(20))
+            window.makeKey()
+        }
+        try XCTSkipIf(!NSApp.isActive && !window.isKeyWindow,
+                      "The OS did not grant foreground activation to the XCTest host; \(activationContext(for: window))")
+        XCTAssertTrue(window.isKeyWindow, "The active focus fixture needs a real key window; \(activationContext(for: window))")
+        guard window.isKeyWindow else { return }
+
+        // A key parent window does not imply that SwiftUI has mounted its native terminal yet.
+        let attachmentDeadline = Date().addingTimeInterval(2)
+        while controller.hostView.window !== window, Date() < attachmentDeadline {
+            host.layoutSubtreeIfNeeded()
+            if controller.hostView.window !== window { try await Task.sleep(for: .milliseconds(20)) }
+        }
+        XCTAssertTrue(controller.hostView.window === window, "The native terminal must be attached before requesting focus.")
+        guard controller.hostView.window === window else { return }
+        controller.focus()
+        XCTAssertTrue(window.firstResponder === controller.hostView,
+                      "Attached terminal must accept focus: key=\(window.isKeyWindow), responder=\(String(describing: window.firstResponder)), markedText=\((window.firstResponder as? NSTextInputClient)?.hasMarkedText() == true), modal=\(String(describing: NSApp.modalWindow))")
+        search.showAndFocus()
+        host.layoutSubtreeIfNeeded()
+        // A terminal attachment/tab focus in the same hosting update must settle before find focus.
+        controller.focus()
+        let field = try await waitForDisplaySearchFocus(in: host, window: window)
+        let editor = try XCTUnwrap(field.currentEditor() as? NSTextView)
+        XCTAssertTrue(window.firstResponder === editor)
+        editor.insertText("fixture", replacementRange: NSRange(location: NSNotFound, length: 0))
+        try await Task.sleep(for: .milliseconds(20))
+        XCTAssertEqual(search.text, "fixture", "Typing must reach the find field rather than the terminal or tab strip")
+
+        XCTAssertTrue(window.makeFirstResponder(otherField))
+        let otherEditor = window.firstResponder
+        controller.objectWillChange.send()
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(40))
+        XCTAssertTrue(window.firstResponder === otherEditor, "An already fulfilled find request must not steal focus on redraw")
+
+        let previousRequest = search.focusRequestID
+        search.showAndFocus()
+        XCTAssertTrue(search.isVisible)
+        XCTAssertNotEqual(search.focusRequestID, previousRequest)
+        let repeatedField = try await waitForDisplaySearchFocus(in: host, window: window)
+        XCTAssertTrue(repeatedField === field, "Repeated find must focus the existing search field")
+        XCTAssertEqual(search.text, "fixture")
+        XCTAssertEqual(field.stringValue, "fixture")
+    }
+
+    @MainActor func testHostedDisplayFindDoesNotTakeFocusInANonKeyWindow() async throws {
+        let search = TerminalDisplaySearch()
+        search.isVisible = true
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 900, height: 620),
+                              styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: TerminalDisplaySearchBar(search: search))
+        host.frame = NSRect(x: 0, y: 570, width: 900, height: 40)
+        let existingInput = NSTextView(frame: NSRect(x: 0, y: 0, width: 900, height: 550))
+        window.contentView?.addSubview(host)
+        window.contentView?.addSubview(existingInput)
+        defer { window.close() }
+        XCTAssertFalse(window.isKeyWindow)
+        XCTAssertTrue(window.makeFirstResponder(existingInput))
+        search.showAndFocus()
+        host.layoutSubtreeIfNeeded()
+        try await Task.sleep(for: .milliseconds(60))
+        _ = try XCTUnwrap(displaySearchField(in: host), "The native find bridge must be mounted for the focus guard test")
+        XCTAssertFalse(window.isKeyWindow)
+        XCTAssertTrue(window.firstResponder === existingInput, "A find request must not take focus in a background window")
+    }
+
+    @MainActor private func activationContext(for window: NSWindow) -> String {
+        "activationPolicy=\(NSApp.activationPolicy().rawValue), appActive=\(NSApp.isActive), appRunning=\(NSApp.isRunning), canBecomeKey=\(window.canBecomeKey), keyWindow=\(String(describing: NSApp.keyWindow)), qaFixture=\(MacUIFixture.isEnabled)"
+    }
+
+    @MainActor private func displaySearchField(in view: NSView) -> NSTextField? {
+        if let field = view as? NSTextField, field.identifier?.rawValue == "terminal.display.search" { return field }
+        for child in view.subviews {
+            if let field = displaySearchField(in: child) { return field }
+        }
+        return nil
+    }
+
+    @MainActor private func waitForDisplaySearchFocus(in host: NSView, window: NSWindow) async throws -> NSTextField {
+        let deadline = Date().addingTimeInterval(2)
+        repeat {
+            host.layoutSubtreeIfNeeded()
+            if let field = displaySearchField(in: host), let editor = field.currentEditor(), window.firstResponder === editor {
+                return field
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        } while Date() < deadline
+        let field = displaySearchField(in: host)
+        return try XCTUnwrap(field.flatMap { candidate in
+            guard let editor = candidate.currentEditor(), window.firstResponder === editor else { return nil }
+            return candidate
+        }, "The hosted terminal find field did not become first responder; appActive=\(NSApp.isActive), keyWindow=\(window.isKeyWindow), fieldAttached=\(field?.window === window)")
+    }
+
     @MainActor func testLocalPTYAppearanceUpdatesKeepProcessAndFieldFocus() async throws {
         let suite = "local-polish-\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))

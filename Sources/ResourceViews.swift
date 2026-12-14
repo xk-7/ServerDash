@@ -251,63 +251,61 @@ struct IdentityManagementView: View {
     @State private var errorMessage: String?
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: AppleDesign.Spacing.lg) {
-                AppleWorkspaceHeader(
-                    title: "身份", subtitle: "在多台服务器间安全复用认证凭据。",
-                    symbol: "person.crop.circle.badge.checkmark"
-                ) {
-                    Button("新建身份", systemImage: "plus") {
-                        showingNewIdentity = true
+        GeometryReader { geometry in
+            let metrics = MacWorkspaceMetrics(size: geometry.size)
+            ScrollView {
+                VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
+                    AppleWorkspaceHeader(
+                        title: "身份", subtitle: "在多台服务器间安全复用认证凭据。",
+                        symbol: "person.crop.circle.badge.checkmark"
+                    ) {
+                        Button("新建身份", systemImage: "plus") {
+                            showingNewIdentity = true
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .keyboardShortcut("i", modifiers: [.command, .shift])
                     }
-                    .buttonStyle(.borderedProminent)
-                    .keyboardShortcut("i", modifiers: [.command, .shift])
-                }
 
-                if identities.isEmpty {
-                    ContentUnavailableView {
-                        Label("还没有身份", systemImage: "person.crop.circle.badge.checkmark")
-                    } description: {
-                        Text("创建身份后，可将同一凭据安全地关联到多台服务器。")
-                    } actions: {
-                        Button("新建身份") { showingNewIdentity = true }
-                            .buttonStyle(.borderedProminent)
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 360)
-                    .applePanel()
-                } else {
-                    AppleUnifiedPanel {
-                        ForEach(Array(identities.enumerated()), id: \.element.id) { index, identity in
-                            Button {
-                                editingIdentity = identity
-                            } label: {
-                                IdentityRow(
-                                    identity: identity,
-                                    key: keys.first { $0.id == identity.sshKeyID },
-                                    serverCount: servers.filter { $0.identityID == identity.id }.count
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .appleInteractiveSurface(radius: AppleDesign.Radius.chip)
-                            .contextMenu {
-                                Button("编辑身份", systemImage: "pencil") {
+                    if identities.isEmpty {
+                        ContentUnavailableView {
+                            Label("还没有身份", systemImage: "person.crop.circle.badge.checkmark")
+                        } description: {
+                            Text("创建身份后，可将同一凭据安全地关联到多台服务器。")
+                        }
+                        .frame(maxWidth: .infinity, minHeight: metrics.isCompact ? 180 : 240)
+                        .applePanel()
+                    } else {
+                        AppleUnifiedPanel {
+                            ForEach(Array(identities.enumerated()), id: \.element.id) { index, identity in
+                                Button {
                                     editingIdentity = identity
+                                } label: {
+                                    IdentityRow(
+                                        identity: identity,
+                                        key: keys.first { $0.id == identity.sshKeyID },
+                                        serverCount: servers.filter { $0.identityID == identity.id }.count
+                                    )
                                 }
-                                Divider()
-                                Button("删除身份", systemImage: "trash", role: .destructive) {
-                                    requestDelete(identity)
+                                .buttonStyle(.plain)
+                                .appleInteractiveSurface(radius: AppleDesign.Radius.chip)
+                                .contextMenu {
+                                    Button("编辑身份", systemImage: "pencil") {
+                                        editingIdentity = identity
+                                    }
+                                    Divider()
+                                    Button("删除身份", systemImage: "trash", role: .destructive) {
+                                        requestDelete(identity)
+                                    }
                                 }
-                            }
-                            if index < identities.count - 1 {
-                                Divider().padding(.leading, 56)
+                                if index < identities.count - 1 {
+                                    Divider().padding(.leading, metrics.cardPadding + 30 + AppleDesign.Spacing.sm)
+                                }
                             }
                         }
                     }
                 }
+                .macPageContent(metrics: metrics, maximumWidth: AppleDesign.Layout.readingWidth)
             }
-            .padding(AppleDesign.Spacing.lg)
-            .frame(maxWidth: AppleDesign.Layout.readingWidth)
-            .frame(maxWidth: .infinity)
         }
         .sheet(isPresented: $showingNewIdentity) {
             IdentityEditorView(identity: nil, keys: keys)
@@ -364,6 +362,7 @@ struct IdentityManagementView: View {
 }
 
 private struct IdentityRow: View {
+    @Environment(\.macWorkspaceMetrics) private var metrics
     let identity: IdentityRecord
     let key: SSHKeyRecord?
     let serverCount: Int
@@ -381,24 +380,41 @@ private struct IdentityRow: View {
                 Text(identity.username)
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                if metrics.isNarrow {
+                    authenticationSummary
+                    machineCount
+                }
             }
-            Spacer()
-            Text(identity.authentication.title + (identity.authentication.usesPrivateKey ? " · \(key?.name ?? "未选择密钥")" : ""))
-                .font(.caption)
-                .foregroundStyle(.secondary)
-                .lineLimit(2)
-                .frame(maxWidth: 200, alignment: .trailing)
-            Text("\(DisplayFormat.integer(serverCount)) 台机器")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-                .frame(width: 70, alignment: .trailing)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if !metrics.isNarrow {
+                authenticationSummary
+                    .frame(maxWidth: 200, alignment: .trailing)
+                machineCount
+                    .frame(width: 70, alignment: .trailing)
+            }
             Image(systemName: "chevron.right")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.tertiary)
         }
-        .padding(.horizontal, AppleDesign.Spacing.md)
+        .padding(.horizontal, metrics.cardPadding)
+        .padding(.vertical, metrics.isNarrow ? AppleDesign.Spacing.xs : AppleDesign.Spacing.xxs)
         .frame(minHeight: 62)
         .contentShape(Rectangle())
+    }
+
+    private var authenticationSummary: some View {
+        Text(identity.authentication.title + (identity.authentication.usesPrivateKey ? " · \(key?.name ?? "未选择密钥")" : ""))
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(2)
+    }
+
+    private var machineCount: some View {
+        Text("\(DisplayFormat.integer(serverCount)) 台机器")
+            .font(.caption)
+            .foregroundStyle(.tertiary)
     }
 }
 
@@ -614,58 +630,56 @@ struct SSHKeyManagementView: View {
     @State private var errorMessage: String?
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: AppleDesign.Spacing.lg) {
-                AppleWorkspaceHeader(
-                    title: "SSH 密钥", subtitle: "管理本地密钥引用或保存在钥匙串中的私钥。",
-                    symbol: "key"
-                ) {
-                    Button("导入密钥", systemImage: "plus") { showingNewKey = true }
-                        .buttonStyle(.borderedProminent)
-                        .keyboardShortcut("k", modifiers: [.command, .shift])
-                }
-
-                if keys.isEmpty {
-                    ContentUnavailableView {
-                        Label("还没有 SSH 密钥", systemImage: "key")
-                    } description: {
-                        Text("导入本地私钥文件后，可在身份中复用。")
-                    } actions: {
-                        Button("导入密钥") { showingNewKey = true }
+        GeometryReader { geometry in
+            let metrics = MacWorkspaceMetrics(size: geometry.size)
+            ScrollView {
+                VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
+                    AppleWorkspaceHeader(
+                        title: "SSH 密钥", subtitle: "管理本地密钥引用或保存在钥匙串中的私钥。",
+                        symbol: "key"
+                    ) {
+                        Button("导入密钥", systemImage: "plus") { showingNewKey = true }
                             .buttonStyle(.borderedProminent)
+                            .keyboardShortcut("k", modifiers: [.command, .shift])
                     }
-                    .frame(maxWidth: .infinity, minHeight: 360)
-                    .applePanel()
-                } else {
-                    AppleUnifiedPanel {
-                        ForEach(Array(keys.enumerated()), id: \.element.id) { index, key in
-                            Button {
-                                editingKey = key
-                            } label: {
-                                SSHKeyRow(
-                                    key: key,
-                                    identityCount: identities.filter { $0.sshKeyID == key.id }.count
-                                )
-                            }
-                            .buttonStyle(.plain)
-                            .appleInteractiveSurface(radius: AppleDesign.Radius.chip)
-                            .contextMenu {
-                                Button("编辑密钥", systemImage: "pencil") { editingKey = key }
-                                Divider()
-                                Button("删除密钥", systemImage: "trash", role: .destructive) {
-                                    requestDelete(key)
+
+                    if keys.isEmpty {
+                        ContentUnavailableView {
+                            Label("还没有 SSH 密钥", systemImage: "key")
+                        } description: {
+                            Text("导入本地私钥文件后，可在身份中复用。")
+                        }
+                        .frame(maxWidth: .infinity, minHeight: metrics.isCompact ? 180 : 240)
+                        .applePanel()
+                    } else {
+                        AppleUnifiedPanel {
+                            ForEach(Array(keys.enumerated()), id: \.element.id) { index, key in
+                                Button {
+                                    editingKey = key
+                                } label: {
+                                    SSHKeyRow(
+                                        key: key,
+                                        identityCount: identities.filter { $0.sshKeyID == key.id }.count
+                                    )
                                 }
-                            }
-                            if index < keys.count - 1 {
-                                Divider().padding(.leading, 56)
+                                .buttonStyle(.plain)
+                                .appleInteractiveSurface(radius: AppleDesign.Radius.chip)
+                                .contextMenu {
+                                    Button("编辑密钥", systemImage: "pencil") { editingKey = key }
+                                    Divider()
+                                    Button("删除密钥", systemImage: "trash", role: .destructive) {
+                                        requestDelete(key)
+                                    }
+                                }
+                                if index < keys.count - 1 {
+                                    Divider().padding(.leading, metrics.cardPadding + 30 + AppleDesign.Spacing.sm)
+                                }
                             }
                         }
                     }
                 }
+                .macPageContent(metrics: metrics, maximumWidth: AppleDesign.Layout.readingWidth)
             }
-            .padding(AppleDesign.Spacing.lg)
-            .frame(maxWidth: AppleDesign.Layout.readingWidth)
-            .frame(maxWidth: .infinity)
         }
         .sheet(isPresented: $showingNewKey) {
             SSHKeyEditorView(key: nil)
@@ -721,6 +735,7 @@ struct SSHKeyManagementView: View {
 }
 
 private struct SSHKeyRow: View {
+    @Environment(\.macWorkspaceMetrics) private var metrics
     let key: SSHKeyRecord
     let identityCount: Int
 
@@ -736,21 +751,40 @@ private struct SSHKeyRow: View {
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(key.fingerprint)
+                if metrics.isNarrow {
+                    HStack(spacing: AppleDesign.Spacing.sm) {
+                        algorithm
+                        identityCountLabel
+                    }
+                }
             }
-            Spacer()
-            Text(key.algorithm)
-                .font(.caption.weight(.semibold))
-            Text("\(DisplayFormat.integer(identityCount)) 个身份")
-                .font(.caption)
-                .foregroundStyle(.tertiary)
-                .frame(width: 72, alignment: .trailing)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if !metrics.isNarrow {
+                algorithm
+                identityCountLabel
+                    .frame(width: 72, alignment: .trailing)
+            }
             Image(systemName: "chevron.right")
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.tertiary)
         }
-        .padding(.horizontal, AppleDesign.Spacing.md)
+        .padding(.horizontal, metrics.cardPadding)
+        .padding(.vertical, metrics.isNarrow ? AppleDesign.Spacing.xs : AppleDesign.Spacing.xxs)
         .frame(minHeight: 62)
         .contentShape(Rectangle())
+    }
+
+    private var algorithm: some View {
+        Text(key.algorithm)
+            .font(.caption.weight(.semibold))
+    }
+
+    private var identityCountLabel: some View {
+        Text("\(DisplayFormat.integer(identityCount)) 个身份")
+            .font(.caption)
+            .foregroundStyle(.tertiary)
     }
 }
 
@@ -1196,60 +1230,60 @@ struct SnippetManagementView: View {
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            VStack(alignment: .leading, spacing: AppleDesign.Spacing.md) {
-                AppleWorkspaceHeader(
-                    title: "代码片段", subtitle: "让常用命令随手可用，执行前由你确认。",
-                    symbol: "curlybraces"
-                ) {
-                    Button("新建片段", systemImage: "plus") { showingNewSnippet = true }
-                        .buttonStyle(.borderedProminent)
-                        .keyboardShortcut("s", modifiers: [.command, .shift])
-                }
-                AppleSearchField(prompt: "搜索名称、命令或分类", text: $searchText)
-                    .frame(maxWidth: 360)
-            }
-            .padding(AppleDesign.Spacing.lg)
-
-            if filteredSnippets.isEmpty {
-                ContentUnavailableView {
-                    Label("没有代码片段", systemImage: "curlybraces")
-                } description: {
-                    Text(searchText.isEmpty ? "创建片段以复用常见运维命令。" : "请尝试其他搜索关键词。")
-                } actions: {
-                    if searchText.isEmpty {
-                        Button("新建片段") { showingNewSnippet = true }
+        GeometryReader { geometry in
+            let metrics = MacWorkspaceMetrics(size: geometry.size)
+            VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
+                VStack(alignment: .leading, spacing: metrics.cardContentSpacing) {
+                    AppleWorkspaceHeader(
+                        title: "代码片段", subtitle: "让常用命令随手可用，执行前由你确认。",
+                        symbol: "curlybraces"
+                    ) {
+                        Button("新建片段", systemImage: "plus") { showingNewSnippet = true }
                             .buttonStyle(.borderedProminent)
+                            .keyboardShortcut("s", modifiers: [.command, .shift])
                     }
+                    AppleSearchField(prompt: "搜索名称、命令或分类", text: $searchText)
+                        .frame(maxWidth: 360)
                 }
-            } else {
-                ScrollView {
-                    AppleUnifiedPanel {
-                        ForEach(Array(filteredSnippets.enumerated()), id: \.element.id) { index, snippet in
-                            SnippetRow(
-                                snippet: snippet,
-                                onCopy: { copy(snippet) },
-                                onEdit: { editingSnippet = snippet }
-                            )
-                            .contextMenu {
-                                Button("复制命令", systemImage: "doc.on.doc") { copy(snippet) }
-                                Button("编辑片段", systemImage: "pencil") { editingSnippet = snippet }
-                                Divider()
-                                Button("删除片段", systemImage: "trash", role: .destructive) {
-                                    snippetPendingDeletion = snippet
+
+                if filteredSnippets.isEmpty {
+                    ContentUnavailableView {
+                        Label("没有代码片段", systemImage: "curlybraces")
+                    } description: {
+                        Text(searchText.isEmpty ? "创建片段以复用常见运维命令。" : "请尝试其他搜索关键词。")
+                    } actions: {
+                        if searchText.isEmpty {
+                            Button("新建片段") { showingNewSnippet = true }
+                                .buttonStyle(.borderedProminent)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    ScrollView {
+                        AppleUnifiedPanel {
+                            ForEach(Array(filteredSnippets.enumerated()), id: \.element.id) { index, snippet in
+                                SnippetRow(
+                                    snippet: snippet,
+                                    onCopy: { copy(snippet) },
+                                    onEdit: { editingSnippet = snippet }
+                                )
+                                .contextMenu {
+                                    Button("复制命令", systemImage: "doc.on.doc") { copy(snippet) }
+                                    Button("编辑片段", systemImage: "pencil") { editingSnippet = snippet }
+                                    Divider()
+                                    Button("删除片段", systemImage: "trash", role: .destructive) {
+                                        snippetPendingDeletion = snippet
+                                    }
                                 }
-                            }
-                            if index < filteredSnippets.count - 1 {
-                                Divider().padding(.leading, 24)
+                                if index < filteredSnippets.count - 1 {
+                                    Divider().padding(.leading, metrics.cardPadding)
+                                }
                             }
                         }
                     }
-                    .padding(.horizontal, AppleDesign.Spacing.lg)
-                    .padding(.bottom, AppleDesign.Spacing.lg)
-                    .frame(maxWidth: AppleDesign.Layout.readingWidth)
-                    .frame(maxWidth: .infinity)
                 }
             }
+            .macPageContent(metrics: metrics, maximumWidth: AppleDesign.Layout.readingWidth)
         }
         .sheet(isPresented: $showingNewSnippet) {
             SnippetEditorView(snippet: nil)
@@ -1298,36 +1332,53 @@ struct SnippetManagementView: View {
 }
 
 private struct SnippetRow: View {
+    @Environment(\.macWorkspaceMetrics) private var metrics
     let snippet: CommandSnippetRecord
     let onCopy: () -> Void
     let onEdit: () -> Void
 
     var body: some View {
-        HStack(spacing: AppleDesign.Spacing.md) {
+        let layout = metrics.isNarrow
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: AppleDesign.Spacing.sm))
+            : AnyLayout(HStackLayout(spacing: AppleDesign.Spacing.md))
+        layout {
             VStack(alignment: .leading, spacing: AppleDesign.Spacing.xs) {
-                HStack {
-                    Text(snippet.title).font(.headline).lineLimit(1)
-                    Text(snippet.category)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .padding(.horizontal, AppleDesign.Spacing.xs)
-                        .padding(.vertical, 2)
-                        .background(Color.primary.opacity(0.05))
-                        .clipShape(Capsule())
+                ViewThatFits(in: .horizontal) {
+                    HStack {
+                        Text(snippet.title).font(.headline).lineLimit(1)
+                        category
+                    }
+                    VStack(alignment: .leading, spacing: AppleDesign.Spacing.xxs) {
+                        Text(snippet.title).font(.headline).lineLimit(1)
+                        category
+                    }
                 }
                 Text(snippet.command)
                     .font(.callout.monospaced())
                     .foregroundStyle(.secondary)
                     .lineLimit(2)
             }
-            Spacer()
-            Button("复制", systemImage: "doc.on.doc", action: onCopy)
-                .buttonStyle(.borderless)
-            Button("编辑", action: onEdit)
-                .buttonStyle(.borderless)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: AppleDesign.Spacing.md) {
+                Button("复制", systemImage: "doc.on.doc", action: onCopy)
+                    .buttonStyle(.borderless)
+                Button("编辑", action: onEdit)
+                    .buttonStyle(.borderless)
+            }
+            .fixedSize(horizontal: true, vertical: false)
         }
-        .padding(.horizontal, AppleDesign.Spacing.md)
-        .padding(.vertical, AppleDesign.Spacing.sm)
+        .padding(metrics.cardPadding)
+    }
+
+    private var category: some View {
+        Text(snippet.category)
+            .font(.caption)
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .padding(.horizontal, AppleDesign.Spacing.xs)
+            .padding(.vertical, 2)
+            .background(Color.primary.opacity(0.05))
+            .clipShape(Capsule())
     }
 }
 

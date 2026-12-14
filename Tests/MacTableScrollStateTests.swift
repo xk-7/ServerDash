@@ -162,6 +162,116 @@ final class MacTableScrollStateTests: XCTestCase {
                              "Deferred attach must restore the retained row on the new table")
     }
 
+    func testScrollableResizeRetainsRowAcrossLateHeightChangesAndThenAllowsWheelCapture() async {
+        let fixture = NativeScrollOrderFixture(anchor: "row-50", layoutKey: "compact")
+        defer { fixture.close() }
+        fixture.coordinator.scheduleAttach()
+        await drainNativeCallbacks()
+        fixture.table.selectRowIndexes(IndexSet(integer: 1), byExtendingSelection: false)
+        let box = fixture.anchor
+        let binding = Binding<String?>(get: { box.value }, set: { box.value = $0; box.writes += 1 })
+        let rows = (0..<100).map { "row-\($0)" }
+        let clip = fixture.scroll.contentView
+        for (size, rowHeight, key) in [
+            (NSSize(width: 600, height: 320), CGFloat(46), "wide"),
+            (NSSize(width: 400, height: 220), CGFloat(34), "compact")
+        ] {
+            let previousOffset = clip.bounds.minY
+            fixture.resizeViewport(to: size)
+            // Deliver a resize notification before SwiftUI supplies its new
+            // compact/density key. Both viewports still have vertical overflow.
+            fixture.coordinator.captureTopRow()
+            fixture.coordinator.update(rowIDs: rows, anchor: binding, fixedRowHeight: 30, layoutKey: key)
+            await drainNativeCallbacks(turns: 1)
+            // The first restore has already used the old row height. Replay
+            // AppKit's later automatic-height pass before capture is released.
+            fixture.table.rowHeight = rowHeight
+            fixture.table.setFrameSize(NSSize(width: size.width,
+                height: CGFloat(rows.count) * (rowHeight + fixture.table.intercellSpacing.height)))
+            fixture.probe.layout()
+            fixture.coordinator.captureTopRow()
+            XCTAssertEqual(box.value, "row-50", "A layout callback must not publish the row at the old physical offset")
+            await drainNativeCallbacks()
+            let viewport = fixture.table.convert(clip.bounds, from: clip)
+            XCTAssertEqual(fixture.table.row(at: NSPoint(x: viewport.midX, y: viewport.minY + 0.5)), 50)
+            XCTAssertEqual(clip.bounds.minY, fixture.table.rect(ofRow: 50).minY, accuracy: 0.5)
+            XCTAssertNotEqual(clip.bounds.minY, previousOffset, "Pixel offsets should follow the new row geometry")
+            XCTAssertEqual(box.value, "row-50")
+            XCTAssertEqual(fixture.table.selectedRowIndexes, IndexSet(integer: 1))
+        }
+        clip.scroll(to: NSPoint(x: 0, y: fixture.table.rect(ofRow: 60).minY))
+        fixture.coordinator.captureTopRow()
+        XCTAssertEqual(box.value, "row-60", "Settled layout restoration must release ordinary wheel tracking")
+    }
+
+    func testChangingNativeGeometryExhaustsBudgetAndAccessibilityScrollCanStillUpdateAnchor() async {
+        let fixture = NativeScrollOrderFixture(anchor: "row-50")
+        defer { fixture.close() }
+        fixture.coordinator.scheduleAttach()
+        await drainNativeCallbacks()
+        let box = fixture.anchor
+        let binding = Binding<String?>(get: { box.value }, set: { box.value = $0; box.writes += 1 })
+        fixture.table.simulatesChangingRowGeometry = true
+        fixture.coordinator.update(rowIDs: (0..<100).map { "row-\($0)" }, anchor: binding,
+                                   fixedRowHeight: 30, layoutKey: "changing-estimates")
+        await drainNativeCallbacks(turns: 40)
+        XCTAssertEqual(fixture.coordinator.layoutSettlementAttempts, 8)
+        XCTAssertFalse(fixture.coordinator.isLayoutRestorationSuspended)
+        XCTAssertFalse(fixture.coordinator.hasScheduledLayoutSettlement)
+        XCTAssertEqual(box.value, "row-50")
+        for _ in 0..<20 {
+            fixture.probe.layout()
+            fixture.coordinator.captureTopRow()
+        }
+        await drainNativeCallbacks(turns: 40)
+        XCTAssertFalse(fixture.coordinator.hasScheduledLayoutSettlement)
+        XCTAssertEqual(fixture.coordinator.layoutSettlementAttempts, 8)
+
+        fixture.table.simulatesChangingRowGeometry = false
+        // AX scroll actions and keyboard navigation may change bounds without
+        // a wheel event or a willStartLiveScroll notification.
+        fixture.scroll.contentView.scroll(to: NSPoint(x: 0, y: fixture.table.rect(ofRow: 60).minY))
+        fixture.coordinator.captureTopRow()
+        await drainNativeCallbacks()
+        XCTAssertFalse(fixture.coordinator.isLayoutRestorationSuspended)
+        XCTAssertEqual(box.value, "row-60", "An exhausted layout intent must not block accessibility scrolling")
+        fixture.resizeViewport(to: NSSize(width: 600, height: 320))
+        fixture.coordinator.captureTopRow()
+        await drainNativeCallbacks()
+        XCTAssertEqual(box.value, "row-60", "The next resize must use the latest accessibility scroll anchor")
+    }
+
+    func testRepeatedOuterWindowResizesWithTheSameLayoutKeyEachReceiveAFreshBudget() async {
+        let fixture = NativeScrollOrderFixture(anchor: "row-50", layoutKey: "same-density")
+        defer { fixture.close() }
+        let box = fixture.anchor
+        let binding = Binding<String?>(get: { box.value }, set: { box.value = $0; box.writes += 1 })
+        fixture.coordinator.update(rowIDs: (0..<100).map { "row-\($0)" }, anchor: binding,
+                                   fixedRowHeight: 30, layoutKey: "same-density")
+        await drainNativeCallbacks()
+        // Isolate repeated outer-window intents from automatic row-height
+        // changes, which the preceding bidirectional-resize test exercises.
+        // AppKit may compensate the clip origin again when both are changed
+        // synchronously in this manually sized, cell-based table fixture.
+        for size in [NSSize(width: 600, height: 320), NSSize(width: 800, height: 400),
+                     NSSize(width: 650, height: 340), NSSize(width: 900, height: 450)] {
+            fixture.resizeViewport(to: size)
+            fixture.table.setFrameSize(NSSize(width: size.width,
+                                             height: fixture.table.frame.height))
+            fixture.coordinator.captureTopRow()
+            XCTAssertEqual(fixture.coordinator.layoutSettlementAttempts, 0,
+                           "Each outer-window resize must reset the previous intent's attempt budget")
+            await drainNativeCallbacks(turns: 16)
+            XCTAssertEqual(box.value, "row-50")
+            let viewport = fixture.table.convert(fixture.scroll.contentView.bounds,
+                                                 from: fixture.scroll.contentView)
+            XCTAssertEqual(fixture.table.row(at: NSPoint(x: viewport.midX, y: viewport.minY + 0.5)), 50)
+            XCTAssertEqual(fixture.scroll.contentView.bounds.minY, fixture.table.rect(ofRow: 50).minY, accuracy: 0.5)
+            XCTAssertFalse(fixture.coordinator.isLayoutRestorationSuspended)
+            XCTAssertLessThan(fixture.coordinator.layoutSettlementAttempts, 8)
+        }
+    }
+
     func testFloatingHeaderOcclusionUsesMeasuredGeometry() {
         let viewport = NSRect(x: 0, y: 110, width: 400, height: 220)
         let floating = NSRect(x: 0, y: 110, width: 400, height: 28)
@@ -216,12 +326,15 @@ final class MacTableScrollStateTests: XCTestCase {
         return nil
     }
 
-    private func drainNativeCallbacks() async {
+    private func drainNativeCallbacks(turns: Int = 8) async {
         // Drain the coalesced attach and capture queue turns without a timed sleep.
-        for _ in 0..<3 {
+        for _ in 0..<turns {
             await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
                 DispatchQueue.main.async { continuation.resume() }
             }
+            // Let AppKit finish a display/layout cycle before checking a later
+            // restoration sample; draining dispatch blocks alone runs too early.
+            try? await Task.sleep(for: .milliseconds(20))
         }
     }
 
@@ -309,7 +422,7 @@ private struct NativeTableSizingFixture: View {
     let anchor = AnchorBox()
     let coordinator: MacNativeTableScrollBridge<String>.Coordinator
 
-    init(anchor desired: String) {
+    init(anchor desired: String, layoutKey: String? = nil) {
         let frame = NSRect(x: 0, y: 0, width: 400, height: 220)
         window = NSWindow(contentRect: frame, styleMask: [.titled], backing: .buffered, defer: false)
         window.isReleasedWhenClosed = false
@@ -329,11 +442,20 @@ private struct NativeTableSizingFixture: View {
         box.value = desired
         let binding = Binding<String?>(get: { box.value }, set: { box.value = $0; box.writes += 1 })
         coordinator = MacNativeTableScrollBridge<String>.Coordinator(
-            rowIDs: (0..<100).map { "row-\($0)" }, anchor: binding, fixedRowHeight: 30)
+            rowIDs: (0..<100).map { "row-\($0)" }, anchor: binding, fixedRowHeight: 30, layoutKey: layoutKey)
         coordinator.probe = probe
+        probe.onHierarchyChange = { [weak coordinator] in coordinator?.scheduleAttach() }
+    }
+
+    func resizeViewport(to size: NSSize) {
+        window.setContentSize(size)
+        scroll.setFrameSize(size)
+        probe.setFrameSize(size)
+        scroll.tile()
     }
 
     func close() {
+        probe.onHierarchyChange = nil
         coordinator.detach()
         window.contentView = nil
         window.close()
@@ -343,13 +465,26 @@ private struct NativeTableSizingFixture: View {
 @MainActor private final class RowSizingSpyTableView: NSTableView {
     private(set) var rowHeightWriteCount = 0
     var onRowHeightWrite: (() -> Void)?
+    var simulatesChangingRowGeometry = false
+    private(set) var rowGeometryReadCount = 0
     override var rowHeight: CGFloat {
         didSet { rowHeightWriteCount += 1; onRowHeightWrite?() }
+    }
+    override func rect(ofRow row: Int) -> NSRect {
+        var rect = super.rect(ofRow: row)
+        if simulatesChangingRowGeometry {
+            rowGeometryReadCount += 1
+            rect.origin.y += CGFloat(rowGeometryReadCount) / 4
+        }
+        return rect
     }
 }
 
 @MainActor private final class TableRows: NSObject, NSTableViewDataSource {
     func numberOfRows(in tableView: NSTableView) -> Int { 100 }
+    func tableView(_ tableView: NSTableView, objectValueFor tableColumn: NSTableColumn?, row: Int) -> Any? {
+        "row-\(row)"
+    }
 }
 
 @MainActor private final class AnchorBox {

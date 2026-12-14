@@ -10,6 +10,51 @@ private final class RecordingTestDelegate: TerminalDelegate {
     func send(source: Terminal, data: ArraySlice<UInt8>) { replies += 1 }
 }
 
+final class RecordingLibraryNavigationTests: XCTestCase {
+    func testOnlyContentWidthChoosesSplitLayout() {
+        let navigation = RecordingLibraryNavigation()
+        for width: CGFloat in [0, 420, 759] {
+            XCTAssertEqual(navigation.presentation(width: width), .library)
+        }
+        for width: CGFloat in [760, 1080, 1920] {
+            XCTAssertEqual(navigation.presentation(width: width), .split)
+        }
+    }
+
+    func testOpeningRecordingAndResizingPreserveSelectionAndPlaybackDestination() {
+        let url = URL(fileURLWithPath: "/tmp/opened-outside-library.sdrec")
+        var navigation = RecordingLibraryNavigation()
+        navigation.open(url)
+        XCTAssertEqual(navigation.presentation(width: 600), .playback)
+        XCTAssertEqual(navigation.presentation(width: 1200), .split)
+        XCTAssertEqual(navigation.presentation(width: 600), .playback)
+        XCTAssertEqual(navigation.selection, url)
+    }
+
+    func testReturningToListRetainsRecordingAndCanReopenSameSelection() {
+        let url = URL(fileURLWithPath: "/tmp/selected.sdrec")
+        var navigation = RecordingLibraryNavigation()
+        navigation.open(url)
+        navigation.showLibrary()
+        XCTAssertEqual(navigation.presentation(width: 600), .library)
+        XCTAssertEqual(navigation.selection, url)
+        XCTAssertEqual(navigation.presentation(width: 1200), .split)
+        XCTAssertEqual(navigation.presentation(width: 600), .library)
+        navigation.open(url)
+        XCTAssertEqual(navigation.presentation(width: 600), .playback)
+        XCTAssertEqual(navigation.selection, url)
+    }
+
+    func testRemovingSelectedRecordingReturnsToLibrary() {
+        var navigation = RecordingLibraryNavigation()
+        navigation.open(URL(fileURLWithPath: "/tmp/removed.sdrec"))
+        navigation.clear()
+        XCTAssertNil(navigation.selection)
+        XCTAssertEqual(navigation.presentation(width: 600), .library)
+        XCTAssertEqual(navigation.presentation(width: 1200), .split)
+    }
+}
+
 final class RecordingFormatTests: XCTestCase {
     private let delegate = RecordingTestDelegate()
     private var directory: URL!
@@ -339,20 +384,22 @@ final class RecordingFormatTests: XCTestCase {
         let target = try XCTUnwrap(CGImageDestinationCreateWithURL(preview as CFURL, "public.png" as CFString, 1, nil))
         CGImageDestinationAddImage(target, image, nil); XCTAssertTrue(CGImageDestinationFinalize(target))
         for (scheme, name) in [(ColorScheme.light, "light"), (.dark, "dark")] {
-            let root = NSHostingView(rootView: GIFExportView(document: doc).environment(\.colorScheme, scheme))
-            root.frame = NSRect(x: 0, y: 0, width: 680, height: 650)
-            let window = NSWindow(contentRect: root.frame, styleMask: [.borderless], backing: .buffered, defer: false)
-            window.contentView = root
-            window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
-            window.backgroundColor = .windowBackgroundColor
-            window.orderFront(nil)
-            root.layoutSubtreeIfNeeded()
-            try await Task.sleep(for: .milliseconds(200))
-            let rep = try XCTUnwrap(root.bitmapImageRepForCachingDisplay(in: root.bounds))
-            root.cacheDisplay(in: root.bounds, to: rep)
-            let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
-            try data.write(to: folder.appendingPathComponent("gif-sheet-\(name).png"))
-            window.orderOut(nil); window.contentView = nil
+            for (size, suffix) in [(CGSize(width: 680, height: 650), ""), (CGSize(width: 520, height: 420), "-compact")] {
+                let root = NSHostingView(rootView: GIFExportView(document: doc).environment(\.colorScheme, scheme))
+                root.frame = NSRect(origin: .zero, size: size)
+                let window = NSWindow(contentRect: root.frame, styleMask: [.borderless], backing: .buffered, defer: false)
+                window.contentView = root
+                window.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+                window.backgroundColor = .windowBackgroundColor
+                window.orderFront(nil)
+                root.layoutSubtreeIfNeeded()
+                try await Task.sleep(for: .milliseconds(200))
+                let rep = try XCTUnwrap(root.bitmapImageRepForCachingDisplay(in: root.bounds))
+                root.cacheDisplay(in: root.bounds, to: rep)
+                let data = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+                try data.write(to: folder.appendingPathComponent("gif-sheet-\(name)\(suffix).png"))
+                window.orderOut(nil); window.contentView = nil
+            }
         }
         print("Recording visual QA fixtures: \(folder.path)")
     }

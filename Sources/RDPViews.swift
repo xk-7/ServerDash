@@ -239,15 +239,19 @@ struct RDPMachineDetail: View {
     @State private var deleting = false
     @State private var error: String?
     var body: some View {
-        VStack(alignment: .leading, spacing: 20) {
-            HStack {
+        GeometryReader { geometry in
+            let metrics = MacWorkspaceMetrics(size: geometry.size)
+            ScrollView {
+                VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
+            HStack(spacing: AppleDesign.Spacing.xs) {
                 Button("机器", systemImage: "chevron.left", action: onBack)
                 Spacer()
                 Button("编辑", systemImage: "pencil") { editing = true }
                 Button("删除", systemImage: "trash", role: .destructive) { deleting = true }
             }
-            Label(record.displayName, systemImage: "desktopcomputer").font(.largeTitle.bold())
-            Text("RDP · \(record.username)@\(record.host):\(record.port)").font(.title3).textSelection(.enabled)
+            Label(record.displayName, systemImage: "desktopcomputer").font(.title2.bold())
+            Text("RDP · \(record.username)@\(record.host):\(record.port)")
+                .font(.callout.monospaced()).foregroundStyle(.secondary).textSelection(.enabled)
             if !record.domain.isEmpty { LabeledContent("域", value: record.domain) }
             if let settings = try? record.settings() {
                 LabeledContent("显示", value: "\(settings.width) × \(settings.height) · \(settings.colorDepth) 位")
@@ -256,13 +260,15 @@ struct RDPMachineDetail: View {
             }
             Text("RDP 不参与 SSH 监控或 SSH 会话导入导出。Windows 实机兼容性仍待验收。")
                 .foregroundStyle(.secondary)
-            HStack {
+            HStack(spacing: AppleDesign.Spacing.xs) {
                 Button("连接远程桌面", systemImage: "play.fill") { appState.openRDP(record) }.buttonStyle(.borderedProminent)
                 Button("新建 RDP 标签") { appState.openRDP(record, newTab: true) }
             }
             if let error { Text(error).foregroundStyle(.red) }
-            Spacer()
-        }.padding(28)
+                }
+                .macPageContent(metrics: metrics, maximumWidth: 960)
+            }
+        }
             .sheet(isPresented: $editing) { RDPEditorView(record: record) { value, connect, password in if connect { appState.openRDP(value, newTab: true, password: password) } } }
             .confirmationDialog("删除 RDP 机器并关闭其会话？", isPresented: $deleting) {
                 Button("删除并取消传输", role: .destructive) {

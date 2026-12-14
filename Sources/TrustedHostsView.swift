@@ -9,64 +9,36 @@ struct TrustedHostsView: View {
     @State private var hostPendingDeletion: TrustedHostKey?
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: AppleDesign.Spacing.lg) {
-                AppleWorkspaceHeader(
-                    title: "可信主机", subtitle: "核验服务器指纹，管理已建立的信任。",
-                    symbol: "checkmark.shield"
-                ) {
-                    Text("\(DisplayFormat.integer(hosts.count)) 条记录")
-                        .font(.callout).foregroundStyle(.secondary)
-                }
-                if hosts.isEmpty {
-                    ContentUnavailableView {
-                        Label("还没有可信主机", systemImage: "checkmark.shield")
-                    } description: {
-                        Text("首次连接服务器并确认指纹后，记录会显示在这里。")
+        GeometryReader { geometry in
+            let metrics = MacWorkspaceMetrics(size: geometry.size)
+            ScrollView {
+                VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
+                    AppleWorkspaceHeader(
+                        title: "可信主机", subtitle: "核验服务器指纹，管理已建立的信任。",
+                        symbol: "checkmark.shield"
+                    ) {
+                        Text("\(DisplayFormat.integer(hosts.count)) 条记录")
+                            .font(.callout).foregroundStyle(.secondary)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 320)
-                    .applePanel()
-                } else {
-                    AppleUnifiedPanel {
-                        ForEach(Array(hosts.enumerated()), id: \.element.id) { index, host in
-                            HStack(spacing: AppleDesign.Spacing.md) {
-                                Image(systemName: "checkmark.shield")
-                                    .font(.title3).foregroundStyle(.secondary)
-                                    .accessibilityHidden(true)
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text("\(hideIPInformation ? "[IP]" : host.host):\(host.port)")
-                                        .font(.headline.monospaced())
-                                        .lineLimit(1).truncationMode(.middle)
-                                    Text("\(host.algorithm) · \(host.fingerprint)")
-                                        .font(.caption.monospaced())
-                                        .foregroundStyle(.secondary)
-                                        .textSelection(.enabled)
-                                        .lineLimit(1).truncationMode(.middle)
-                                        .help("\(host.algorithm) · \(host.fingerprint)")
-                                }
-                                Spacer()
-                                Button("重新扫描") {
-                                    rescan(host)
-                                }
-                                Menu {
-                                    Button("替换为扫描结果") { replace(host) }
-                                    Divider()
-                                    Button("删除", role: .destructive) { hostPendingDeletion = host }
-                                } label: {
-                                    Image(systemName: "ellipsis.circle")
-                                }
-                                .fixedSize()
-                                .accessibilityLabel("可信主机操作")
+                    if hosts.isEmpty {
+                        ContentUnavailableView {
+                            Label("还没有可信主机", systemImage: "checkmark.shield")
+                        } description: {
+                            Text("首次连接服务器并确认指纹后，记录会显示在这里。")
+                        }
+                        .frame(maxWidth: .infinity, minHeight: metrics.isCompact ? 240 : 320)
+                        .applePanel()
+                    } else {
+                        AppleUnifiedPanel {
+                            ForEach(Array(hosts.enumerated()), id: \.element.id) { index, host in
+                                hostRow(host, metrics: metrics)
+                                if index < hosts.count - 1 { Divider() }
                             }
-                            .padding(AppleDesign.Spacing.md)
-                            if index < hosts.count - 1 { Divider() }
                         }
                     }
                 }
+                .macPageContent(metrics: metrics, maximumWidth: AppleDesign.Layout.readingWidth)
             }
-            .padding(AppleDesign.Spacing.lg)
-            .frame(maxWidth: AppleDesign.Layout.readingWidth)
-            .frame(maxWidth: .infinity)
         }
         .confirmationDialog(
             "删除可信主机？",
@@ -91,6 +63,47 @@ struct TrustedHostsView: View {
         } message: {
             Text(errorMessage ?? "")
         }
+    }
+
+    private func hostRow(_ host: TrustedHostKey, metrics: MacWorkspaceMetrics) -> some View {
+        let layout = metrics.isNarrow
+            ? AnyLayout(VStackLayout(alignment: .leading, spacing: metrics.cardContentSpacing))
+            : AnyLayout(HStackLayout(spacing: AppleDesign.Spacing.md))
+        return layout {
+            HStack(spacing: AppleDesign.Spacing.sm) {
+                Image(systemName: "checkmark.shield")
+                    .font(.title3).foregroundStyle(.secondary)
+                    .frame(width: 30)
+                    .accessibilityHidden(true)
+                VStack(alignment: .leading, spacing: AppleDesign.Spacing.xxs) {
+                    Text("\(hideIPInformation ? "[IP]" : host.host):\(host.port)")
+                        .font(.headline.monospaced())
+                        .lineLimit(1).truncationMode(.middle)
+                    Text("\(host.algorithm) · \(host.fingerprint)")
+                        .font(.caption.monospaced())
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
+                        .lineLimit(1).truncationMode(.middle)
+                        .help("\(host.algorithm) · \(host.fingerprint)")
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            HStack(spacing: AppleDesign.Spacing.sm) {
+                Button("重新扫描") { rescan(host) }
+                Menu {
+                    Button("替换为扫描结果") { replace(host) }
+                    Divider()
+                    Button("删除", role: .destructive) { hostPendingDeletion = host }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .fixedSize()
+                .accessibilityLabel("可信主机操作")
+            }
+            .padding(.leading, metrics.isNarrow ? 30 + AppleDesign.Spacing.sm : 0)
+            .fixedSize(horizontal: true, vertical: false)
+        }
+        .padding(metrics.cardPadding)
     }
 
     private func rescan(_ host: TrustedHostKey) {
