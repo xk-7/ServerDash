@@ -254,4 +254,27 @@ final class MachineDeletionStoreTests: XCTestCase {
         stored = try XCTUnwrap(ModelContext(container).fetch(FetchDescriptor<ServerRecord>()).first)
         XCTAssertNotEqual(ServerEditorBaseline(stored), baseline, "a newer saved address makes the older form stale")
     }
+
+    func testSSHEditorAdvancedSettingsBaselineSeesAnotherFormsSave() throws {
+        let (container, main) = try fixture()
+        let configured = ServerRecord(name: "A", host: "192.0.2.20", username: "fixture")
+        let plain = ServerRecord(name: "B", host: "192.0.2.21", username: "fixture")
+        main.insert(configured); main.insert(plain)
+        var settings = SSHAdvancedSettingsDraft.legacyDefault
+        settings.connectTimeout = 15
+        try SSHAdvancedSettingsRecord.upsert(serverID: configured.id, settings: settings, in: main)
+        try main.save()
+        // What each form captured when it opened.
+        let baseline = SSHAdvancedSettingsRecord.load(serverID: configured.id, in: ModelContext(container))
+        let plainBaseline = SSHAdvancedSettingsRecord.load(serverID: plain.id, in: ModelContext(container))
+        // A second form only raises the TCP timeout and saves.
+        let other = ModelContext(container)
+        settings.connectTimeout = 25
+        try SSHAdvancedSettingsRecord.upsert(serverID: configured.id, settings: settings, in: other)
+        try other.save()
+        XCTAssertNotEqual(SSHAdvancedSettingsRecord.load(serverID: configured.id, in: ModelContext(container)), baseline,
+                          "the older form must not write 15 back")
+        XCTAssertEqual(SSHAdvancedSettingsRecord.load(serverID: plain.id, in: ModelContext(container)), plainBaseline,
+                       "a host without advanced settings is not treated as changed")
+    }
 }

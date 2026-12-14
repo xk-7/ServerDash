@@ -224,6 +224,9 @@ struct ServerEditorView: View {
     @State private var showsRoute = false
     /// The stored host as this form first loaded it; saves compare with it.
     @State private var baseline: ServerEditorBaseline?
+    /// Advanced settings as this form loaded them; every save writes the
+    /// whole set, so a newer value saved elsewhere must not be reverted.
+    @State private var advancedBaseline: SSHAdvancedSettingsDraft?
     @FocusState private var focusedField: ServerEditorFocusField?
 
     init(server: ServerRecord?, onSave: ((ServerRecord) -> Void)? = nil) {
@@ -392,7 +395,10 @@ struct ServerEditorView: View {
         .interactiveDismissDisabled(isValidating)
         .task {
             applySelectedIdentity()
-            if let server { advanced = SSHAdvancedSettingsRecord.load(serverID: server.id, in: modelContext) }
+            if let server, advancedBaseline == nil {
+                advanced = SSHAdvancedSettingsRecord.load(serverID: server.id, in: ModelContext(modelContext.container))
+                advancedBaseline = advanced
+            }
         }
         .alert(
             appState.pendingTrust?.replacing == true ? "主机密钥已变化" : "确认 SSH 主机指纹",
@@ -711,7 +717,10 @@ struct ServerEditorView: View {
             // Another form may have saved this host since this one opened;
             // never write the older draft over it.
             guard let persisted, persisted.persistentModelID == server.persistentModelID,
-                  let baseline, ServerEditorBaseline(persisted) == baseline else {
+                  let baseline, ServerEditorBaseline(persisted) == baseline,
+                  let advancedBaseline,
+                  SSHAdvancedSettingsRecord.load(serverID: serverID, in: ModelContext(modelContext.container)) == advancedBaseline
+            else {
                 throw ServerEditorStaleError()
             }
             record = server
@@ -753,6 +762,7 @@ struct ServerEditorView: View {
             try MachineOrganization.include(names: [record.groupName], tags: record.tags, context: modelContext)
             try modelContext.save()
             baseline = ServerEditorBaseline(record)
+            advancedBaseline = advanced
             // Update only cached configuration and monitoring membership after
             // persistence succeeds. Existing terminal/session controllers keep
             // their current generation and consume this on the next connection.
