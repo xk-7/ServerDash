@@ -58,25 +58,25 @@ enum MachineDeletionCoordination {
     static func sshContentToken(_ server: ServerRecord, rules: [PortForwardRuleRecord],
                                 routes: [ConnectionRouteRecord]) -> String {
         let routeParts = routes.map { "\($0.id.uuidString):\($0.revision.uuidString):\($0.routeJSON)" }.sorted()
-        return ([server.host, String(server.port), server.username, server.authenticationRawValue,
+        return ([server.name, server.host, String(server.port), server.username, server.authenticationRawValue,
                  server.privateKeyPath, server.identityID?.uuidString ?? "-"]
                 + rules.map(\.id.uuidString).sorted() + routeParts).joined(separator: "|")
     }
 
     @MainActor
     static func rdpContentToken(_ record: RDPConnectionRecord) -> String {
-        [record.host, String(record.port), record.username, record.domain,
+        [record.name, record.host, String(record.port), record.username, record.domain,
          record.credentialReference?.uuidString ?? "-"].joined(separator: "|")
     }
 
     @MainActor
     static func vncContentToken(_ record: VNCConnectionRecord) -> String {
-        [record.host, String(record.port)].joined(separator: "|")
+        [record.name, record.host, String(record.port)].joined(separator: "|")
     }
 
     @MainActor
     static func serialContentToken(_ record: SerialConnectionRecord) -> String {
-        [record.devicePath, String(record.baudRate), String(record.dataBits), record.parityRawValue,
+        [record.name, record.devicePath, String(record.baudRate), String(record.dataBits), record.parityRawValue,
          String(record.stopBits), record.flowControlRawValue].joined(separator: "|")
     }
 

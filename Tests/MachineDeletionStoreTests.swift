@@ -207,4 +207,51 @@ final class MachineDeletionStoreTests: XCTestCase {
         XCTAssertNotEqual(rdpTarget.credentialRevisions[.rdp(credential)], vault.revision(of: .rdp(credential)),
                           "a later in-app write is visible to the deletion engine")
     }
+    func testRenamingAnyKindAfterConfirmationMakesItsTargetStale() throws {
+        let (container, main) = try fixture()
+        let server = ServerRecord(name: "A", host: "192.0.2.20", username: "fixture")
+        let rdp = try RDPConnectionRecord(name: "R", host: "192.0.2.21", username: "fixture")
+        let vnc = VNCConnectionRecord(name: "V", host: "192.0.2.22")
+        let serial = SerialConnectionRecord(name: "S", devicePath: "/dev/cu.fixture")
+        main.insert(server); main.insert(rdp); main.insert(vnc); main.insert(serial)
+        try main.save()
+        let targets = [try MachineDeletionTarget.ssh(server, context: main), .rdp(rdp), .vnc(vnc), .serial(serial)]
+        let editor = ModelContext(container)
+        try editor.fetch(FetchDescriptor<ServerRecord>()).first?.name = "A renamed"
+        try editor.fetch(FetchDescriptor<RDPConnectionRecord>()).first?.name = "R renamed"
+        try editor.fetch(FetchDescriptor<VNCConnectionRecord>()).first?.name = "V renamed"
+        try editor.fetch(FetchDescriptor<SerialConnectionRecord>()).first?.name = "S renamed"
+        try editor.save()
+        let store = SwiftDataMachineDeletionStore(container: container)
+        for target in targets { XCTAssertThrowsError(try store.verifyUnchanged([target]), target.name) }
+        XCTAssertThrowsError(try store.commitDeletion(of: targets))
+        XCTAssertEqual(try ModelContext(container).fetch(FetchDescriptor<ServerRecord>()).first?.name, "A renamed")
+    }
+
+    func testUnchangedSingleTargetStillCommits() throws {
+        let (container, main) = try fixture()
+        let vnc = VNCConnectionRecord(name: "V", host: "192.0.2.22")
+        main.insert(vnc)
+        try main.save()
+        let store = SwiftDataMachineDeletionStore(container: container)
+        try store.commitDeletion(of: [.vnc(vnc)])
+        XCTAssertTrue(try ModelContext(container).fetch(FetchDescriptor<VNCConnectionRecord>()).isEmpty)
+    }
+
+    func testSSHEditorBaselineSeesAnotherFormsSaveButNotVerificationStatus() throws {
+        let (container, main) = try fixture()
+        let server = ServerRecord(name: "A", host: "192.0.2.20", username: "fixture")
+        main.insert(server)
+        try main.save()
+        let baseline = ServerEditorBaseline(server)
+        let other = try XCTUnwrap(ModelContext(container).fetch(FetchDescriptor<ServerRecord>()).first)
+        other.verificationStatus = .sshReady
+        try other.modelContext?.save()
+        var stored = try XCTUnwrap(ModelContext(container).fetch(FetchDescriptor<ServerRecord>()).first)
+        XCTAssertEqual(ServerEditorBaseline(stored), baseline, "status updates do not make the form stale")
+        other.host = "192.0.2.99"
+        try other.modelContext?.save()
+        stored = try XCTUnwrap(ModelContext(container).fetch(FetchDescriptor<ServerRecord>()).first)
+        XCTAssertNotEqual(ServerEditorBaseline(stored), baseline, "a newer saved address makes the older form stale")
+    }
 }
