@@ -150,7 +150,7 @@ Export flow:
 - Upload and download files and folders.
 - Create files/folders, rename, move, and recursively delete items.
 - Byte progress, speed, remaining time, cancellation, and retry support.
-- Mac retains the latest failed batch for explicit whole-batch retransmission to its original target, with a fresh conflict check. Some items may already have completed: rename can create copies and skip checks target existence. Retry state is in memory only and clears on cancellation, success, or a new batch; transfers do not resume from a byte offset.
+- Mac retains the latest failed batch for an explicit retry to its original target, with a fresh conflict check. When per-item results are known, only unfinished items are retried; only when the results cannot be determined does it offer to retransmit the whole batch and ask you to check the target, since some items may already have completed (rename can create copies; skip checks target existence). Downloads whose remote source changed, and replacements whose outcome is unknown, are not retried: refresh and choose again. Retry state is in memory only and clears on cancellation, success, or a new batch; transfers do not resume from a byte offset.
 - Conflict handling for overwrite, skip, or automatic rename.
 - Supports Chinese characters, spaces, special-character paths, and per-server default directories.
 - iPhone uses a compact list and iPad an adaptive grid. System file import/export provides local-file access without persisting external security-scoped paths.

@@ -140,7 +140,8 @@ final class MacSFTPTransferRetryTests: XCTestCase {
         XCTAssertEqual(f.controller.failedTransfer?.retryButtonTitle, "重新传输整个批次",
                        "an unverified failure retries the whole batch and says so")
         XCTAssertEqual(f.controller.failedTransfer?.request, .upload(localURLs: f.sources, remoteDirectory: "/original"))
-        XCTAssertTrue(f.controller.errorMessage?.contains("部分项目可能已传输") == true)
+        XCTAssertTrue(f.controller.errorMessage?.contains("未能确认哪些项目已完成，部分项目可能已上传。重试会重新传输整个批次") == true,
+                      "a generic upload failure states the upload scope and the whole-batch retry")
         f.controller.applyDirectoryListing(.init(path: "/different", items: []))
         f.probe.existingNames = [f.sources[0].lastPathComponent]
         f.controller.retryFailedTransfer()

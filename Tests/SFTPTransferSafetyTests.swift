@@ -428,4 +428,92 @@ final class SFTPOverwriteApprovalTests: XCTestCase {
         XCTAssertEqual(refused.completed, 0)
         XCTAssertTrue(refused.failures[0].reason.contains("原文件已保留"))
     }
+
+    func testAReplacementWhoseResultWasLostIsReportedUnknownNotKept() {
+        // The rename ran, then the session ended before its checkpoint: the
+        // remote file may already be the new copy.
+        let staged = entry("B", staged: true)
+        for evidence in [SFTPCheckpoints.Evidence.interrupted, .notReached] {
+            let lost = SFTPUploadPlanner.verifyReplacements([staged], evidence: [evidence, .notReached], finalListing: nil)
+            XCTAssertEqual(lost.completed, 0)
+            XCTAssertTrue(lost.failures[0].reason.contains("结果不明"))
+            XCTAssertFalse(lost.failures[0].reason.contains("原文件已保留"))
+            XCTAssertFalse(lost.failures[0].retryable, "an unknown replacement is never retried blindly")
+        }
+        // Clean rename but no readable listing afterwards: also unknown.
+        let unread = SFTPUploadPlanner.verifyReplacements([staged], evidence: [.clean, .clean], finalListing: nil)
+        XCTAssertTrue(unread.failures[0].reason.contains("结果不明"))
+        XCTAssertFalse(unread.failures[0].retryable)
+        // A process-level failure after the second session started.
+        let thrown = SFTPUploadPlanner.replacementUnknown(staged, detail: "连接已断开")
+        XCTAssertTrue(thrown.reason.contains("结果不明（连接已断开）"))
+        XCTAssertFalse(thrown.reason.contains("原文件已保留"))
+        XCTAssertFalse(thrown.retryable)
+    }
+
+    private func plain(_ index: Int, _ name: String) -> SFTPUploadPlanner.Entry {
+        .init(sourceIndex: index, localURL: URL(fileURLWithPath: "/tmp/fixture/\(name)"), remoteName: name,
+              isDirectory: false, localSize: 8)
+    }
+
+    /// Listing after group 1 of n000...n249, B: another writer created B
+    /// (24 bytes) while group 1 was running.
+    private func listingAfterGroupOne(withB: Bool) -> [String: SFTPRemoteEntry] {
+        var listing: [String: SFTPRemoteEntry] = [:]
+        for i in 0..<250 { listing[String(format: "n%03d", i)] = .init(kind: .file, size: 8, modified: "x") }
+        if withB { listing["B"] = .init(kind: .file, size: 24, modified: "y") }
+        return listing
+    }
+
+    func testALaterGroupNeverOverwritesANameCreatedDuringAnEarlierGroup() {
+        let groupTwo = [plain(250, "B")]
+        let listing = listingAfterGroupOne(withB: true)
+        let refused = SFTPUploadPlanner.revalidate(groupTwo, listing: listing, approvedOriginals: [:],
+                                                   onNewConflict: .refuse, reserved: [])
+        XCTAssertTrue(refused.ready.isEmpty, "B must not be written")
+        XCTAssertEqual(refused.failures.map(\.name), ["B"])
+        XCTAssertTrue(refused.failures[0].retryable, "a retry asks again with a fresh conflict check")
+        let skipped = SFTPUploadPlanner.revalidate(groupTwo, listing: listing, approvedOriginals: [:],
+                                                   onNewConflict: .skip, reserved: [])
+        XCTAssertTrue(skipped.ready.isEmpty)
+        XCTAssertEqual(skipped.skipped, 1)
+        XCTAssertTrue(skipped.failures.isEmpty)
+        let renamed = SFTPUploadPlanner.revalidate(groupTwo + [plain(251, "B 2")], listing: listing,
+                                                   approvedOriginals: [:], onNewConflict: .rename, reserved: ["B 3"])
+        XCTAssertEqual(renamed.ready.map(\.remoteName), ["B 4", "B 2"],
+                       "the new name avoids the listing, this group and later groups")
+        XCTAssertEqual(renamed.ready.map(\.sourceIndex), [250, 251])
+    }
+
+    func testALaterGroupProceedsWhenNothingAppeared() {
+        let check = SFTPUploadPlanner.revalidate([plain(250, "B")], listing: listingAfterGroupOne(withB: false),
+                                                 approvedOriginals: [:], onNewConflict: .refuse, reserved: [])
+        XCTAssertEqual(check.ready, [plain(250, "B")])
+        XCTAssertTrue(check.failures.isEmpty)
+    }
+
+    func testALaterGroupReplacesOnlyTheStillApprovedOriginal() {
+        let staged = entry("B", staged: true)
+        let approved = SFTPRemoteEntry(kind: .file, size: 8, modified: "Oct 7 12:00")
+        let same = SFTPUploadPlanner.revalidate([staged], listing: ["B": approved],
+                                                approvedOriginals: ["B": approved], onNewConflict: .refuse, reserved: [])
+        XCTAssertEqual(same.ready, [staged])
+        for listing: [String: SFTPRemoteEntry] in [
+            ["B": .init(kind: .file, size: 24, modified: "Oct 7 12:04")],
+            ["B": .init(kind: .directory, size: 8, modified: "Oct 7 12:00")],
+            [:],
+        ] {
+            let changed = SFTPUploadPlanner.revalidate([staged], listing: listing,
+                                                       approvedOriginals: ["B": approved], onNewConflict: .refuse, reserved: [])
+            XCTAssertTrue(changed.ready.isEmpty)
+            XCTAssertTrue(changed.failures[0].reason.contains("原文件已保留"))
+        }
+    }
+
+    func testAnUnverifiableDirectoryStopsLaterGroupsWithoutWriting() {
+        let check = SFTPUploadPlanner.revalidate([plain(250, "B"), plain(251, "C")], listing: nil,
+                                                 approvedOriginals: [:], onNewConflict: .rename, reserved: [])
+        XCTAssertTrue(check.ready.isEmpty)
+        XCTAssertEqual(check.failures.map(\.sourceIndex), [250, 251])
+    }
 }

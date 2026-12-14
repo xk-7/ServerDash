@@ -320,7 +320,28 @@ enum SFTPService {
         let chunks = stride(from: 0, to: entries.count, by: transferSessionLimit).map {
             Array(entries[$0..<min($0 + transferSessionLimit, entries.count)])
         }
-        for (chunkIndex, chunk) in chunks.enumerated() {
+        // Later sessions are re-planned against the latest verified listing:
+        // a name another writer created meanwhile is never written over.
+        var latestListing: [String: SFTPRemoteEntry]?
+        let onNewConflict: SFTPUploadPlanner.NewConflict = policy == .skip ? .skip : policy == .rename ? .rename : .refuse
+        for (chunkIndex, planned) in chunks.enumerated() {
+            var chunk = planned
+            if chunkIndex > 0 {
+                let later = Set(chunks.dropFirst(chunkIndex + 1).joined().map(\.remoteName))
+                let check = SFTPUploadPlanner.revalidate(planned, listing: latestListing,
+                    approvedOriginals: approvedOriginals, onNewConflict: onNewConflict, reserved: later)
+                skippedCount += check.skipped
+                failures += check.failures
+                chunk = check.ready
+                if latestListing == nil {
+                    // Unverifiable state: stop instead of writing blindly.
+                    failures += chunks[(chunkIndex + 1)...].joined().map {
+                        .init(sourceIndex: $0.sourceIndex, name: $0.remoteName, reason: "未能确认目标目录的当前状态，此项未上传")
+                    }
+                    break
+                }
+                if chunk.isEmpty { continue }
+            }
             do {
                 let outcome = try await uploadSession(chunk, to: remoteDirectory, config: config,
                     approvedOriginals: approvedOriginals, totalBytes: totalBytes,
@@ -328,6 +349,7 @@ enum SFTPService {
                     onProgress: onProgress)
                 completed += outcome.completed
                 failures += outcome.failures
+                latestListing = outcome.listing
             } catch {
                 // Nothing verified yet: the whole batch failed as before.
                 if chunkIndex == 0 || isCancellation(error) { throw error }
@@ -360,7 +382,7 @@ enum SFTPService {
         _ entries: [SFTPUploadPlanner.Entry], to remoteDirectory: String, config: ServerConnectionConfig,
         approvedOriginals: [String: SFTPRemoteEntry], totalBytes: Int64, message: String,
         onProgress: (@Sendable (SFTPProgress) -> Void)?
-    ) async throws -> (completed: Int, failures: [SFTPPartialTransferError.Failure]) {
+    ) async throws -> (completed: Int, failures: [SFTPPartialTransferError.Failure], listing: [String: SFTPRemoteEntry]?) {
         let checkpoints = SFTPCheckpoints()
         let commands = checkpoints.bracket(entries.map { entry in
             "\(entry.isDirectory ? "put -pR" : "put -p") \(quote(entry.localURL.path)) \(quote(RemotePath.child(entry.uploadedName, of: remoteDirectory)))"
@@ -372,10 +394,10 @@ enum SFTPService {
             message: message,
             onProgress: onProgress
         )
+        var latest = finalListing(result, checkpoints: checkpoints, itemCount: entries.count, directory: remoteDirectory)
         let outcome = SFTPUploadPlanner.verify(
             entries, evidence: checkpoints.evidence(stderr: result.error, itemCount: entries.count),
-            finalListing: finalListing(result, checkpoints: checkpoints, itemCount: entries.count, directory: remoteDirectory),
-            approvedOriginals: approvedOriginals)
+            finalListing: latest, approvedOriginals: approvedOriginals)
         var completed = outcome.completed
         var failures = outcome.failures
         // Staged copies that failed verification are removed; the original
@@ -401,16 +423,19 @@ enum SFTPService {
                     finalListing: listing)
                 completed += swap.completed
                 failures += swap.failures
+                latest = listing
             } catch is CancellationError {
                 throw SFTPError.cancelled
             } catch {
+                // The rename may already have happened before the result was
+                // lost; the state is unknown and must be checked, not assumed.
                 failures += outcome.staged.map {
-                    .init(sourceIndex: $0.sourceIndex, name: $0.remoteName,
-                          reason: "替换步骤未能执行（\(error.localizedDescription)），原文件已保留；临时副本 \($0.uploadedName) 可能残留")
+                    SFTPUploadPlanner.replacementUnknown($0, detail: error.localizedDescription)
                 }
+                latest = nil
             }
         }
-        return (completed, failures)
+        return (completed, failures, latest)
     }
 
     /// The closing listing of an upload session, keyed by name. It counts
