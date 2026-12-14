@@ -188,7 +188,10 @@ final class MachineDeletionStoreTests: XCTestCase {
     }
 
     func testTargetsCaptureInAppCredentialRevisionsWithoutReadingTheKeychain() throws {
-        let (_, main) = try fixture()
+        // A ModelContext does not retain its ModelContainer; keep the
+        // in-memory container alive until the test ends.
+        let (container, main) = try fixture()
+        defer { withExtendedLifetime(container) {} }
         let server = ServerRecord(name: "A", host: "192.0.2.20", username: "fixture")
         let rdp = try RDPConnectionRecord(name: "R", host: "192.0.2.21", username: "fixture")
         let credential = UUID()
