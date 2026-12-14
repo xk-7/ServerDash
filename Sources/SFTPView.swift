@@ -1886,7 +1886,8 @@ final class MacSFTPController: ObservableObject {
                     // Items whose source changed since listing cannot succeed by
                     // retrying the old request; they must be reselected.
                     let retryable = partial.failures.filter(\.retryable)
-                    let reselect = partial.failures.count - retryable.count
+                    let unknown = partial.failures.filter { !$0.retryable && $0.resultUnknown }.count
+                    let reselect = partial.failures.count - retryable.count - unknown
                     var remaining = attempt
                     remaining.request = attempt.request.subset(retryable.map(\.sourceIndex))
                     remaining.promptedConflicts = nil
@@ -1899,6 +1900,9 @@ final class MacSFTPController: ObservableObject {
                     }
                     if reselect > 0 {
                         advice += "\(reselect) 项的远端文件已变化，重试旧请求无效，请刷新目录后重新选择。"
+                    }
+                    if unknown > 0 {
+                        advice += "\(unknown) 项的结果不明，远端可能已改变也可能未变，不提供重试；请刷新目录检查后再决定。"
                     }
                     errorMessage = "\(partial.localizedDescription)\n\n\(advice)"
                     statusMessage = "\(attempt.request.title)完成 \(partial.completedCount) 项，\(partial.failures.count) 项未完成"

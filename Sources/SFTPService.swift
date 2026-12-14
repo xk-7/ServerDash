@@ -384,9 +384,10 @@ enum SFTPService {
         onProgress: (@Sendable (SFTPProgress) -> Void)?
     ) async throws -> (completed: Int, failures: [SFTPPartialTransferError.Failure], listing: [String: SFTPRemoteEntry]?) {
         let checkpoints = SFTPCheckpoints()
+        let review = SFTPDirectoryReview(directory: remoteDirectory)
         let commands = checkpoints.bracket(entries.map { entry in
             "\(entry.isDirectory ? "put -pR" : "put -p") \(quote(entry.localURL.path)) \(quote(RemotePath.child(entry.uploadedName, of: remoteDirectory)))"
-        }) + ["cd \(quote(remoteDirectory))", "pwd", "ls -la"]
+        }) + review.commands
         let result = try await runTransfer(
             config: config,
             commands: commands,
@@ -394,7 +395,7 @@ enum SFTPService {
             message: message,
             onProgress: onProgress
         )
-        var latest = finalListing(result, checkpoints: checkpoints, itemCount: entries.count, directory: remoteDirectory)
+        var latest = finalListing(result, review: review)
         let outcome = SFTPUploadPlanner.verify(
             entries, evidence: checkpoints.evidence(stderr: result.error, itemCount: entries.count),
             finalListing: latest, approvedOriginals: approvedOriginals)
@@ -407,17 +408,19 @@ enum SFTPService {
         }
         if !outcome.staged.isEmpty || !abandoned.isEmpty {
             let second = SFTPCheckpoints()
+            let secondReview = SFTPDirectoryReview(directory: remoteDirectory)
+            // Cleanup `rm` lines (including the expected "no such file" after a
+            // successful rename) sit before the review's own checkpoints and
+            // never decide whether the directory listing can be trusted.
             let commands = SFTPUploadPlanner.replacementCommands(outcome.staged, directory: remoteDirectory,
                                                                  checkpoints: second, child: RemotePath.child)
                 + abandoned.map { "rm \(quote(RemotePath.child($0.uploadedName, of: remoteDirectory)))" }
-                + ["cd \(quote(remoteDirectory))", "pwd", "ls -la"]
+                + secondReview.commands
             do {
                 let replaced = try await runTransfer(config: config, commands: commands, totalBytes: 0,
                                                      message: "正在替换已有文件", onProgress: onProgress)
                 let itemCount = outcome.staged.count * 2
-                // Cleanup `rm` lines follow the closing checkpoint and are not judged.
-                let listing = finalListing(replaced, checkpoints: second, itemCount: itemCount,
-                                           directory: remoteDirectory, ignoringTrailingErrors: true)
+                let listing = finalListing(replaced, review: secondReview)
                 let swap = SFTPUploadPlanner.verifyReplacements(
                     outcome.staged, evidence: second.evidence(stderr: replaced.error, itemCount: itemCount),
                     finalListing: listing)
@@ -438,16 +441,15 @@ enum SFTPService {
         return (completed, failures, latest)
     }
 
-    /// The closing listing of an upload session, keyed by name. It counts
-    /// only if the session reached it cleanly and it lists the pinned
-    /// directory itself.
-    private static func finalListing(_ result: ProcessRunResult, checkpoints: SFTPCheckpoints, itemCount: Int,
-                                     directory: String, ignoringTrailingErrors: Bool = false) -> [String: SFTPRemoteEntry]? {
-        guard let trailing = checkpoints.trailing(stderr: result.error, itemCount: itemCount),
-              ignoringTrailingErrors || trailing.isEmpty,
-              (try? SFTPCommandOutput.requireWorkingDirectory(in: result.output)) != nil else { return nil }
-        let listing = SFTPListingParser.parse(result.output, fallbackPath: "")
-        guard SFTPTransferTargetPin.normalized(listing.path) == SFTPTransferTargetPin.normalized(directory) else { return nil }
+    /// The closing listing of an upload session, keyed by name, or nil when
+    /// it cannot be trusted (see `SFTPDirectoryReview`) or does not list the
+    /// pinned directory itself. Nil is never an empty directory.
+    static func finalListing(_ result: ProcessRunResult, review: SFTPDirectoryReview) -> [String: SFTPRemoteEntry]? {
+        guard let output = review.confirmedOutput(stdout: result.output, stderr: result.error) else { return nil }
+        let listing = SFTPListingParser.parse(output, fallbackPath: "")
+        guard SFTPTransferTargetPin.normalized(listing.path) == SFTPTransferTargetPin.normalized(review.directory) else {
+            return nil
+        }
         return Dictionary(listing.items.map { item in
             (item.name, SFTPRemoteEntry(kind: item.kind == .file ? .file : item.kind == .directory ? .directory : .other,
                                         size: item.size, modified: item.modifiedText))

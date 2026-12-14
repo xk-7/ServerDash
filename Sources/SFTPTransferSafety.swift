@@ -128,6 +128,9 @@ struct SFTPPartialTransferError: LocalizedError, Equatable, Sendable {
         /// False when retrying the same request cannot succeed (the source
         /// changed since it was listed); the user must reselect it.
         var retryable = true
+        /// The remote state after this item could not be confirmed (it may or
+        /// may not have changed); the user must check before deciding.
+        var resultUnknown = false
     }
 
     let completedCount: Int
@@ -234,6 +237,46 @@ struct SFTPCheckpoints: Sendable {
         case .interrupted: "会话在传输此项时中断，无法确认结果"
         case .notReached: "会话提前结束，此项未开始"
         }
+    }
+}
+
+/// The closing directory check of an sftp session (`cd`, `pwd`, `ls -la`),
+/// bracketed by its own checkpoints so it is judged apart from any cleanup
+/// commands before it. A listing counts only when all three commands
+/// produced no diagnostics, the closing checkpoint proves `ls` finished,
+/// and every line after `pwd` is a command echo or a listing row. A failed
+/// or incomplete listing is never read as an empty directory.
+struct SFTPDirectoryReview: Sendable {
+    let checkpoints: SFTPCheckpoints
+    let directory: String
+
+    init(directory: String, id: UUID = UUID()) {
+        self.directory = directory
+        checkpoints = SFTPCheckpoints(id: id)
+    }
+
+    var commands: [String] {
+        checkpoints.bracket(["cd \(SFTPCommandText.quote(directory))", "pwd", "ls -la"])
+    }
+
+    /// The stdout from the `pwd` answer on, or nil when the check cannot be trusted.
+    func confirmedOutput(stdout: String, stderr: String) -> String? {
+        guard checkpoints.evidence(stderr: stderr, itemCount: 3).allSatisfy({ $0 == .clean }) else { return nil }
+        let lines = stdout.split(whereSeparator: \.isNewline).map(String.init)
+        guard let answer = lines.lastIndex(where: { $0.hasPrefix(SFTPCommandOutput.workingDirectoryMarker) }) else {
+            return nil
+        }
+        let rest = lines[(answer + 1)...].filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        guard rest.allSatisfy({ $0.hasPrefix("sftp>") || Self.isEntryRow($0) }) else { return nil }
+        return lines[answer...].joined(separator: "\n")
+    }
+
+    /// `ls -l` row: permissions, links, owner, group, size, three date fields, name.
+    static func isEntryRow(_ line: String) -> Bool {
+        let fields = line.split(maxSplits: 8, omittingEmptySubsequences: true, whereSeparator: \.isWhitespace)
+        guard fields.count == 9, fields[0].count >= 10, let type = fields[0].first,
+              "-dlbcps".contains(type), Int64(fields[4]) != nil else { return false }
+        return true
     }
 }
 
@@ -634,6 +677,7 @@ enum SFTPUploadPlanner {
             sourceIndex: entry.sourceIndex, name: entry.remoteName,
             reason: "替换结果不明\(detail.map { "（\($0)）" } ?? "")：远端可能已是新文件，也可能仍是原文件，临时副本 \(entry.uploadedName) 可能残留。请刷新目录检查后再决定，未自动重试")
         failure.retryable = false
+        failure.resultUnknown = true
         return failure
     }
 

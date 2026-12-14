@@ -517,3 +517,117 @@ final class SFTPOverwriteApprovalTests: XCTestCase {
         XCTAssertEqual(check.failures.map(\.sourceIndex), [250, 251])
     }
 }
+
+/// The closing `cd`/`pwd`/`ls -la` check is judged apart from cleanup, and a
+/// failed or incomplete listing is never an empty directory.
+final class SFTPDirectoryReviewTests: XCTestCase {
+    private let review = SFTPDirectoryReview(directory: "/base")
+    private let replace = SFTPCheckpoints()
+
+    private func mark(_ checkpoints: SFTPCheckpoints, _ index: Int) -> String {
+        "Couldn't change local directory to \"/.\(checkpoints.token)-\(index)\": No such file or directory"
+    }
+
+    /// Replacement session for one staged file: rename, then the rm that
+    /// finds nothing after a successful rename, then the review.
+    private func stderr(review reviewLines: [String]) -> String {
+        ([mark(replace, 0), mark(replace, 1),
+          "Couldn't delete file: No such file or directory", mark(replace, 2)] + reviewLines)
+            .joined(separator: "\n")
+    }
+
+    private var cleanReview: [String] { (0...3).map { mark(review.checkpoints, $0) } }
+
+    /// stdout in either output mode: interactive sftp echoes `sftp>` lines on
+    /// stdout even with -q.
+    private func stdout(echo: Bool, rows: [String]) -> String {
+        var lines: [String] = []
+        if echo { lines += ["sftp> rename \"/base/.s\" \"/base/n001\"", "sftp> rm \"/base/.s\"", "sftp> cd \"/base\"", "sftp> pwd"] }
+        lines.append("Remote working directory: /base")
+        if echo { lines.append("sftp> ls -la") }
+        lines += rows
+        if echo { lines += ["sftp> lcd \"/.x-3\"", "sftp> bye"] }
+        return lines.joined(separator: "\n")
+    }
+
+    private let rows = [
+        "drwxr-xr-x    ? u        g             352 Oct  7 12:05 .",
+        "drwxr-xr-x    ? u        g              96 Oct  7 12:00 ..",
+        "-rw-r--r--    ? u        g               8 Oct  7 12:05 n001",
+        "-rw-r--r--    ? u        g              24 Oct  7 12:04 B",
+    ]
+
+    func testCommandsBracketCdPwdAndListOnTheirOwn() {
+        XCTAssertEqual(review.commands.filter { !$0.hasPrefix("lcd ") }, ["cd \"/base\"", "pwd", "ls -la"])
+        XCTAssertEqual(review.commands.count, 7)
+    }
+
+    func testNormalListingAfterExpectedCleanupErrorIsTrusted() {
+        // Case 96: the rm after a successful rename reports "no such file"; the listing still counts.
+        for echo in [true, false] {
+            let output = review.confirmedOutput(stdout: stdout(echo: echo, rows: rows), stderr: stderr(review: cleanReview))
+            XCTAssertNotNil(output, "echo=\(echo)")
+            XCTAssertTrue(output?.contains("24 Oct  7 12:04 B") == true)
+        }
+    }
+
+    func testAFailedReaddirIsNotAnEmptyDirectory() {
+        // Case 97: the final `ls` hit `remote readdir("/base"): Failure`, sftp exited 0, stdout had no rows.
+        let marks = cleanReview
+        for echo in [true, false] {
+            let failed = stderr(review: [marks[0], marks[1], marks[2], "remote readdir(\"/base\"): Failure", marks[3]])
+            XCTAssertNil(review.confirmedOutput(stdout: stdout(echo: echo, rows: []), stderr: failed), "echo=\(echo)")
+        }
+    }
+
+    func testCdOrPwdErrorsAreNotTrusted() {
+        let marks = cleanReview
+        let cd = stderr(review: [marks[0], "Can't change directory: \"/base\": No such file or directory", marks[1], marks[2], marks[3]])
+        XCTAssertNil(review.confirmedOutput(stdout: stdout(echo: false, rows: rows), stderr: cd))
+        let pwd = stderr(review: [marks[0], marks[1], "Connection closed", marks[2], marks[3]])
+        XCTAssertNil(review.confirmedOutput(stdout: stdout(echo: false, rows: rows), stderr: pwd))
+        // No pwd answer at all.
+        XCTAssertNil(review.confirmedOutput(stdout: rows.joined(separator: "\n"), stderr: stderr(review: cleanReview)))
+    }
+
+    func testASessionEndingDuringTheListingIsNotTrusted() {
+        let marks = cleanReview
+        for echo in [true, false] {
+            let cut = stderr(review: Array(marks[0...2]))
+            XCTAssertNil(review.confirmedOutput(stdout: stdout(echo: echo, rows: Array(rows[0...1])), stderr: cut), "echo=\(echo)")
+        }
+    }
+
+    func testAnUnparsableLineAfterPwdIsNotTrusted() {
+        for echo in [true, false] {
+            let truncated = Array(rows[0...2]) + ["-rw-r--r--    ? u        g"]
+            XCTAssertNil(review.confirmedOutput(stdout: stdout(echo: echo, rows: truncated), stderr: stderr(review: cleanReview)))
+            let stray = Array(rows[0...2]) + ["Couldn't stat remote file: Failure"]
+            XCTAssertNil(review.confirmedOutput(stdout: stdout(echo: echo, rows: stray), stderr: stderr(review: cleanReview)))
+        }
+    }
+
+    func testAnEmptyDirectoryThatListedCleanlyIsTrusted() {
+        for echo in [true, false] {
+            XCTAssertNotNil(review.confirmedOutput(stdout: stdout(echo: echo, rows: Array(rows[0...1])),
+                                                   stderr: stderr(review: cleanReview)))
+        }
+    }
+
+    func testAnotherReviewsCheckpointsDoNotCount() {
+        let other = SFTPDirectoryReview(directory: "/base")
+        let foreign = stderr(review: (0...3).map { mark(other.checkpoints, $0) })
+        XCTAssertNil(review.confirmedOutput(stdout: stdout(echo: false, rows: rows), stderr: foreign))
+    }
+
+    func testUnknownReplacementIsMarkedForTheControllerWording() {
+        let entry = SFTPUploadPlanner.Entry(sourceIndex: 1, localURL: URL(fileURLWithPath: "/tmp/fixture/n001"), remoteName: "n001",
+                                            isDirectory: false, localSize: 8, stagingName: ".s")
+        let lost = SFTPUploadPlanner.verifyReplacements([entry], evidence: [.clean, .failed("Couldn't delete file")], finalListing: nil)
+        XCTAssertTrue(lost.failures[0].resultUnknown)
+        XCTAssertFalse(lost.failures[0].retryable)
+        let refused = SFTPUploadPlanner.verifyReplacements([entry], evidence: [.failed("Couldn't rename file: Failure"), .clean],
+                                                           finalListing: ["n001": .init(kind: .file, size: 20, modified: "x")])
+        XCTAssertFalse(refused.failures[0].resultUnknown, "a refused rename kept the original; that is known")
+    }
+}

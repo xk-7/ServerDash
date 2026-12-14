@@ -820,6 +820,24 @@ final class MacSFTPTransferRetryTests: XCTestCase {
         XCTAssertTrue(f.controller.errorMessage?.contains("重新选择") == true)
     }
 
+    func testUnknownReplacementIsNotDescribedAsAChangedRemoteFile() async throws {
+        // Cases 83/95: the rename result was lost; the remote may or may not have changed.
+        let f = try fixture()
+        defer { f.controller.close() }
+        let staged = SFTPUploadPlanner.Entry(sourceIndex: 1, localURL: f.sources[1], remoteName: f.sources[1].lastPathComponent,
+                                             isDirectory: false, localSize: 8, stagingName: ".serverdash-upload-fixture-1")
+        f.probe.partialNext = SFTPPartialTransferError(completedCount: 1, skippedCount: 0, failures: [
+            SFTPUploadPlanner.replacementUnknown(staged, detail: "connection lost")
+        ])
+        f.controller.upload(f.sources, policy: .overwrite)
+        await settle(f.controller)
+        XCTAssertNil(f.controller.failedTransfer, "an unknown replacement is not retried blindly")
+        XCTAssertTrue(f.controller.errorMessage?.contains("1 项的结果不明") == true)
+        XCTAssertFalse(f.controller.errorMessage?.contains("远端文件已变化") == true)
+        XCTAssertFalse(f.controller.errorMessage?.contains("原文件已保留") == true)
+        XCTAssertTrue(f.controller.errorMessage?.contains("请刷新目录检查后再决定") == true)
+    }
+
     func testRouteChangeIsPartOfTheTransferEndpoint() {
         var config = ServerRecord(name: "fixture", host: "fixture.invalid", username: "fixture").connectionConfig
         config.route = .direct
