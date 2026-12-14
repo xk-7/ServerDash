@@ -15,6 +15,8 @@ private final class TransferRetryProbe {
     var failListNext = false
     /// Remote names listed as directories.
     var directoryNames: Set<String> = []
+    /// Listed size per remote file name (default 4).
+    var sizes: [String: Int64] = [:]
     var partiallyWritten: [String] = []
     var onList: (() -> Void)?
     /// Runs where production waits for host trust, just before writing.
@@ -28,7 +30,7 @@ private final class TransferRetryProbe {
     var progress: (@Sendable (SFTPProgress) -> Void)?
 
     func item(_ name: String, directory: String = "/original") -> RemoteFileItem {
-        .init(path: RemotePath.child(name, of: directory), name: name, kind: .file, size: 4,
+        .init(path: RemotePath.child(name, of: directory), name: name, kind: .file, size: sizes[name] ?? 4,
               permissions: "-rw-------", owner: "fixture", group: "fixture", modifiedText: "Oct 7 12:00")
     }
 
@@ -762,6 +764,59 @@ final class MacSFTPTransferRetryTests: XCTestCase {
         let renamed = try SFTPService.downloadPlan(
             requests: [SFTPDownloadRequest(item: remoteTree, destination: folder)], policy: .rename)
         XCTAssertEqual(renamed.requests.first?.destination.lastPathComponent, "tree 2")
+    }
+
+    func testDownloadOverwriteConsentDoesNotCoverAFileReplacedDuringTheTrustWait() async throws {
+        let f = try fixture()
+        defer { f.controller.close() }
+        let destination = f.root.appendingPathComponent("B")
+        try Data("original".utf8).write(to: destination)
+        let requests = [SFTPDownloadRequest(item: f.probe.item("B"), destination: destination)]
+        f.controller.enqueueDownloads(requests)
+        await settle(f.controller)
+        XCTAssertTrue(f.controller.showingConflict)
+        // While trust is pending, another window replaces B with a new file.
+        f.probe.onAuthorize = {
+            try FileManager.default.removeItem(at: destination)
+            try Data("newer file".utf8).write(to: destination)
+        }
+        f.controller.resolveConflict(.overwrite)
+        await settle(f.controller)
+        XCTAssertTrue(f.probe.executions.isEmpty, "consent covered the original B only")
+        XCTAssertTrue(f.controller.showingConflict)
+        XCTAssertEqual(try String(contentsOf: destination, encoding: .utf8), "newer file")
+    }
+
+    func testUploadOverwriteConsentDoesNotCoverARemoteFileChangedAfterConfirmation() async throws {
+        let f = try fixture()
+        defer { f.controller.close() }
+        let name = f.sources[0].lastPathComponent
+        f.probe.existingNames = [name]
+        f.controller.enqueueUploads(f.sources)
+        await settle(f.controller)
+        XCTAssertTrue(f.controller.showingConflict)
+        f.probe.sizes[name] = 20 // replaced remotely: 4 -> 20 bytes
+        f.controller.resolveConflict(.overwrite)
+        await settle(f.controller)
+        XCTAssertTrue(f.probe.executions.isEmpty)
+        XCTAssertTrue(f.controller.showingConflict)
+        XCTAssertTrue(f.controller.statusMessage.contains("已被修改或替换"))
+        f.controller.resolveConflict(.overwrite) // consent to the object now shown
+        await settle(f.controller)
+        XCTAssertEqual(f.probe.executions.count, 1)
+    }
+
+    func testChangedRemoteSourceIsNotOfferedAsAnEndlessRetry() async throws {
+        let f = try fixture()
+        defer { f.controller.close() }
+        var failure = SFTPPartialTransferError.Failure(sourceIndex: 0, name: "B", reason: "远端文件已变化")
+        failure.retryable = false
+        f.probe.partialNext = SFTPPartialTransferError(completedCount: 0, skippedCount: 0, failures: [failure])
+        let requests = [SFTPDownloadRequest(item: f.probe.item("B"), destination: f.root.appendingPathComponent("B"))]
+        f.controller.download(requests, policy: .rename)
+        await settle(f.controller)
+        XCTAssertNil(f.controller.failedTransfer, "retrying the old size cannot succeed")
+        XCTAssertTrue(f.controller.errorMessage?.contains("重新选择") == true)
     }
 
     func testRouteChangeIsPartOfTheTransferEndpoint() {

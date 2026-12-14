@@ -272,6 +272,7 @@ enum SFTPService {
         policy: SFTPConflictPolicy,
         existingNames: Set<String>,
         existingKinds: [String: SFTPRemoteEntryKind] = [:],
+        approvedOriginals: [String: SFTPRemoteEntry] = [:],
         onProgress: (@Sendable (SFTPProgress) -> Void)? = nil
     ) async throws -> SFTPTransferSummary {
         try validatePath(remoteDirectory)
@@ -287,8 +288,10 @@ enum SFTPService {
         var totalBytes: Int64 = 0
         var skippedCount = 0
         var reservedNames = existingNames
+        let batchID = UUID()
         for (index, url) in localURLs.enumerated() {
             var name = url.lastPathComponent
+            let replacesExisting = policy == .overwrite && existingNames.contains(name)
             if reservedNames.contains(name) {
                 switch policy {
                 case .skip:
@@ -303,42 +306,127 @@ enum SFTPService {
             reservedNames.insert(name)
             let size = LocalTransferMeasure.size(of: url)
             totalBytes += size
+            // An existing file is never written in place: upload beside it,
+            // verify, then replace it atomically in a second step.
             entries.append(.init(sourceIndex: index, localURL: url, remoteName: name,
-                                 isDirectory: isDirectory(url), localSize: size))
+                                 isDirectory: isDirectory(url), localSize: size,
+                                 stagingName: replacesExisting ? SFTPUploadPlanner.stagingName(for: index, batch: batchID) : nil))
         }
         guard !entries.isEmpty else { return .init(completedCount: 0, skippedCount: skippedCount) }
+        // Bounded sessions keep checkpoint output well under the process
+        // controller's stderr limit; each session is verified on its own.
+        var completed = 0
+        var failures: [SFTPPartialTransferError.Failure] = []
+        let chunks = stride(from: 0, to: entries.count, by: transferSessionLimit).map {
+            Array(entries[$0..<min($0 + transferSessionLimit, entries.count)])
+        }
+        for (chunkIndex, chunk) in chunks.enumerated() {
+            do {
+                let outcome = try await uploadSession(chunk, to: remoteDirectory, config: config,
+                    approvedOriginals: approvedOriginals, totalBytes: totalBytes,
+                    message: localURLs.count == 1 ? "正在上传 \(localURLs[0].lastPathComponent)" : "正在上传 \(localURLs.count) 个项目",
+                    onProgress: onProgress)
+                completed += outcome.completed
+                failures += outcome.failures
+            } catch {
+                // Nothing verified yet: the whole batch failed as before.
+                if chunkIndex == 0 || isCancellation(error) { throw error }
+                failures += chunks[chunkIndex...].joined().map {
+                    .init(sourceIndex: $0.sourceIndex, name: $0.remoteName,
+                          reason: "会话失败（\(error.localizedDescription)），未能确认结果")
+                }
+                break
+            }
+        }
+        guard failures.isEmpty else {
+            throw SFTPPartialTransferError(completedCount: completed, skippedCount: skippedCount,
+                                           failures: failures.sorted { $0.sourceIndex < $1.sourceIndex })
+        }
+        return .init(completedCount: completed, skippedCount: skippedCount)
+    }
+
+    /// Items per sftp session. Each item adds a checkpoint line (about 120
+    /// bytes) to stderr, which the process controller caps at 128,000 bytes.
+    static let transferSessionLimit = 250
+
+    private static func isCancellation(_ error: Error) -> Bool {
+        if error is CancellationError { return true }
+        if case .cancelled? = error as? SFTPError { return true }
+        return (error as? ConnectionError) == .cancelled
+    }
+
+    /// One bounded upload session plus, for replaced files, its rename step.
+    private static func uploadSession(
+        _ entries: [SFTPUploadPlanner.Entry], to remoteDirectory: String, config: ServerConnectionConfig,
+        approvedOriginals: [String: SFTPRemoteEntry], totalBytes: Int64, message: String,
+        onProgress: (@Sendable (SFTPProgress) -> Void)?
+    ) async throws -> (completed: Int, failures: [SFTPPartialTransferError.Failure]) {
         let checkpoints = SFTPCheckpoints()
         let commands = checkpoints.bracket(entries.map { entry in
-            "\(entry.isDirectory ? "put -pR" : "put -p") \(quote(entry.localURL.path)) \(quote(RemotePath.child(entry.remoteName, of: remoteDirectory)))"
+            "\(entry.isDirectory ? "put -pR" : "put -p") \(quote(entry.localURL.path)) \(quote(RemotePath.child(entry.uploadedName, of: remoteDirectory)))"
         }) + ["cd \(quote(remoteDirectory))", "pwd", "ls -la"]
         let result = try await runTransfer(
             config: config,
             commands: commands,
             totalBytes: totalBytes,
-            message: localURLs.count == 1 ? "正在上传 \(localURLs[0].lastPathComponent)" : "正在上传 \(localURLs.count) 个项目",
+            message: message,
             onProgress: onProgress
         )
-        // The final listing counts only if the session got there cleanly and
-        // it lists the pinned directory itself.
-        var finalListing: [String: (kind: SFTPRemoteEntryKind, size: Int64)]?
-        if checkpoints.trailing(stderr: result.error, itemCount: entries.count)?.isEmpty == true,
-           (try? SFTPCommandOutput.requireWorkingDirectory(in: result.output)) != nil {
-            let listing = SFTPListingParser.parse(result.output, fallbackPath: "")
-            if SFTPTransferTargetPin.normalized(listing.path) == SFTPTransferTargetPin.normalized(remoteDirectory) {
-                finalListing = Dictionary(listing.items.map { item in
-                    (item.name, (kind: item.kind == .file ? .file : item.kind == .directory ? .directory : .other,
-                                 size: item.size))
-                }) { first, _ in first }
-            }
-        }
         let outcome = SFTPUploadPlanner.verify(
             entries, evidence: checkpoints.evidence(stderr: result.error, itemCount: entries.count),
-            finalListing: finalListing)
-        guard outcome.failures.isEmpty else {
-            throw SFTPPartialTransferError(completedCount: outcome.completed, skippedCount: skippedCount,
-                                           failures: outcome.failures)
+            finalListing: finalListing(result, checkpoints: checkpoints, itemCount: entries.count, directory: remoteDirectory),
+            approvedOriginals: approvedOriginals)
+        var completed = outcome.completed
+        var failures = outcome.failures
+        // Staged copies that failed verification are removed; the original
+        // file was never opened for writing.
+        let abandoned = entries.filter { entry in
+            entry.stagingName != nil && failures.contains { $0.sourceIndex == entry.sourceIndex }
         }
-        return .init(completedCount: outcome.completed, skippedCount: skippedCount)
+        if !outcome.staged.isEmpty || !abandoned.isEmpty {
+            let second = SFTPCheckpoints()
+            let commands = SFTPUploadPlanner.replacementCommands(outcome.staged, directory: remoteDirectory,
+                                                                 checkpoints: second, child: RemotePath.child)
+                + abandoned.map { "rm \(quote(RemotePath.child($0.uploadedName, of: remoteDirectory)))" }
+                + ["cd \(quote(remoteDirectory))", "pwd", "ls -la"]
+            do {
+                let replaced = try await runTransfer(config: config, commands: commands, totalBytes: 0,
+                                                     message: "正在替换已有文件", onProgress: onProgress)
+                let itemCount = outcome.staged.count * 2
+                // Cleanup `rm` lines follow the closing checkpoint and are not judged.
+                let listing = finalListing(replaced, checkpoints: second, itemCount: itemCount,
+                                           directory: remoteDirectory, ignoringTrailingErrors: true)
+                let swap = SFTPUploadPlanner.verifyReplacements(
+                    outcome.staged, evidence: second.evidence(stderr: replaced.error, itemCount: itemCount),
+                    finalListing: listing)
+                completed += swap.completed
+                failures += swap.failures
+            } catch is CancellationError {
+                throw SFTPError.cancelled
+            } catch {
+                failures += outcome.staged.map {
+                    .init(sourceIndex: $0.sourceIndex, name: $0.remoteName,
+                          reason: "替换步骤未能执行（\(error.localizedDescription)），原文件已保留；临时副本 \($0.uploadedName) 可能残留")
+                }
+            }
+        }
+        return (completed, failures)
+    }
+
+    /// The closing listing of an upload session, keyed by name. It counts
+    /// only if the session reached it cleanly and it lists the pinned
+    /// directory itself.
+    private static func finalListing(_ result: ProcessRunResult, checkpoints: SFTPCheckpoints, itemCount: Int,
+                                     directory: String, ignoringTrailingErrors: Bool = false) -> [String: SFTPRemoteEntry]? {
+        guard let trailing = checkpoints.trailing(stderr: result.error, itemCount: itemCount),
+              ignoringTrailingErrors || trailing.isEmpty,
+              (try? SFTPCommandOutput.requireWorkingDirectory(in: result.output)) != nil else { return nil }
+        let listing = SFTPListingParser.parse(result.output, fallbackPath: "")
+        guard SFTPTransferTargetPin.normalized(listing.path) == SFTPTransferTargetPin.normalized(directory) else { return nil }
+        return Dictionary(listing.items.map { item in
+            (item.name, SFTPRemoteEntry(kind: item.kind == .file ? .file : item.kind == .directory ? .directory : .other,
+                                        size: item.size, modified: item.modifiedText))
+        }) { first, _ in first }
     }
 
     @discardableResult
@@ -376,29 +464,41 @@ enum SFTPService {
                 expectedSize: request.item.kind == .file ? request.item.size : nil,
                 destination: request.destination, replacing: plan.replacing[index])
         }
-        let batch = try SFTPDownloadBatch(items: items, onNewConflict: policy == .rename ? .rename
-                                          : policy == .skip ? .skip : .fail)
-        let result: ProcessRunResult
-        do {
-            result = try await runTransfer(
-                config: config,
-                commands: batch.commands,
-                totalBytes: plan.totalBytes,
-                message: requests.count == 1 ? "正在下载 \(requests[0].item.name)" : "正在下载 \(requests.count) 个项目",
-                onProgress: onProgress
-            )
-        } catch {
-            // Failed or cancelled session: nothing is placed, originals untouched.
-            batch.discard()
-            throw error
+        let onNewConflict: SFTPDownloadBatch.NewConflict = policy == .rename ? .rename : policy == .skip ? .skip : .fail
+        var completed = 0, skipped = plan.skippedCount
+        var failures: [SFTPPartialTransferError.Failure] = []
+        let chunks = stride(from: 0, to: items.count, by: transferSessionLimit).map {
+            Array(items[$0..<min($0 + transferSessionLimit, items.count)])
         }
-        let outcome = batch.finish(stderr: result.error)
-        let skipped = plan.skippedCount + outcome.skipped
-        guard outcome.failures.isEmpty else {
-            throw SFTPPartialTransferError(completedCount: outcome.completed, skippedCount: skipped,
-                                           failures: outcome.failures)
+        for (chunkIndex, chunk) in chunks.enumerated() {
+            let batch = try SFTPDownloadBatch(items: chunk, onNewConflict: onNewConflict)
+            let result: ProcessRunResult
+            do {
+                result = try await runTransfer(
+                    config: config,
+                    commands: batch.commands,
+                    totalBytes: plan.totalBytes,
+                    message: requests.count == 1 ? "正在下载 \(requests[0].item.name)" : "正在下载 \(requests.count) 个项目",
+                    onProgress: onProgress
+                )
+            } catch {
+                // Failed or cancelled session: nothing of it is placed, originals untouched.
+                batch.discard()
+                if chunkIndex == 0 || isCancellation(error) { throw error }
+                failures += chunks[chunkIndex...].joined().map {
+                    .init(sourceIndex: $0.sourceIndex, name: $0.name, reason: "会话失败（\(error.localizedDescription)），未保存")
+                }
+                break
+            }
+            let outcome = batch.finish(stderr: result.error)
+            completed += outcome.completed
+            skipped += outcome.skipped
+            failures += outcome.failures
         }
-        return .init(completedCount: outcome.completed, skippedCount: skipped)
+        guard failures.isEmpty else {
+            throw SFTPPartialTransferError(completedCount: completed, skippedCount: skipped, failures: failures)
+        }
+        return .init(completedCount: completed, skippedCount: skipped)
     }
 
     /// Reserve destinations before starting the SFTP batch, so a renamed earlier

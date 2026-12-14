@@ -125,6 +125,9 @@ struct SFTPPartialTransferError: LocalizedError, Equatable, Sendable {
         let sourceIndex: Int
         let name: String
         let reason: String
+        /// False when retrying the same request cannot succeed (the source
+        /// changed since it was listed); the user must reselect it.
+        var retryable = true
     }
 
     let completedCount: Int
@@ -407,7 +410,11 @@ final class SFTPDownloadBatch {
             } else {
                 guard copy.kind == .regular else { fail("下载结果不是普通文件"); continue }
                 if let expected = item.expectedSize, copy.size != expected {
-                    fail("大小不一致（应为 \(expected) 字节，实际 \(copy.size) 字节），可能是传输中断或远端文件已变化")
+                    // The transcript was clean, so the whole remote file was read:
+                    // it changed since listing and the old request cannot succeed.
+                    failures.append(.init(sourceIndex: item.sourceIndex, name: item.name,
+                        reason: "远端文件已变化（列表为 \(expected) 字节，实际读取 \(copy.size) 字节），未保存。请刷新目录后重新选择该文件",
+                        retryable: false))
                     continue
                 }
             }
@@ -456,6 +463,14 @@ final class SFTPDownloadBatch {
 /// Remote entry kinds as far as upload planning cares.
 enum SFTPRemoteEntryKind: Equatable, Sendable { case file, directory, other }
 
+/// What a listing says about one remote entry; used to bind overwrite
+/// consent to the object the user saw, not just its name.
+struct SFTPRemoteEntry: Equatable, Sendable {
+    let kind: SFTPRemoteEntryKind
+    let size: Int64
+    let modified: String
+}
+
 /// Plans and verifies an upload batch from a fresh listing of the pinned
 /// directory. Overwrite is offered only file-over-file: a directory or a
 /// type mismatch would merge, nest or follow a link on the server.
@@ -466,6 +481,15 @@ enum SFTPUploadPlanner {
         let remoteName: String
         let isDirectory: Bool
         let localSize: Int64
+        /// Hidden name in the same directory for replacing an existing file;
+        /// the original is only replaced by an atomic rename after checks.
+        var stagingName: String? = nil
+
+        var uploadedName: String { stagingName ?? remoteName }
+    }
+
+    static func stagingName(for index: Int, batch: UUID) -> String {
+        ".serverdash-upload-\(batch.uuidString)-\(index)"
     }
 
     static func unsafeOverwrites(localURLs: [URL], existing: [String: SFTPRemoteEntryKind],
@@ -486,11 +510,14 @@ enum SFTPUploadPlanner {
     }
 
     /// Verifies each entry against the transcript and the final listing of
-    /// the same session (name -> kind and size).
+    /// the same session. Staged entries are checked under their staging
+    /// name, and their original must still be the approved file.
     static func verify(_ entries: [Entry], evidence: [SFTPCheckpoints.Evidence],
-                       finalListing: [String: (kind: SFTPRemoteEntryKind, size: Int64)]?)
-        -> (completed: Int, failures: [SFTPPartialTransferError.Failure]) {
+                       finalListing: [String: SFTPRemoteEntry]?,
+                       approvedOriginals: [String: SFTPRemoteEntry] = [:])
+        -> (completed: Int, staged: [Entry], failures: [SFTPPartialTransferError.Failure]) {
         var completed = 0
+        var staged: [Entry] = []
         var failures: [SFTPPartialTransferError.Failure] = []
         for (index, entry) in entries.enumerated() {
             func fail(_ reason: String) {
@@ -498,7 +525,7 @@ enum SFTPUploadPlanner {
             }
             if let reason = SFTPCheckpoints.reason(evidence[index]) { fail(reason); continue }
             guard let finalListing else { fail("无法读取上传后的远端目录，未能确认结果"); continue }
-            guard let remote = finalListing[entry.remoteName] else { fail("上传后远端目录中没有此项目"); continue }
+            guard let remote = finalListing[entry.uploadedName] else { fail("上传后远端目录中没有此项目"); continue }
             if entry.isDirectory {
                 guard remote.kind == .directory else { fail("远端同名项目不是文件夹"); continue }
             } else {
@@ -507,6 +534,57 @@ enum SFTPUploadPlanner {
                     fail("远端大小 \(remote.size) 字节与本地 \(entry.localSize) 字节不一致")
                     continue
                 }
+            }
+            if entry.stagingName != nil {
+                // Replace only the file the user approved, still unchanged.
+                guard let original = finalListing[entry.remoteName], original.kind == .file,
+                      approvedOriginals[entry.remoteName].map({ $0 == original }) ?? true else {
+                    fail("远端原文件在确认后已变化，未覆盖，原文件已保留。请重新选择处理方式")
+                    continue
+                }
+                staged.append(entry)
+                continue
+            }
+            completed += 1
+        }
+        return (completed, staged, failures)
+    }
+
+    /// Second session for staged replacements: an atomic rename over the
+    /// original (OpenSSH uses posix-rename when the server supports it),
+    /// then removal of the staging name, which is a no-op after a rename.
+    static func replacementCommands(_ staged: [Entry], directory: String, checkpoints: SFTPCheckpoints,
+                                    child: (String, String) -> String) -> [String] {
+        checkpoints.bracket(staged.flatMap { entry -> [String] in
+            let from = SFTPCommandText.quote(child(entry.stagingName ?? "", directory))
+            let to = SFTPCommandText.quote(child(entry.remoteName, directory))
+            return ["rename \(from) \(to)", "rm \(from)"]
+        })
+    }
+
+    /// A replacement counts only if its rename segment is clean and the
+    /// final listing shows the new size and no staging leftover.
+    static func verifyReplacements(_ staged: [Entry], evidence: [SFTPCheckpoints.Evidence],
+                                   finalListing: [String: SFTPRemoteEntry]?)
+        -> (completed: Int, failures: [SFTPPartialTransferError.Failure]) {
+        var completed = 0
+        var failures: [SFTPPartialTransferError.Failure] = []
+        for (index, entry) in staged.enumerated() {
+            func fail(_ reason: String) {
+                failures.append(.init(sourceIndex: entry.sourceIndex, name: entry.remoteName, reason: reason))
+            }
+            if evidence[2 * index] != .clean {
+                fail("无法以原子方式替换已有文件（服务器可能不支持），原文件已保留，未写入的临时副本已尝试删除。请选择重命名或跳过")
+                continue
+            }
+            guard let finalListing, let target = finalListing[entry.remoteName], target.kind == .file,
+                  target.size == entry.localSize else {
+                fail("替换后无法确认远端结果")
+                continue
+            }
+            if let stagingName = entry.stagingName, finalListing[stagingName] != nil {
+                fail("替换后仍有临时副本 \(stagingName)")
+                continue
             }
             completed += 1
         }

@@ -292,7 +292,8 @@ final class SFTPDownloadBatchTests: XCTestCase {
         try Data("abc".utf8).write(to: batch.stagedURLs[0])
         let outcome = batch.finish(stderr: cleanTranscript(batch))
         XCTAssertEqual(outcome.completed, 0)
-        XCTAssertTrue(outcome.failures[0].reason.contains("大小不一致"))
+        XCTAssertTrue(outcome.failures[0].reason.contains("远端文件已变化"))
+        XCTAssertFalse(outcome.failures[0].retryable, "the old request cannot succeed; reselect instead")
         XCTAssertEqual(try contents(root), [])
     }
 
@@ -341,7 +342,8 @@ final class SFTPUploadPlannerTests: XCTestCase {
         ]
         let outcome = SFTPUploadPlanner.verify(
             entries, evidence: [.clean, .failed("dest open \"/base/B\": Operation unsupported"), .clean, .clean],
-            finalListing: ["A": (.file, 8), "C": (.file, 3), "tree": (.directory, 64)])
+            finalListing: ["A": .init(kind: .file, size: 8, modified: "x"), "C": .init(kind: .file, size: 3, modified: "x"),
+                           "tree": .init(kind: .directory, size: 64, modified: "x")])
         XCTAssertEqual(outcome.completed, 2)
         XCTAssertEqual(outcome.failures.map(\.sourceIndex), [1, 2])
     }
@@ -375,5 +377,55 @@ final class SFTPOverwriteApprovalTests: XCTestCase {
 
     func testSkipAndRenameRecomputeFromFreshNamesWithoutReconfirmation() {
         XCTAssertFalse(SFTPOverwriteApproval(approved: []).requiresReconfirmation(overwrites: false, current: ["a"]))
+    }
+
+    private func entry(_ name: String, size: Int64 = 20, staged: Bool) -> SFTPUploadPlanner.Entry {
+        .init(sourceIndex: 0, localURL: URL(fileURLWithPath: "/tmp/fixture/\(name)"), remoteName: name, isDirectory: false, localSize: size,
+              stagingName: staged ? ".serverdash-upload-fixture-0" : nil)
+    }
+
+    func testStagedReplacementProceedsOnlyWhileTheOriginalIsTheApprovedFile() {
+        let approved = SFTPRemoteEntry(kind: .file, size: 8, modified: "Oct 7 12:00")
+        let staged = entry("B", staged: true)
+        let ok = SFTPUploadPlanner.verify([staged], evidence: [.clean],
+            finalListing: ["B": approved, staged.uploadedName: .init(kind: .file, size: 20, modified: "Oct 7 12:05")],
+            approvedOriginals: ["B": approved])
+        XCTAssertEqual(ok.staged, [staged])
+        XCTAssertEqual(ok.completed, 0, "not complete until the replacement succeeds")
+        // Another writer changed B (8 -> 20 bytes) after the user approved overwriting it.
+        let changed = SFTPUploadPlanner.verify([staged], evidence: [.clean],
+            finalListing: ["B": .init(kind: .file, size: 20, modified: "Oct 7 12:04"),
+                           staged.uploadedName: .init(kind: .file, size: 20, modified: "Oct 7 12:05")],
+            approvedOriginals: ["B": approved])
+        XCTAssertTrue(changed.staged.isEmpty)
+        XCTAssertTrue(changed.failures[0].reason.contains("原文件已保留"))
+    }
+
+    func testAFailedStagedWriteNeverReachesTheOriginal() {
+        // The write into the staging name failed; the original was never opened.
+        let staged = entry("B", staged: true)
+        let outcome = SFTPUploadPlanner.verify([staged], evidence: [.failed("write remote: Failure")],
+            finalListing: ["B": .init(kind: .file, size: 8, modified: "x")])
+        XCTAssertTrue(outcome.staged.isEmpty)
+        XCTAssertEqual(outcome.failures.count, 1)
+    }
+
+    func testReplacementCommandsRenameThenRemoveTheStagingName() {
+        let checkpoints = SFTPCheckpoints()
+        let commands = SFTPUploadPlanner.replacementCommands([entry("B", staged: true)], directory: "/base",
+            checkpoints: checkpoints, child: { "\($1)/\($0)" })
+        XCTAssertEqual(commands.filter { !$0.hasPrefix("lcd ") },
+                       ["rename \"/base/.serverdash-upload-fixture-0\" \"/base/B\"", "rm \"/base/.serverdash-upload-fixture-0\""])
+    }
+
+    func testReplacementCountsOnlyWithACleanRenameAndTheNewSize() {
+        let staged = entry("B", staged: true)
+        let done = SFTPUploadPlanner.verifyReplacements([staged], evidence: [.clean, .failed("Couldn't delete file")],
+            finalListing: ["B": .init(kind: .file, size: 20, modified: "x")])
+        XCTAssertEqual(done.completed, 1, "the rm after a successful rename is expected to fail")
+        let refused = SFTPUploadPlanner.verifyReplacements([staged], evidence: [.failed("Couldn't rename file: Failure"), .clean],
+            finalListing: ["B": .init(kind: .file, size: 8, modified: "x")])
+        XCTAssertEqual(refused.completed, 0)
+        XCTAssertTrue(refused.failures[0].reason.contains("原文件已保留"))
     }
 }
