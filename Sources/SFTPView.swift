@@ -137,10 +137,10 @@ struct SFTPBrowserView: View {
                     VStack(alignment: .leading, spacing: AppleDesign.Spacing.xs) {
                         Label("\(attempt.request.title)批次未完成 · \(attempt.request.count) 项", systemImage: "exclamationmark.triangle")
                             .font(.callout.weight(.medium))
-                        Text("部分项目可能已传输。重试会重新传输整个批次，并检查原目标的同名项目。")
+                        Text(attempt.retryExplanation)
                             .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
                         HStack {
-                            Button("重新传输整个批次") { controller.retryFailedTransfer() }
+                            Button(attempt.retryButtonTitle) { controller.retryFailedTransfer() }
                                 .disabled(controller.hasActiveTransfer || controller.showingConflict)
                                 .accessibilityIdentifier("sftp.transfer.retry")
                             Button("忽略") { controller.discardFailedTransfer() }
@@ -222,8 +222,8 @@ struct SFTPBrowserView: View {
             Button("自动重命名") { controller.pasteFiles(policy: .rename) }
         }
         .alert("SFTP 操作失败", isPresented: Binding(get: { controller.errorMessage != nil }, set: { if !$0 { controller.errorMessage = nil } })) {
-            if controller.failedTransfer != nil {
-                Button("重新传输整个批次") { controller.retryFailedTransfer() }
+            if let failed = controller.failedTransfer {
+                Button(failed.retryButtonTitle) { controller.retryFailedTransfer() }
                     .disabled(controller.hasActiveTransfer)
             }
             Button("好") { controller.errorMessage = nil }
@@ -1202,6 +1202,25 @@ struct MacSFTPTransferAttempt: Equatable, Sendable {
     var target = SFTPTransferTargetPin()
     /// Conflicts shown in the most recent prompt; an overwrite answer covers only these.
     var promptedConflicts: Set<String>?
+    /// True when a partial failure narrowed this batch to its unfinished items.
+    var retriesUnfinishedOnly = false
+
+    /// Retry wording that matches what `retryFailedTransfer` will submit.
+    var retryButtonTitle: String {
+        retriesUnfinishedOnly ? "重试未完成的 \(request.count) 项" : "重新传输整个批次"
+    }
+
+    var retryExplanation: String {
+        if retriesUnfinishedOnly {
+            return "已完成的项目已保留，重试只处理这 \(request.count) 个未完成的项目，并重新检查同名项目。不支持断点续传，未完成的文件会从头传输。"
+        }
+        switch request {
+        case .download:
+            return "未能确认哪些项目已完成，未放置任何未完成的下载。重试会重新传输整个批次，并重新检查同名项目。"
+        case .upload:
+            return "未能确认哪些项目已完成，部分项目可能已上传。重试会重新传输整个批次，并重新检查同名项目。"
+        }
+    }
 }
 
 /// An injectable, trusted-operation boundary for isolated controller tests.
@@ -1511,7 +1530,9 @@ final class MacSFTPController: ObservableObject {
 
     func retryFailedTransfer() {
         guard let attempt = failedTransfer else { return }
-        // A retry is the complete original batch. Never reuse overwrite consent.
+        // A retry resubmits exactly the retained batch: the whole batch, or only
+        // its unfinished items after a verified partial result. Never reuse
+        // overwrite consent.
         startTransfer(attempt, policy: nil)
     }
 
@@ -1804,8 +1825,9 @@ final class MacSFTPController: ObservableObject {
                     var remaining = attempt
                     remaining.request = attempt.request.subset(partial.failures.map(\.sourceIndex))
                     remaining.promptedConflicts = nil
+                    remaining.retriesUnfinishedOnly = true
                     failedTransfer = remaining.request.count > 0 ? remaining : nil
-                    errorMessage = "\(partial.localizedDescription)\n\n可重试未完成的 \(partial.failures.count) 项；不会自动重试。"
+                    errorMessage = "\(partial.localizedDescription)\n\n已完成的项目已保留。可只重试未完成的 \(partial.failures.count) 项，未完成的文件会从头传输；不会自动重试。"
                     statusMessage = "\(attempt.request.title)完成 \(partial.completedCount) 项，\(partial.failures.count) 项未完成"
                 } else if case .upload = attempt.request, attempt.target.resolvedDirectory == nil {
                     // No trusted directory yet: a retry could land anywhere.
@@ -1819,7 +1841,7 @@ final class MacSFTPController: ObservableObject {
                     statusMessage = "\(attempt.request.title)目标目录已变化，未传输"
                 } else {
                     failedTransfer = attempt
-                    errorMessage = "\(error.localizedDescription)\n\n批次未完成。下载不会留下未完成的文件；上传可能已传输部分项目。可重新传输整个批次；不会自动重试。"
+                    errorMessage = "\(error.localizedDescription)\n\n\(attempt.retryExplanation)不会自动重试。"
                     statusMessage = "\(attempt.request.title)批次未完成"
                 }
             }

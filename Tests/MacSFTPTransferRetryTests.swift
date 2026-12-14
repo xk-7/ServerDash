@@ -135,6 +135,8 @@ final class MacSFTPTransferRetryTests: XCTestCase {
         await settle(f.controller)
         XCTAssertEqual(f.probe.partiallyWritten, [f.sources[0].lastPathComponent])
         XCTAssertEqual(f.probe.executions.count, 1, "failure must not automatically retry")
+        XCTAssertEqual(f.controller.failedTransfer?.retryButtonTitle, "重新传输整个批次",
+                       "an unverified failure retries the whole batch and says so")
         XCTAssertEqual(f.controller.failedTransfer?.request, .upload(localURLs: f.sources, remoteDirectory: "/original"))
         XCTAssertTrue(f.controller.errorMessage?.contains("部分项目可能已传输") == true)
         f.controller.applyDirectoryListing(.init(path: "/different", items: []))
@@ -733,6 +735,8 @@ final class MacSFTPTransferRetryTests: XCTestCase {
         await settle(f.controller)
         XCTAssertEqual(f.controller.failedTransfer?.request, .upload(localURLs: [f.sources[1]], remoteDirectory: "/original"))
         XCTAssertTrue(f.controller.statusMessage.contains("1 项未完成"))
+        XCTAssertEqual(f.controller.failedTransfer?.retryButtonTitle, "重试未完成的 1 项")
+        XCTAssertTrue(f.controller.failedTransfer?.retryExplanation.contains("已完成的项目已保留") == true)
         XCTAssertTrue(f.controller.errorMessage?.contains("Operation unsupported") == true)
         f.controller.retryFailedTransfer()
         await settle(f.controller)
