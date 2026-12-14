@@ -207,12 +207,14 @@ struct SFTPBrowserView: View {
             Button("取消", role: .cancel) { controller.itemPendingDeletion = nil }
         } message: { Text(controller.itemPendingDeletion?.isDirectory == true ? "文件夹及全部内容将永久删除。" : "远程文件将被永久删除。") }
         .confirmationDialog("目标已存在", isPresented: $controller.showingConflict) {
-            Button("覆盖") { controller.resolveConflict(.overwrite) }
+            if !controller.overwriteBlocked { Button("覆盖") { controller.resolveConflict(.overwrite) } }
             Button("跳过") { controller.resolveConflict(.skip) }
             Button("重命名") { controller.resolveConflict(.rename) }
             Button("取消", role: .cancel) { controller.cancelConflict() }
         } message: {
-            Text("请选择本次传输的同名处理方式。覆盖会重新写入已有项目；跳过也会保留可能未完成的项目；重命名可能创建额外副本。")
+            Text(controller.overwriteBlocked
+                 ? "同名项目中有文件夹、类型不同或链接，无法安全覆盖。请选择跳过或重命名。"
+                 : "请选择本次传输的同名处理方式。覆盖只替换同名普通文件；跳过也会保留可能未完成的项目；重命名可能创建额外副本。")
         }
         .confirmationDialog("粘贴时发现同名项目", isPresented: $showingPasteConflict) {
             Button("覆盖同名项目", role: .destructive) { controller.pasteFiles(policy: .overwrite) }
@@ -1178,6 +1180,18 @@ enum MacSFTPTransferRequest: Equatable, Sendable {
     var title: String {
         switch self { case .upload: "上传"; case .download: "下载" }
     }
+
+    /// The same batch restricted to the given submitted indices, in order.
+    func subset(_ indices: [Int]) -> MacSFTPTransferRequest {
+        let keep = Set(indices)
+        switch self {
+        case .upload(let urls, let directory):
+            return .upload(localURLs: urls.enumerated().filter { keep.contains($0.offset) }.map(\.element),
+                           remoteDirectory: directory)
+        case .download(let requests):
+            return .download(requests.enumerated().filter { keep.contains($0.offset) }.map(\.element))
+        }
+    }
 }
 
 struct MacSFTPTransferAttempt: Equatable, Sendable {
@@ -1203,7 +1217,14 @@ struct MacSFTPTransferOperations {
 
 /// A same-name item appeared after the conflict check and is not covered by
 /// the user's overwrite consent. Nothing was written.
-private struct SFTPNewConflictError: Error {}
+private struct SFTPNewConflictError: Error {
+    let conflicts: Set<String>
+}
+
+/// The first upload preflight failed before any directory was confirmed.
+private struct SFTPUnanchoredTargetError: LocalizedError {
+    var errorDescription: String? { "未能确认上传目标目录，未传输任何项目。请重新打开目标目录后再选择要上传的项目。" }
+}
 
 @MainActor
 final class MacSFTPController: ObservableObject {
@@ -1249,6 +1270,9 @@ final class MacSFTPController: ObservableObject {
     @Published var showingRenamePrompt = false
     @Published var showingMovePrompt = false
     @Published var showingConflict = false
+    /// Set when the pending conflicts cannot be overwritten in place; the
+    /// prompt then offers only rename and skip.
+    @Published private(set) var overwriteBlocked = false
     @Published var promptText = ""
     @Published var itemPendingDeletion: RemoteFileItem?
     @Published var progress: SFTPProgress?
@@ -1474,8 +1498,13 @@ final class MacSFTPController: ObservableObject {
     private func startNewTransfer(_ request: MacSFTPTransferRequest, policy: SFTPConflictPolicy?,
                                   endpointIdentity: String? = nil) {
         guard !closed, transferTask == nil, !showingConflict, request.count > 0 else { return }
-        let attempt = MacSFTPTransferAttempt(id: UUID(),
+        var attempt = MacSFTPTransferAttempt(id: UUID(),
             endpointIdentity: endpointIdentity ?? Self.endpointIdentity(connectionConfig), request: request)
+        // An absolute directory here always came from a listing the user is
+        // looking at; pin it now so even the first check cannot move it.
+        if case .upload(_, let directory) = request, directory.hasPrefix("/") {
+            attempt.target = SFTPTransferTargetPin(anchor: directory)
+        }
         failedTransfer = nil
         startTransfer(attempt, policy: policy)
     }
@@ -1491,6 +1520,7 @@ final class MacSFTPController: ObservableObject {
     func cancelConflict() {
         pendingTransfer = nil
         showingConflict = false
+        overwriteBlocked = false
     }
 
     func cancelTransfer() {
@@ -1502,7 +1532,7 @@ final class MacSFTPController: ObservableObject {
     }
 
     func resolveConflict(_ policy: SFTPConflictPolicy) {
-        guard let attempt = pendingTransfer else { return }
+        guard let attempt = pendingTransfer, !(overwriteBlocked && policy == .overwrite) else { return }
         conflictPolicy = policy
         cancelConflict()
         startTransfer(attempt, policy: policy)
@@ -1535,7 +1565,7 @@ final class MacSFTPController: ObservableObject {
         guard case .download = request else { return }
         var probe = MacSFTPTransferAttempt(id: UUID(), endpointIdentity: "", request: request)
         let conflicts = try Self.downloadConflicts(&probe)
-        if approval.requiresReconfirmation(overwrites: overwrites, current: conflicts) { throw SFTPNewConflictError() }
+        if approval.requiresReconfirmation(overwrites: overwrites, current: conflicts) { throw SFTPNewConflictError(conflicts: conflicts) }
     }
 
     private static func downloadConflicts(_ attempt: inout MacSFTPTransferAttempt) throws -> Set<String> {
@@ -1568,7 +1598,13 @@ final class MacSFTPController: ObservableObject {
             try await transferOperations.authorize()
             try validateTransfer(attempt, generation: connection, transfer: transfer)
             try checkDownloadConsent(attempt.request, approval: approval, overwrites: policy == .overwrite)
-            return try await transferOperations.execute(config, attempt.request, policy, existingNames, onProgress)
+            var names = existingNames
+            if case .upload(let urls, let directory) = attempt.request {
+                let listing = try await transferOperations.list(config, directory)
+                try validateTransfer(attempt, generation: connection, transfer: transfer)
+                names = try checkUploadConsent(attempt, urls: urls, listing: listing, policy: policy, approval: approval).names
+            }
+            return try await transferOperations.execute(config, attempt.request, policy, names, onProgress)
         }
         guard let appState else { throw CancellationError() }
         return try await appState.performTrustedConnection(config, source: .sftp) { [self] in
@@ -1576,13 +1612,49 @@ final class MacSFTPController: ObservableObject {
             try checkDownloadConsent(attempt.request, approval: approval, overwrites: policy == .overwrite)
             switch attempt.request {
             case .upload(let urls, let directory):
+                // Final listing inside the trusted operation, right before
+                // writing (a separate listing cannot make the put atomic).
+                let listing = try await SFTPService.list(config: config, path: directory)
+                try validateTransfer(attempt, generation: connection, transfer: transfer)
+                let fresh = try checkUploadConsent(attempt, urls: urls, listing: listing, policy: policy, approval: approval)
                 return try await SFTPService.upload(localURLs: urls, to: directory, config: config,
-                    policy: policy, existingNames: existingNames, onProgress: onProgress)
+                    policy: policy, existingNames: fresh.names, existingKinds: fresh.kinds, onProgress: onProgress)
             case .download(let requests):
                 return try await SFTPService.download(requests: requests, config: config,
                     policy: policy, onProgress: onProgress)
             }
         }
+    }
+
+    /// Upload consent against a listing taken immediately before writing:
+    /// same pinned directory, no unapproved new conflict, no unsafe overwrite.
+    private func checkUploadConsent(_ attempt: MacSFTPTransferAttempt, urls: [URL], listing: SFTPDirectoryListing,
+                                    policy: SFTPConflictPolicy, approval: SFTPOverwriteApproval) throws
+        -> (names: Set<String>, kinds: [String: SFTPRemoteEntryKind]) {
+        var pin = attempt.target
+        _ = try pin.confirm(requested: listing.path, listed: listing.path)
+        let names = Set(listing.items.map(\.name))
+        let conflicts = SFTPOverwriteApproval.uploadConflicts(names: urls.map(\.lastPathComponent), existing: names)
+        if approval.requiresReconfirmation(overwrites: policy == .overwrite, current: conflicts) {
+            throw SFTPNewConflictError(conflicts: conflicts)
+        }
+        let kinds = Self.entryKinds(listing)
+        if policy == .overwrite {
+            let unsafe = SFTPUploadPlanner.unsafeOverwrites(localURLs: urls, existing: kinds, isDirectory: Self.isLocalDirectory)
+            if !unsafe.isEmpty { throw SFTPUnsafeOverwriteError(names: unsafe) }
+        }
+        try validateLocalFiles(attempt.request, policy: policy, existingNames: names)
+        return (names, kinds)
+    }
+
+    private static func entryKinds(_ listing: SFTPDirectoryListing) -> [String: SFTPRemoteEntryKind] {
+        Dictionary(listing.items.map { item in
+            (item.name, item.kind == .file ? SFTPRemoteEntryKind.file : item.kind == .directory ? .directory : .other)
+        }) { first, _ in first }
+    }
+
+    private static func isLocalDirectory(_ url: URL) -> Bool {
+        LocalFileIdentity.read(url.resolvingSymlinksInPath())?.kind == .directory
     }
 
     private func validateLocalFiles(_ request: MacSFTPTransferRequest, policy: SFTPConflictPolicy,
@@ -1670,24 +1742,28 @@ final class MacSFTPController: ObservableObject {
                 let chosenPolicy = policy ?? .overwrite
                 try validateLocalFiles(attempt.request, policy: chosenPolicy, existingNames: existingNames)
                 try validateTransfer(attempt, generation: connection, transfer: transfer)
-                // Recheck right before writing: trust prompts or another window may
-                // have created a same-name item since the preflight.
-                (existingNames, conflicts) = try await transferConflicts(&attempt,
-                    generation: connection, transfer: transfer)
-                if approval.requiresReconfirmation(overwrites: chosenPolicy == .overwrite, current: conflicts) {
-                    attempt.promptedConflicts = conflicts
-                    pendingTransfer = attempt
-                    showingConflict = true
-                    statusMessage = "目标位置出现新的同名项目，尚未写入。请重新选择处理方式。"
-                    return
+                if case .download = attempt.request {
+                    // Recheck right before writing: trust prompts or another window may
+                    // have created a same-name item since the preflight. Uploads do
+                    // this inside the trusted operation (executeTransfer).
+                    (existingNames, conflicts) = try await transferConflicts(&attempt,
+                        generation: connection, transfer: transfer)
+                    if approval.requiresReconfirmation(overwrites: chosenPolicy == .overwrite, current: conflicts) {
+                        attempt.promptedConflicts = conflicts
+                        pendingTransfer = attempt
+                        showingConflict = true
+                        statusMessage = "目标位置出现新的同名项目，尚未写入。请重新选择处理方式。"
+                        return
+                    }
+                    try validateLocalFiles(attempt.request, policy: chosenPolicy, existingNames: existingNames)
                 }
-                try validateLocalFiles(attempt.request, policy: chosenPolicy, existingNames: existingNames)
                 try validateTransfer(attempt, generation: connection, transfer: transfer)
                 busyMessage = "正在\(attempt.request.title) \(attempt.request.count) 个项目"
                 let result = try await executeTransfer(attempt, policy: chosenPolicy, existingNames: existingNames,
                     approval: approval, generation: connection, transfer: transfer)
                 try validateTransfer(attempt, generation: connection, transfer: transfer)
                 failedTransfer = nil
+                overwriteBlocked = false
                 statusMessage = result.completedCount == 0
                     ? "未传输，已跳过 \(result.skippedCount) 个同名项目。"
                     : "\(attempt.request.title)完成 \(result.completedCount) 项" +
@@ -1708,12 +1784,34 @@ final class MacSFTPController: ObservableObject {
                 }) == true || (error as? ConnectionError) == .cancelled {
                     failedTransfer = nil
                     statusMessage = "传输已取消，已完成项目保留。"
-                } else if error is SFTPNewConflictError {
+                } else if let conflict = error as? SFTPNewConflictError {
                     // Protect the new item: ask again instead of writing.
-                    attempt.promptedConflicts = try? Self.downloadConflicts(&attempt)
+                    attempt.promptedConflicts = conflict.conflicts.isEmpty
+                        ? (try? Self.downloadConflicts(&attempt)) : conflict.conflicts
                     pendingTransfer = attempt
                     showingConflict = true
                     statusMessage = "目标位置出现新的同名项目，尚未写入。请重新选择处理方式。"
+                } else if let unsafe = error as? SFTPUnsafeOverwriteError {
+                    // Ask again with rename and skip only; nothing was written.
+                    if attempt.promptedConflicts == nil { attempt.promptedConflicts = Set(unsafe.names) }
+                    pendingTransfer = attempt
+                    overwriteBlocked = true
+                    showingConflict = true
+                    errorMessage = unsafe.localizedDescription
+                    statusMessage = "无法安全覆盖同名文件夹或类型不同的项目，尚未写入。请选择重命名或跳过。"
+                } else if let partial = error as? SFTPPartialTransferError {
+                    // Completed items are in place; retry covers only the rest.
+                    var remaining = attempt
+                    remaining.request = attempt.request.subset(partial.failures.map(\.sourceIndex))
+                    remaining.promptedConflicts = nil
+                    failedTransfer = remaining.request.count > 0 ? remaining : nil
+                    errorMessage = "\(partial.localizedDescription)\n\n可重试未完成的 \(partial.failures.count) 项；不会自动重试。"
+                    statusMessage = "\(attempt.request.title)完成 \(partial.completedCount) 项，\(partial.failures.count) 项未完成"
+                } else if case .upload = attempt.request, attempt.target.resolvedDirectory == nil {
+                    // No trusted directory yet: a retry could land anywhere.
+                    failedTransfer = nil
+                    errorMessage = "\(error.localizedDescription)\n\n\(SFTPUnanchoredTargetError().localizedDescription)"
+                    statusMessage = "\(attempt.request.title)目标目录未确认，未传输"
                 } else if error is SFTPTransferTargetChangedError {
                     // The batch can no longer be retried safely; the user must reselect.
                     failedTransfer = nil
@@ -1721,7 +1819,7 @@ final class MacSFTPController: ObservableObject {
                     statusMessage = "\(attempt.request.title)目标目录已变化，未传输"
                 } else {
                     failedTransfer = attempt
-                    errorMessage = "\(error.localizedDescription)\n\n批次未完成，部分项目可能已传输。可重新传输整个批次；不会自动重试。"
+                    errorMessage = "\(error.localizedDescription)\n\n批次未完成。下载不会留下未完成的文件；上传可能已传输部分项目。可重新传输整个批次；不会自动重试。"
                     statusMessage = "\(attempt.request.title)批次未完成"
                 }
             }

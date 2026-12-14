@@ -9,6 +9,12 @@ private final class TransferRetryProbe {
     var executions: [(ServerConnectionConfig, MacSFTPTransferRequest, SFTPConflictPolicy, Set<String>)] = []
     var existingNames: Set<String> = []
     var failNext = false
+    /// Next execution reports these items as not completed.
+    var partialNext: SFTPPartialTransferError?
+    /// Next listing fails like a dropped connection.
+    var failListNext = false
+    /// Remote names listed as directories.
+    var directoryNames: Set<String> = []
     var partiallyWritten: [String] = []
     var onList: (() -> Void)?
     /// Runs where production waits for host trust, just before writing.
@@ -30,16 +36,28 @@ private final class TransferRetryProbe {
         .init(list: { [self] config, path in
             listings.append((config, path))
             onList?()
+            if failListNext {
+                failListNext = false
+                throw SFTPError.commandFailed("fixture listing failed")
+            }
             if path == heldDirectoryPath {
                 return try await withCheckedThrowingContinuation { directoryContinuation = $0 }
             }
-            return .init(path: resolvedPath[path] ?? (path == "." ? "/original" : path),
-                         items: existingNames.sorted().map { item($0, directory: path) })
+            let directory = resolvedPath[path] ?? (path == "." ? "/original" : path)
+            return .init(path: directory,
+                         items: existingNames.sorted().map { item($0, directory: path) } + directoryNames.sorted().map {
+                             RemoteFileItem(path: RemotePath.child($0, of: path), name: $0, kind: .directory, size: 64,
+                                            permissions: "drwx------", owner: "fixture", group: "fixture", modifiedText: "Oct 7 12:00")
+                         })
         }, execute: { [self] config, request, policy, names, onProgress in
             executions.append((config, request, policy, names))
             progress = onProgress
             if holdExecution {
                 return try await withCheckedThrowingContinuation { continuation = $0 }
+            }
+            if let partial = partialNext {
+                partialNext = nil
+                throw partial
             }
             if failNext {
                 failNext = false
@@ -645,6 +663,101 @@ final class MacSFTPTransferRetryTests: XCTestCase {
         XCTAssertTrue(f.probe.executions.isEmpty)
         XCTAssertTrue(f.controller.showingConflict)
         XCTAssertEqual(try String(contentsOf: destination, encoding: .utf8), "user data")
+    }
+
+    func testFirstPreflightCannotMoveTheDirectoryTheUserIsLookingAt() async throws {
+        let f = try fixture()
+        defer { f.controller.close() }
+        // The browser shows /original; before the first preflight it now resolves elsewhere.
+        f.probe.resolvedPath["/original"] = "/other"
+        f.controller.upload(f.sources, policy: .overwrite)
+        await settle(f.controller)
+        XCTAssertTrue(f.probe.executions.isEmpty, "nothing is written to /other")
+        XCTAssertNil(f.controller.failedTransfer)
+        XCTAssertTrue(f.controller.errorMessage?.contains("/other") == true)
+    }
+
+    func testFirstPreflightFailureKeepsTheShownDirectoryPinnedForRetry() async throws {
+        let f = try fixture()
+        defer { f.controller.close() }
+        f.probe.failListNext = true
+        f.controller.upload(f.sources, policy: .overwrite)
+        await settle(f.controller)
+        XCTAssertNotNil(f.controller.failedTransfer)
+        f.probe.resolvedPath["/original"] = "/other"
+        f.controller.retryFailedTransfer()
+        await settle(f.controller)
+        XCTAssertTrue(f.probe.executions.isEmpty, "the retry does not adopt /other")
+        XCTAssertNil(f.controller.failedTransfer)
+    }
+
+    func testFirstPreflightFailureWithoutAShownDirectoryRequiresReselecting() async throws {
+        let f = try fixture()
+        defer { f.controller.close() }
+        f.controller.currentPath = "."
+        f.probe.failListNext = true
+        f.controller.upload(f.sources, policy: .overwrite)
+        await settle(f.controller)
+        XCTAssertTrue(f.probe.executions.isEmpty)
+        XCTAssertNil(f.controller.failedTransfer, "no trusted target to retry against")
+        XCTAssertTrue(f.controller.errorMessage?.contains("重新打开目标目录") == true)
+    }
+
+    func testOverwritingARemoteDirectoryIsBlockedAndOffersRenameOrSkip() async throws {
+        let f = try fixture()
+        defer { f.controller.close() }
+        f.probe.directoryNames = [f.sources[0].lastPathComponent]
+        f.controller.enqueueUploads(f.sources)
+        await settle(f.controller)
+        XCTAssertTrue(f.controller.showingConflict)
+        f.controller.resolveConflict(.overwrite)
+        await settle(f.controller)
+        XCTAssertTrue(f.probe.executions.isEmpty, "no put into the existing directory")
+        XCTAssertTrue(f.controller.showingConflict)
+        XCTAssertTrue(f.controller.overwriteBlocked)
+        f.controller.resolveConflict(.overwrite)
+        XCTAssertTrue(f.controller.showingConflict, "overwrite stays unavailable")
+        f.controller.resolveConflict(.rename)
+        await settle(f.controller)
+        XCTAssertEqual(f.probe.executions.last?.2, .rename)
+        XCTAssertFalse(f.controller.overwriteBlocked)
+    }
+
+    func testPartialFailureRetriesOnlyTheUnfinishedItems() async throws {
+        let f = try fixture()
+        defer { f.controller.close() }
+        f.probe.partialNext = SFTPPartialTransferError(completedCount: 1, skippedCount: 0, failures: [
+            .init(sourceIndex: 1, name: f.sources[1].lastPathComponent, reason: "dest open: Operation unsupported")
+        ])
+        f.controller.upload(f.sources, policy: .overwrite)
+        await settle(f.controller)
+        XCTAssertEqual(f.controller.failedTransfer?.request, .upload(localURLs: [f.sources[1]], remoteDirectory: "/original"))
+        XCTAssertTrue(f.controller.statusMessage.contains("1 项未完成"))
+        XCTAssertTrue(f.controller.errorMessage?.contains("Operation unsupported") == true)
+        f.controller.retryFailedTransfer()
+        await settle(f.controller)
+        XCTAssertEqual(f.probe.executions.last?.1, .upload(localURLs: [f.sources[1]], remoteDirectory: "/original"))
+        XCTAssertNil(f.controller.failedTransfer)
+    }
+
+    func testDownloadPlanRefusesToOverwriteAFolderOrALink() throws {
+        let f = try fixture()
+        defer { f.controller.close() }
+        let folder = f.root.appendingPathComponent("tree", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let link = f.root.appendingPathComponent("link.txt")
+        try FileManager.default.createSymbolicLink(at: link, withDestinationURL: f.sources[0])
+        let remoteTree = RemoteFileItem(path: "/original/tree", name: "tree", kind: .directory, size: 64,
+                                        permissions: "drwx------", owner: "fixture", group: "fixture", modifiedText: "")
+        XCTAssertThrowsError(try SFTPService.downloadPlan(
+            requests: [SFTPDownloadRequest(item: remoteTree, destination: folder)], policy: .overwrite)) {
+            XCTAssertTrue($0 is SFTPUnsafeOverwriteError)
+        }
+        XCTAssertThrowsError(try SFTPService.downloadPlan(
+            requests: [SFTPDownloadRequest(item: f.probe.item("link.txt"), destination: link)], policy: .overwrite))
+        let renamed = try SFTPService.downloadPlan(
+            requests: [SFTPDownloadRequest(item: remoteTree, destination: folder)], policy: .rename)
+        XCTAssertEqual(renamed.requests.first?.destination.lastPathComponent, "tree 2")
     }
 
     func testRouteChangeIsPartOfTheTransferEndpoint() {

@@ -233,6 +233,10 @@ struct SFTPDownloadPlan: Equatable, Sendable {
     let requests: [SFTPDownloadRequest]
     let totalBytes: Int64
     let skippedCount: Int
+    /// For each planned request, its index in the submitted batch.
+    var sourceIndices: [Int] = []
+    /// For each planned request, the existing regular file it replaces.
+    var replacing: [LocalFileIdentity?] = []
 }
 
 enum SFTPService {
@@ -257,6 +261,9 @@ enum SFTPService {
         return SFTPListingParser.parse(output, fallbackPath: path)
     }
 
+    /// Uploads into the pinned directory. `existing` is a fresh listing of
+    /// it (name -> kind). Each item is bracketed by checkpoints and checked
+    /// against a final listing taken in the same session.
     @discardableResult
     static func upload(
         localURLs: [URL],
@@ -264,15 +271,23 @@ enum SFTPService {
         config: ServerConnectionConfig,
         policy: SFTPConflictPolicy,
         existingNames: Set<String>,
+        existingKinds: [String: SFTPRemoteEntryKind] = [:],
         onProgress: (@Sendable (SFTPProgress) -> Void)? = nil
     ) async throws -> SFTPTransferSummary {
         try validatePath(remoteDirectory)
         for url in localURLs { try validatePath(url.path) }
-        var commands: [String] = []
+        func isDirectory(_ url: URL) -> Bool { LocalFileIdentity.read(url.resolvingSymlinksInPath())?.kind == .directory }
+        if policy == .overwrite {
+            var kinds = existingKinds
+            for name in existingNames where kinds[name] == nil { kinds[name] = .other }
+            let unsafe = SFTPUploadPlanner.unsafeOverwrites(localURLs: localURLs, existing: kinds, isDirectory: isDirectory)
+            if !unsafe.isEmpty { throw SFTPUnsafeOverwriteError(names: unsafe) }
+        }
+        var entries: [SFTPUploadPlanner.Entry] = []
         var totalBytes: Int64 = 0
         var skippedCount = 0
         var reservedNames = existingNames
-        for url in localURLs {
+        for (index, url) in localURLs.enumerated() {
             var name = url.lastPathComponent
             if reservedNames.contains(name) {
                 switch policy {
@@ -286,22 +301,44 @@ enum SFTPService {
                 }
             }
             reservedNames.insert(name)
-            let destination = RemotePath.child(name, of: remoteDirectory)
-            totalBytes += LocalTransferMeasure.size(of: url)
-            var isDirectory: ObjCBool = false
-            FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory)
-            let flag = isDirectory.boolValue ? "put -pR" : "put -p"
-            commands.append("\(flag) \(quote(url.path)) \(quote(destination))")
+            let size = LocalTransferMeasure.size(of: url)
+            totalBytes += size
+            entries.append(.init(sourceIndex: index, localURL: url, remoteName: name,
+                                 isDirectory: isDirectory(url), localSize: size))
         }
-        guard !commands.isEmpty else { return .init(completedCount: 0, skippedCount: skippedCount) }
-        try await runTransfer(
+        guard !entries.isEmpty else { return .init(completedCount: 0, skippedCount: skippedCount) }
+        let checkpoints = SFTPCheckpoints()
+        let commands = checkpoints.bracket(entries.map { entry in
+            "\(entry.isDirectory ? "put -pR" : "put -p") \(quote(entry.localURL.path)) \(quote(RemotePath.child(entry.remoteName, of: remoteDirectory)))"
+        }) + ["cd \(quote(remoteDirectory))", "pwd", "ls -la"]
+        let result = try await runTransfer(
             config: config,
             commands: commands,
             totalBytes: totalBytes,
             message: localURLs.count == 1 ? "正在上传 \(localURLs[0].lastPathComponent)" : "正在上传 \(localURLs.count) 个项目",
             onProgress: onProgress
         )
-        return .init(completedCount: commands.count, skippedCount: skippedCount)
+        // The final listing counts only if the session got there cleanly and
+        // it lists the pinned directory itself.
+        var finalListing: [String: (kind: SFTPRemoteEntryKind, size: Int64)]?
+        if checkpoints.trailing(stderr: result.error, itemCount: entries.count)?.isEmpty == true,
+           (try? SFTPCommandOutput.requireWorkingDirectory(in: result.output)) != nil {
+            let listing = SFTPListingParser.parse(result.output, fallbackPath: "")
+            if SFTPTransferTargetPin.normalized(listing.path) == SFTPTransferTargetPin.normalized(remoteDirectory) {
+                finalListing = Dictionary(listing.items.map { item in
+                    (item.name, (kind: item.kind == .file ? .file : item.kind == .directory ? .directory : .other,
+                                 size: item.size))
+                }) { first, _ in first }
+            }
+        }
+        let outcome = SFTPUploadPlanner.verify(
+            entries, evidence: checkpoints.evidence(stderr: result.error, itemCount: entries.count),
+            finalListing: finalListing)
+        guard outcome.failures.isEmpty else {
+            throw SFTPPartialTransferError(completedCount: outcome.completed, skippedCount: skippedCount,
+                                           failures: outcome.failures)
+        }
+        return .init(completedCount: outcome.completed, skippedCount: skippedCount)
     }
 
     @discardableResult
@@ -320,6 +357,9 @@ enum SFTPService {
         )
     }
 
+    /// Downloads into same-volume staging, then places only items whose
+    /// transcript is clean and whose staged copy matches the listing. A name
+    /// that appears during the transfer is never overwritten.
     @discardableResult
     static func download(
         requests: [SFTPDownloadRequest],
@@ -328,25 +368,37 @@ enum SFTPService {
         onProgress: (@Sendable (SFTPProgress) -> Void)? = nil
     ) async throws -> SFTPTransferSummary {
         let plan = try downloadPlan(requests: requests, policy: policy)
-        let commands = plan.requests.map { request in
-            let flag = request.item.isDirectory ? "get -pR" : "get -p"
-            return "\(flag) \(quote(request.item.path)) \(quote(request.destination.path))"
+        guard !plan.requests.isEmpty else { return .init(completedCount: 0, skippedCount: plan.skippedCount) }
+        let items = plan.requests.enumerated().map { index, request in
+            SFTPStagedDownload(
+                sourceIndex: plan.sourceIndices[index], name: request.item.name, remotePath: request.item.path,
+                isDirectory: request.item.isDirectory,
+                expectedSize: request.item.kind == .file ? request.item.size : nil,
+                destination: request.destination, replacing: plan.replacing[index])
         }
-        guard !commands.isEmpty else { return .init(completedCount: 0, skippedCount: plan.skippedCount) }
-        // A leftover from an interrupted attempt must not pass as a new download.
-        let before = plan.requests.map { LocalFileStamp.read($0.destination) }
-        try await runTransfer(
-            config: config,
-            commands: commands,
-            totalBytes: plan.totalBytes,
-            message: requests.count == 1 ? "正在下载 \(requests[0].item.name)" : "正在下载 \(requests.count) 个项目",
-            onProgress: onProgress
-        )
-        for (request, stamp) in zip(plan.requests, before)
-        where !LocalFileStamp.showsNewWrite(before: stamp, after: LocalFileStamp.read(request.destination)) {
-            throw SFTPError.commandFailed("传输未完成，未将半成品或原有文件标为成功：\(request.destination.lastPathComponent)")
+        let batch = try SFTPDownloadBatch(items: items, onNewConflict: policy == .rename ? .rename
+                                          : policy == .skip ? .skip : .fail)
+        let result: ProcessRunResult
+        do {
+            result = try await runTransfer(
+                config: config,
+                commands: batch.commands,
+                totalBytes: plan.totalBytes,
+                message: requests.count == 1 ? "正在下载 \(requests[0].item.name)" : "正在下载 \(requests.count) 个项目",
+                onProgress: onProgress
+            )
+        } catch {
+            // Failed or cancelled session: nothing is placed, originals untouched.
+            batch.discard()
+            throw error
         }
-        return .init(completedCount: plan.requests.count, skippedCount: plan.skippedCount)
+        let outcome = batch.finish(stderr: result.error)
+        let skipped = plan.skippedCount + outcome.skipped
+        guard outcome.failures.isEmpty else {
+            throw SFTPPartialTransferError(completedCount: outcome.completed, skippedCount: skipped,
+                                           failures: outcome.failures)
+        }
+        return .init(completedCount: outcome.completed, skippedCount: skipped)
     }
 
     /// Reserve destinations before starting the SFTP batch, so a renamed earlier
@@ -375,10 +427,14 @@ enum SFTPService {
         func isOccupied(_ url: URL) -> Bool {
             fm.fileExists(atPath: url.path) || reservedTargets.contains(targetKey(url))
         }
-        for request in requests {
+        var sourceIndices: [Int] = []
+        var replacing: [LocalFileIdentity?] = []
+        var unsafe: [String] = []
+        for (index, request) in requests.enumerated() {
             try validatePath(request.item.path)
             try validatePath(request.destination.path)
             var destination = request.destination
+            var replaced: LocalFileIdentity?
             if isOccupied(destination) {
                 switch policy {
                 case .skip:
@@ -387,14 +443,24 @@ enum SFTPService {
                 case .rename:
                     destination = uniquedLocalURL(destination, isOccupied: isOccupied)
                 case .overwrite:
-                    break
+                    // Only a regular file can be replaced in place by a file;
+                    // a folder would be merged or nested, a link followed.
+                    let existing = LocalFileIdentity.read(destination)
+                    if request.item.isDirectory || (existing != nil && existing?.kind != .regular) {
+                        unsafe.append(destination.lastPathComponent)
+                    }
+                    replaced = existing
                 }
             }
             reservedTargets.insert(targetKey(destination))
             planned.append(SFTPDownloadRequest(item: request.item, destination: destination))
+            sourceIndices.append(index)
+            replacing.append(replaced)
             if request.item.kind == .file { totalBytes += max(0, request.item.size) }
         }
-        return SFTPDownloadPlan(requests: planned, totalBytes: totalBytes, skippedCount: skippedCount)
+        if !unsafe.isEmpty { throw SFTPUnsafeOverwriteError(names: unsafe) }
+        return SFTPDownloadPlan(requests: planned, totalBytes: totalBytes, skippedCount: skippedCount,
+                                sourceIndices: sourceIndices, replacing: replacing)
     }
 
     static func createDirectory(
@@ -479,21 +545,17 @@ enum SFTPService {
                            onProgress: (@Sendable (SFTPProgress) -> Void)? = nil) async throws {
         try validatePath(path)
         try validatePath(localURL.path)
-        try await runTransfer(config: config,
-            commands: ["put \(preserveLocalAttributes ? "-p " : "")\(quote(localURL.path)) \(quote(path))"],
+        let checkpoints = SFTPCheckpoints()
+        let result = try await runTransfer(config: config,
+            commands: checkpoints.bracket(["put \(preserveLocalAttributes ? "-p " : "")\(quote(localURL.path)) \(quote(path))"]),
             totalBytes: LocalTransferMeasure.size(of: localURL),
             message: "正在上传 \(localURL.lastPathComponent)", onProgress: onProgress)
+        if let reason = SFTPCheckpoints.reason(checkpoints.evidence(stderr: result.error, itemCount: 1)[0]) {
+            throw SFTPError.commandFailed(reason)
+        }
     }
 
-    static func quote(_ value: String) -> String {
-        // Quoted OpenSSH SFTP tokens preserve literal glob characters; escape only the token delimiters.
-        var result = "\""
-        for character in value {
-            if "\\\"".contains(character) { result.append("\\") }
-            result.append(character)
-        }
-        return result + "\""
-    }
+    static func quote(_ value: String) -> String { SFTPCommandText.quote(value) }
 
     static func validatePath(_ path: String) throws {
         guard !path.isEmpty, !path.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
@@ -528,7 +590,7 @@ enum SFTPService {
         totalBytes: Int64,
         message: String,
         onProgress: (@Sendable (SFTPProgress) -> Void)?
-    ) async throws {
+    ) async throws -> ProcessRunResult {
         let interval = PerformanceTrace.begin(.sftpTransfer)
         defer { PerformanceTrace.end(interval) }
         if let onProgress {
@@ -542,7 +604,8 @@ enum SFTPService {
                 isIndeterminate: true
             ))
         }
-        _ = try await run(
+        // Transfers judge each item from checkpoints, not from keywords.
+        return try await runSession(
             config: config,
             commands: commands,
             totalTimeout: 21_600
@@ -554,6 +617,18 @@ enum SFTPService {
         commands: [String],
         totalTimeout: TimeInterval = 60
     ) async throws -> String {
+        let result = try await runSession(config: config, commands: commands, totalTimeout: totalTimeout)
+        if let commandError = SFTPCommandOutput.firstError(in: result.output + "\n" + result.error) {
+            throw SFTPError.commandFailed(commandError)
+        }
+        return result.output
+    }
+
+    private static func runSession(
+        config: ServerConnectionConfig,
+        commands: [String],
+        totalTimeout: TimeInterval
+    ) async throws -> ProcessRunResult {
         let stdin = Data((commands + ["bye"]).joined(separator: "\n").appending("\n").utf8)
         do {
             let plan = try SystemOpenSSHConnectionProvider().launchPlan(
@@ -576,15 +651,12 @@ enum SFTPService {
                     cleanupPaths: plan.cleanupPaths
                 )
             )
-            if let commandError = SFTPCommandOutput.firstError(in: result.output + "\n" + result.error) {
-                throw SFTPError.commandFailed(commandError)
-            }
             EventLogStore.append(
                 serverID: config.id,
                 module: .sftp,
-                message: "SFTP 命令完成"
+                message: "SFTP 会话结束"
             )
-            return result.output
+            return result
         } catch is CancellationError {
             throw SFTPError.cancelled
         } catch let error as ConnectionError {

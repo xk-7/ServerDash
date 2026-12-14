@@ -12,6 +12,15 @@ final class SFTPTransferTargetPinTests: XCTestCase {
         XCTAssertEqual(pin.resolvedDirectory, "/original")
     }
 
+    func testAnchoredPinRejectsEvenTheFirstListingElsewhere() throws {
+        // The UI showed /base; the first preflight now resolves to /other.
+        var pin = SFTPTransferTargetPin(anchor: "/base/")
+        XCTAssertThrowsError(try pin.confirm(requested: "/base", listed: "/other")) {
+            XCTAssertEqual($0 as? SFTPTransferTargetChangedError, .init(expected: "/base", actual: "/other"))
+        }
+        XCTAssertEqual(try pin.confirm(requested: "/base", listed: "/base"), "/base")
+    }
+
     func testUnchangedRecheckKeepsTheResolvedDirectory() throws {
         var pin = SFTPTransferTargetPin()
         _ = try pin.confirm(requested: "~/link", listed: "/original")
@@ -79,40 +88,271 @@ final class SFTPCommandOutputTests: XCTestCase {
     }
 }
 
-/// Uses only files in a fresh temporary directory.
-final class SFTPDownloadCompletionEvidenceTests: XCTestCase {
-    private func temporaryFile(_ contents: String) throws -> URL {
+final class SFTPCheckpointTests: XCTestCase {
+    private let checkpoints = SFTPCheckpoints(id: UUID(uuidString: "00000000-0000-0000-0000-0000000000AB")!)
+
+    /// What OpenSSH's sftp prints for a failed `lcd` checkpoint.
+    private func mark(_ index: Int) -> String {
+        "Couldn't change local directory to \"/.\(checkpoints.token)-\(index)\": No such file or directory"
+    }
+
+    func testCommandsBracketEveryItem() {
+        let commands = checkpoints.bracket(["get a", "get b"])
+        XCTAssertEqual(commands.count, 5)
+        XCTAssertEqual(commands[1], "get a")
+        XCTAssertEqual(commands[0], "lcd \"/.\(checkpoints.token)-0\"")
+        XCTAssertEqual(commands[4], "lcd \"/.\(checkpoints.token)-2\"")
+    }
+
+    func testCleanSegmentsSucceedAndBannersBeforeTheFirstCheckpointAreIgnored() {
+        let stderr = ["Welcome banner: do not use", "Connected to fixture.", mark(0), mark(1), mark(2)].joined(separator: "\n")
+        XCTAssertEqual(checkpoints.evidence(stderr: stderr, itemCount: 2), [.clean, .clean])
+        XCTAssertEqual(checkpoints.trailing(stderr: stderr, itemCount: 2), [])
+    }
+
+    func testAnyDiagnosticBetweenCheckpointsFailsThatItemOnly() {
+        // Real transcripts where sftp exited 0 (partial read, refused open,
+        // canonicalization, local disk full).
+        let stderr = [mark(0), mark(1),
+                      "read remote \"/base/B\" : Operation unsupported", mark(2),
+                      "dest open \"/base/C\": Operation unsupported", mark(3),
+                      "path canonicalization failed", mark(4),
+                      "write local \"/tmp/E\": No space left on device", mark(5)].joined(separator: "\n")
+        let evidence = checkpoints.evidence(stderr: stderr, itemCount: 5)
+        XCTAssertEqual(evidence[0], .clean)
+        XCTAssertEqual(evidence[1], .failed("read remote \"/base/B\" : Operation unsupported"))
+        XCTAssertEqual(evidence[2], .failed("dest open \"/base/C\": Operation unsupported"))
+        XCTAssertEqual(evidence[3], .failed("path canonicalization failed"))
+        XCTAssertEqual(evidence[4], .failed("write local \"/tmp/E\": No space left on device"))
+    }
+
+    func testFileNamesThatLookLikeErrorsDoNotFailAnItemWithoutDiagnostics() {
+        // Item names only ever appear on stdout; a clean stderr segment is success.
+        let stderr = [mark(0), mark(1)].joined(separator: "\n")
+        XCTAssertEqual(checkpoints.evidence(stderr: stderr, itemCount: 1), [.clean])
+    }
+
+    func testSessionEndingMidBatchFailsTheRunningAndLaterItems() {
+        let stderr = [mark(0), mark(1), "Connection closed"].joined(separator: "\n")
+        XCTAssertEqual(checkpoints.evidence(stderr: stderr, itemCount: 3), [.clean, .interrupted, .notReached])
+        XCTAssertNil(checkpoints.trailing(stderr: stderr, itemCount: 3))
+    }
+
+    func testCheckpointOneIsNotConfusedWithCheckpointTen() {
+        let stderr = ([mark(0)] + (1...10).map { mark($0) }).joined(separator: "\n")
+        XCTAssertEqual(checkpoints.evidence(stderr: stderr, itemCount: 10), Array(repeating: .clean, count: 10))
+        let missingOne = ([mark(0)] + (2...11).map { mark($0) }).joined(separator: "\n")
+        XCTAssertEqual(checkpoints.evidence(stderr: missingOne, itemCount: 11).first, .interrupted)
+    }
+
+    func testAnotherSessionsCheckpointsAreIgnored() {
+        let other = SFTPCheckpoints()
+        let stderr = "Couldn't change local directory to \"/.\(other.token)-0\": x\n" + mark(0) + "\n" + mark(1)
+        XCTAssertEqual(checkpoints.evidence(stderr: stderr, itemCount: 1), [.clean])
+    }
+}
+
+final class SFTPLocalPlacementTests: XCTestCase {
+    private func directory() throws -> URL {
         let root = FileManager.default.temporaryDirectory
-            .appendingPathComponent("serverdash-evidence-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("serverdash-placement-\(UUID().uuidString)", isDirectory: true)
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
-        let url = root.appendingPathComponent("report.csv")
-        try Data(contents.utf8).write(to: url)
-        return url
+        return root
     }
 
-    func testAnUntouchedLeftoverFileIsNotCompletionEvidence() throws {
-        let url = try temporaryFile("partial")
-        let before = LocalFileStamp.read(url)
-        XCTAssertNotNil(before)
-        XCTAssertFalse(LocalFileStamp.showsNewWrite(before: before, after: LocalFileStamp.read(url)))
+    private func write(_ text: String, _ url: URL) throws { try Data(text.utf8).write(to: url) }
+    private func read(_ url: URL) throws -> String { try String(contentsOf: url, encoding: .utf8) }
+
+    func testPlaceNewNeverReplacesAFileCreatedByAnotherWriter() throws {
+        let root = try directory()
+        let staged = root.appendingPathComponent("staged"), target = root.appendingPathComponent("B")
+        try write("bbbbbbbb", staged)
+        try write("OTHER WRITER", target)
+        XCTAssertThrowsError(try LocalPlacement.placeNew(staged, at: target)) { XCTAssertTrue($0 is LocalPlacement.OccupiedError) }
+        XCTAssertEqual(try read(target), "OTHER WRITER")
+        try FileManager.default.removeItem(at: target)
+        try LocalPlacement.placeNew(staged, at: target)
+        XCTAssertEqual(try read(target), "bbbbbbbb")
+        XCTAssertNil(LocalFileIdentity.read(staged))
     }
 
-    func testRewritingTheSameFileInPlaceIsCompletionEvidence() throws {
-        let url = try temporaryFile("partial")
-        let before = LocalFileStamp.read(url)
-        let handle = try FileHandle(forWritingTo: url)
-        try handle.truncate(atOffset: 0)
-        try handle.write(contentsOf: Data("complete".utf8))
-        try handle.close()
-        XCTAssertTrue(LocalFileStamp.showsNewWrite(before: before, after: LocalFileStamp.read(url)))
+    func testApprovedReplacementSwapsOnlyTheApprovedFile() throws {
+        let root = try directory()
+        let staged = root.appendingPathComponent("staged"), target = root.appendingPathComponent("B")
+        try write("new", staged)
+        try write("old", target)
+        let approved = try XCTUnwrap(LocalFileIdentity.read(target))
+        try LocalPlacement.replace(staged, approved: approved, at: target)
+        XCTAssertEqual(try read(target), "new")
+        XCTAssertNil(LocalFileIdentity.read(staged), "the replaced file is removed")
     }
 
-    func testANewFileIsEvidenceAndAMissingOneIsNot() throws {
-        let url = try temporaryFile("x")
-        XCTAssertTrue(LocalFileStamp.showsNewWrite(before: nil, after: LocalFileStamp.read(url)))
-        try FileManager.default.removeItem(at: url)
-        XCTAssertFalse(LocalFileStamp.showsNewWrite(before: nil, after: LocalFileStamp.read(url)))
+    func testReplacementRefusesAFileReplacedAfterApproval() throws {
+        let root = try directory()
+        let staged = root.appendingPathComponent("staged"), target = root.appendingPathComponent("B")
+        try write("new", staged)
+        try write("old", target)
+        let approved = try XCTUnwrap(LocalFileIdentity.read(target))
+        try FileManager.default.removeItem(at: target)
+        try write("someone else", target)
+        XCTAssertThrowsError(try LocalPlacement.replace(staged, approved: approved, at: target))
+        XCTAssertEqual(try read(target), "someone else")
+    }
+
+    func testReplacementNeverWritesThroughASymlinkSwappedIn() throws {
+        let root = try directory()
+        let staged = root.appendingPathComponent("staged"), target = root.appendingPathComponent("B")
+        let protected = root.appendingPathComponent("protected")
+        try write("new", staged)
+        try write("old", target)
+        try write("protected data", protected)
+        let approved = try XCTUnwrap(LocalFileIdentity.read(target))
+        try FileManager.default.removeItem(at: target)
+        try FileManager.default.createSymbolicLink(at: target, withDestinationURL: protected)
+        XCTAssertThrowsError(try LocalPlacement.replace(staged, approved: approved, at: target))
+        XCTAssertEqual(try read(protected), "protected data")
+        XCTAssertEqual(LocalFileIdentity.read(target)?.kind, .symlink)
+    }
+}
+
+final class SFTPDownloadBatchTests: XCTestCase {
+    private func directory() throws -> URL {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("serverdash-batch-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: root) }
+        return root
+    }
+
+    private func item(_ index: Int, _ name: String, in root: URL, size: Int64 = 8, replacing: LocalFileIdentity? = nil,
+                      directory: Bool = false) -> SFTPStagedDownload {
+        .init(sourceIndex: index, name: name, remotePath: "/base/\(name)", isDirectory: directory,
+              expectedSize: directory ? nil : size, destination: root.appendingPathComponent(name), replacing: replacing)
+    }
+
+    private func cleanTranscript(_ batch: SFTPDownloadBatch) -> String {
+        (0...batch.items.count).map {
+            "Couldn't change local directory to \"/.\(batch.checkpoints.token)-\($0)\": No such file or directory"
+        }.joined(separator: "\n")
+    }
+
+    private func contents(_ root: URL) throws -> [String] {
+        try FileManager.default.contentsOfDirectory(atPath: root.path).sorted()
+    }
+
+    func testANewFileCreatedDuringTheTransferIsKeptAndReportedNotOverwritten() throws {
+        let root = try directory()
+        let batch = try SFTPDownloadBatch(items: [item(0, "A", in: root), item(1, "B", in: root)], onNewConflict: .fail)
+        XCTAssertTrue(batch.commands.contains { $0.hasPrefix("get -p \"/base/A\"") && $0.contains(".serverdash-download-") })
+        // sftp wrote both staged copies; meanwhile another writer created B.
+        for staged in batch.stagedURLs { try Data("abcdefgh".utf8).write(to: staged) }
+        try Data("OTHER WRITER".utf8).write(to: root.appendingPathComponent("B"))
+        let outcome = batch.finish(stderr: cleanTranscript(batch))
+        XCTAssertEqual(outcome.completed, 1)
+        XCTAssertEqual(outcome.failures.map(\.sourceIndex), [1])
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("B"), encoding: .utf8), "OTHER WRITER")
+        XCTAssertEqual(try contents(root), ["A", "B"], "staging is removed")
+    }
+
+    func testRenamePolicyPlacesNextToANameThatAppearedDuringTheTransfer() throws {
+        let root = try directory()
+        let batch = try SFTPDownloadBatch(items: [item(0, "B 2", in: root)], onNewConflict: .rename)
+        try Data("abcdefgh".utf8).write(to: batch.stagedURLs[0])
+        try Data("OTHER WRITER".utf8).write(to: root.appendingPathComponent("B 2"))
+        let outcome = batch.finish(stderr: cleanTranscript(batch))
+        XCTAssertEqual(outcome.completed, 1)
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("B 2"), encoding: .utf8), "OTHER WRITER")
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("B 2 2"), encoding: .utf8), "abcdefgh")
+    }
+
+    func testPartialReadThatExitedZeroLeavesTheOriginalUntouched() throws {
+        let root = try directory()
+        let target = root.appendingPathComponent("B")
+        try Data("unfinished".utf8).write(to: target)
+        let approved = LocalFileIdentity.read(target)
+        let batch = try SFTPDownloadBatch(items: [item(0, "A", in: root), item(1, "B", in: root, replacing: approved)],
+                                          onNewConflict: .fail)
+        try Data("abcdefgh".utf8).write(to: batch.stagedURLs[0])
+        try Data("abc".utf8).write(to: batch.stagedURLs[1])
+        let token = batch.checkpoints.token
+        let stderr = ["Couldn't change local directory to \"/.\(token)-0\": x",
+                      "Couldn't change local directory to \"/.\(token)-1\": x",
+                      "read remote \"/base/B\" : Operation unsupported",
+                      "Couldn't change local directory to \"/.\(token)-2\": x"].joined(separator: "\n")
+        let outcome = batch.finish(stderr: stderr)
+        XCTAssertEqual(outcome.completed, 1)
+        XCTAssertEqual(outcome.failures.first?.sourceIndex, 1)
+        XCTAssertEqual(try String(contentsOf: target, encoding: .utf8), "unfinished")
+    }
+
+    func testShortCopyWithACleanTranscriptIsStillNotSuccess() throws {
+        let root = try directory()
+        let batch = try SFTPDownloadBatch(items: [item(0, "A", in: root)], onNewConflict: .fail)
+        try Data("abc".utf8).write(to: batch.stagedURLs[0])
+        let outcome = batch.finish(stderr: cleanTranscript(batch))
+        XCTAssertEqual(outcome.completed, 0)
+        XCTAssertTrue(outcome.failures[0].reason.contains("大小不一致"))
+        XCTAssertEqual(try contents(root), [])
+    }
+
+    func testDiscardRemovesOnlyStagingAndKeepsExistingFiles() throws {
+        let root = try directory()
+        try Data("keep".utf8).write(to: root.appendingPathComponent("B"))
+        let batch = try SFTPDownloadBatch(items: [item(0, "A", in: root)], onNewConflict: .fail)
+        try Data("abcdefgh".utf8).write(to: batch.stagedURLs[0])
+        batch.discard()
+        XCTAssertEqual(try contents(root), ["B"])
+    }
+
+    func testADirectoryIsPlacedWholeUnderItsOwnName() throws {
+        let root = try directory()
+        let batch = try SFTPDownloadBatch(items: [item(0, "tree", in: root, directory: true)], onNewConflict: .fail)
+        try FileManager.default.createDirectory(at: batch.stagedURLs[0].appendingPathComponent("sub"),
+                                                withIntermediateDirectories: true)
+        try Data("12".utf8).write(to: batch.stagedURLs[0].appendingPathComponent("sub/x"))
+        let outcome = batch.finish(stderr: cleanTranscript(batch))
+        XCTAssertEqual(outcome.completed, 1)
+        XCTAssertEqual(try String(contentsOf: root.appendingPathComponent("tree/sub/x"), encoding: .utf8), "12")
+        XCTAssertEqual(try contents(root), ["tree"])
+    }
+}
+
+final class SFTPUploadPlannerTests: XCTestCase {
+    private func url(_ name: String) -> URL { URL(fileURLWithPath: "/tmp/fixture/\(name)") }
+
+    func testOverwriteIsOfferedOnlyFileOverFile() {
+        let unsafe = SFTPUploadPlanner.unsafeOverwrites(
+            localURLs: [url("a.txt"), url("tree"), url("file-over-dir"), url("link"), url("new")],
+            existing: ["a.txt": .file, "tree": .directory, "file-over-dir": .directory, "link": .other],
+            isDirectory: { $0.lastPathComponent == "tree" })
+        XCTAssertEqual(unsafe, ["tree", "file-over-dir", "link"])
+        let dirOverFile = SFTPUploadPlanner.unsafeOverwrites(localURLs: [url("tree")], existing: ["tree": .file],
+                                                             isDirectory: { _ in true })
+        XCTAssertEqual(dirOverFile, ["tree"])
+    }
+
+    func testVerificationNeedsACleanSegmentAndAMatchingFinalListing() {
+        let entries: [SFTPUploadPlanner.Entry] = [
+            .init(sourceIndex: 0, localURL: url("A"), remoteName: "A", isDirectory: false, localSize: 8),
+            .init(sourceIndex: 1, localURL: url("B"), remoteName: "B", isDirectory: false, localSize: 8),
+            .init(sourceIndex: 2, localURL: url("C"), remoteName: "C", isDirectory: false, localSize: 8),
+            .init(sourceIndex: 3, localURL: url("tree"), remoteName: "tree", isDirectory: true, localSize: 2),
+        ]
+        let outcome = SFTPUploadPlanner.verify(
+            entries, evidence: [.clean, .failed("dest open \"/base/B\": Operation unsupported"), .clean, .clean],
+            finalListing: ["A": (.file, 8), "C": (.file, 3), "tree": (.directory, 64)])
+        XCTAssertEqual(outcome.completed, 2)
+        XCTAssertEqual(outcome.failures.map(\.sourceIndex), [1, 2])
+    }
+
+    func testWithoutAFinalListingNothingCountsAsUploaded() {
+        let entries: [SFTPUploadPlanner.Entry] = [
+            .init(sourceIndex: 0, localURL: url("A"), remoteName: "A", isDirectory: false, localSize: 8)
+        ]
+        let outcome = SFTPUploadPlanner.verify(entries, evidence: [.clean], finalListing: nil)
+        XCTAssertEqual(outcome.completed, 0)
+        XCTAssertEqual(outcome.failures.count, 1)
     }
 }
 

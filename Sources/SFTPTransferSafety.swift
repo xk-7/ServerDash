@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// A remote upload directory that resolved somewhere other than the location
@@ -12,14 +13,21 @@ struct SFTPTransferTargetChangedError: LocalizedError, Equatable, Sendable {
     }
 }
 
-/// Pins an upload batch to the directory its first listing resolved to.
+/// Pins an upload batch to the directory shown when the user chose it, or,
+/// without such an anchor, to the directory its first listing resolved to.
 ///
-/// Only the first listing may turn a relative or aliased directory into an
-/// absolute target. Every later recheck (conflict confirmation, whole-batch
+/// Only a first listing without an anchor may turn a relative directory into
+/// an absolute target. Every later recheck (conflict confirmation, whole-batch
 /// retry) must resolve to the same target or the transfer stops before any
 /// write, so overwrite consent can never move to another location.
 struct SFTPTransferTargetPin: Equatable, Sendable {
     private(set) var resolvedDirectory: String?
+
+    init() {}
+
+    /// Pins to a directory the user already sees: an absolute path that came
+    /// from a listing. Every check, including the first, must resolve to it.
+    init(anchor: String) { resolvedDirectory = Self.normalized(anchor) }
 
     mutating func confirm(requested: String, listed: String) throws -> String {
         let actual = Self.normalized(listed)
@@ -81,35 +89,6 @@ enum SFTPCommandOutput {
     }
 }
 
-/// Identity and change time of a local file. A download only counts as
-/// complete when its destination was newly created or demonstrably rewritten;
-/// a leftover file from an interrupted attempt is not evidence.
-struct LocalFileStamp: Equatable, Sendable {
-    let device: UInt64
-    let inode: UInt64
-    let size: Int64
-    let changeSeconds: Int
-    let changeNanoseconds: Int
-    let modificationSeconds: Int
-    let modificationNanoseconds: Int
-
-    static func read(_ url: URL) -> LocalFileStamp? {
-        var info = stat()
-        guard lstat(url.path, &info) == 0 else { return nil }
-        return LocalFileStamp(
-            device: UInt64(info.st_dev), inode: UInt64(info.st_ino), size: Int64(info.st_size),
-            changeSeconds: Int(info.st_ctimespec.tv_sec), changeNanoseconds: Int(info.st_ctimespec.tv_nsec),
-            modificationSeconds: Int(info.st_mtimespec.tv_sec), modificationNanoseconds: Int(info.st_mtimespec.tv_nsec)
-        )
-    }
-
-    static func showsNewWrite(before: LocalFileStamp?, after: LocalFileStamp?) -> Bool {
-        guard let after else { return false }
-        guard let before else { return true }
-        return after != before
-    }
-}
-
 /// Overwrite consent is explicit and per name. "No conflict at preflight" is
 /// not consent: a same-name item that appears before writing is protected.
 struct SFTPOverwriteApproval: Equatable, Sendable {
@@ -126,5 +105,411 @@ struct SFTPOverwriteApproval: Equatable, Sendable {
     /// Skip and rename are recomputed from fresh names and never replace data.
     func requiresReconfirmation(overwrites: Bool, current: Set<String>) -> Bool {
         overwrites && !current.isSubset(of: approved)
+    }
+}
+
+/// An overwrite that cannot be done in place without merging into, nesting
+/// under or writing through another item. Nothing was written.
+struct SFTPUnsafeOverwriteError: LocalizedError, Equatable, Sendable {
+    let names: [String]
+    var errorDescription: String? {
+        "以下同名项目无法安全覆盖（文件夹、类型不同或链接）：\(names.joined(separator: "、"))。未写入任何内容。请选择“重命名”或“跳过”。"
+    }
+}
+
+/// Some items of a batch did not complete. Completed items are in place;
+/// failed ones were not placed (downloads) or could not be verified (uploads).
+struct SFTPPartialTransferError: LocalizedError, Equatable, Sendable {
+    struct Failure: Equatable, Sendable {
+        /// Index into the batch the caller submitted, for a targeted retry.
+        let sourceIndex: Int
+        let name: String
+        let reason: String
+    }
+
+    let completedCount: Int
+    let skippedCount: Int
+    let failures: [Failure]
+
+    var errorDescription: String? {
+        let lines = failures.prefix(5).map { "· \($0.name)：\($0.reason)" }
+        let more = failures.count > 5 ? "\n· 另有 \(failures.count - 5) 项" : ""
+        return "\(failures.count) 项未完成（已完成 \(completedCount) 项）：\n" + lines.joined(separator: "\n") + more
+    }
+}
+
+enum SFTPCommandText {
+    /// Quoted OpenSSH SFTP tokens preserve literal glob characters; only the
+    /// token delimiters are escaped.
+    static func quote(_ value: String) -> String {
+        var result = "\""
+        for character in value {
+            if "\\\"".contains(character) { result.append("\\") }
+            result.append(character)
+        }
+        return result + "\""
+    }
+}
+
+/// Per-item evidence from an interactive sftp transcript.
+///
+/// Commands arrive on stdin, so sftp keeps going after a failed command and
+/// may still exit 0. Each item is bracketed by a local `lcd` into a unique
+/// path that cannot exist; sftp reports each of those on stderr, in order,
+/// and nothing else is written to stderr by a successful transfer. Any other
+/// stderr line between two checkpoints belongs to that item and fails it,
+/// whatever its wording. Lines before the first checkpoint (banners,
+/// "Connected to") are not attributed to any item.
+struct SFTPCheckpoints: Sendable {
+    enum Evidence: Equatable, Sendable {
+        case clean
+        case failed(String)
+        /// The item started but the session ended before its closing checkpoint.
+        case interrupted
+        /// The session ended before the item started.
+        case notReached
+    }
+
+    let token: String
+
+    init(id: UUID = UUID()) { token = "serverdash-checkpoint-\(id.uuidString)" }
+
+    func command(_ index: Int) -> String { "lcd \(SFTPCommandText.quote("/.\(token)-\(index)"))" }
+
+    /// item commands bracketed: cp0, item0, cp1, ..., item(n-1), cp(n).
+    func bracket(_ itemCommands: [String]) -> [String] {
+        var commands: [String] = []
+        for (index, command) in itemCommands.enumerated() {
+            commands.append(self.command(index))
+            commands.append(command)
+        }
+        commands.append(self.command(itemCommands.count))
+        return commands
+    }
+
+    private func positions(in lines: [String], count: Int) -> [Int?] {
+        var positions = [Int?](repeating: nil, count: count + 1)
+        var cursor = 0
+        for index in 0...count {
+            let marker = "/.\(token)-\(index)\""
+            guard cursor <= lines.count,
+                  let found = lines[cursor...].firstIndex(where: { $0.contains(marker) }) else { break }
+            positions[index] = found
+            cursor = found + 1
+        }
+        return positions
+    }
+
+    private static func lines(_ text: String) -> [String] {
+        text.split(whereSeparator: \.isNewline).map(String.init)
+    }
+
+    func evidence(stderr: String, itemCount: Int) -> [Evidence] {
+        let lines = Self.lines(stderr)
+        let positions = positions(in: lines, count: itemCount)
+        return (0..<itemCount).map { index in
+            guard let start = positions[index] else { return .notReached }
+            guard let end = positions[index + 1] else { return .interrupted }
+            let diagnostics = lines[(start + 1)..<end]
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }
+            return diagnostics.isEmpty ? .clean : .failed(diagnostics.joined(separator: "；"))
+        }
+    }
+
+    /// stderr lines after the closing checkpoint, or nil when it is missing.
+    func trailing(stderr: String, itemCount: Int) -> [String]? {
+        let lines = Self.lines(stderr)
+        guard let last = positions(in: lines, count: itemCount)[itemCount] else { return nil }
+        return lines[(last + 1)...].map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    }
+
+    static func reason(_ evidence: Evidence) -> String? {
+        switch evidence {
+        case .clean: nil
+        case .failed(let text): text
+        case .interrupted: "会话在传输此项时中断，无法确认结果"
+        case .notReached: "会话提前结束，此项未开始"
+        }
+    }
+}
+
+/// Type and identity of a local directory entry, read without following a
+/// final symlink. The change time is left out: renaming a file updates it.
+struct LocalFileIdentity: Equatable, Sendable {
+    enum Kind: Equatable, Sendable { case regular, directory, symlink, other }
+
+    let kind: Kind
+    let device: UInt64
+    let inode: UInt64
+    let size: Int64
+    let modificationSeconds: Int
+    let modificationNanoseconds: Int
+
+    static func read(_ url: URL) -> LocalFileIdentity? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else { return nil }
+        let kind: Kind
+        switch info.st_mode & S_IFMT {
+        case S_IFREG: kind = .regular
+        case S_IFDIR: kind = .directory
+        case S_IFLNK: kind = .symlink
+        default: kind = .other
+        }
+        return LocalFileIdentity(
+            kind: kind, device: UInt64(info.st_dev), inode: UInt64(info.st_ino), size: Int64(info.st_size),
+            modificationSeconds: Int(info.st_mtimespec.tv_sec), modificationNanoseconds: Int(info.st_mtimespec.tv_nsec)
+        )
+    }
+}
+
+/// Final placement of a staged download. Nothing here ever opens or writes
+/// through the destination; entries are only renamed.
+enum LocalPlacement {
+    struct OccupiedError: Error, Equatable {}
+    struct ChangedError: Error, Equatable {}
+    struct SystemError: Error, Equatable { let code: Int32 }
+
+    /// Moves `staged` to `destination` only if no entry exists there.
+    static func placeNew(_ staged: URL, at destination: URL) throws {
+        if renamex_np(staged.path, destination.path, UInt32(RENAME_EXCL)) == 0 { return }
+        let code = errno
+        if code == EEXIST { throw OccupiedError() }
+        guard code == ENOTSUP || code == EINVAL else { throw SystemError(code: code) }
+        // Volumes without exclusive rename: a hard link is still exclusive for
+        // files. Directories fall back to check-then-rename (documented).
+        if LocalFileIdentity.read(staged)?.kind == .directory {
+            guard LocalFileIdentity.read(destination) == nil else { throw OccupiedError() }
+            guard rename(staged.path, destination.path) == 0 else { throw SystemError(code: errno) }
+        } else {
+            guard link(staged.path, destination.path) == 0 else {
+                if errno == EEXIST { throw OccupiedError() }
+                throw SystemError(code: errno)
+            }
+            unlink(staged.path)
+        }
+    }
+
+    /// Replaces the regular file the user approved, only while it still is
+    /// that same file. The swap is atomic; if the entry swapped out turns out
+    /// to be something else, it is swapped back and nothing is lost.
+    static func replace(_ staged: URL, approved: LocalFileIdentity, at destination: URL) throws {
+        guard approved.kind == .regular, LocalFileIdentity.read(destination) == approved else { throw ChangedError() }
+        if renamex_np(staged.path, destination.path, UInt32(RENAME_SWAP)) == 0 {
+            // `staged` now holds what was at the destination.
+            guard LocalFileIdentity.read(staged) == approved else {
+                _ = renamex_np(staged.path, destination.path, UInt32(RENAME_SWAP))
+                throw ChangedError()
+            }
+            try? FileManager.default.removeItem(at: staged)
+            return
+        }
+        let code = errno
+        guard code == ENOTSUP || code == EINVAL else { throw SystemError(code: code) }
+        // Volumes without swap: rename replaces the entry itself and never
+        // follows a link; the identity was checked just above (documented).
+        guard LocalFileIdentity.read(destination) == approved else { throw ChangedError() }
+        guard rename(staged.path, destination.path) == 0 else { throw SystemError(code: errno) }
+    }
+
+    /// "name 2.ext", "name 3.ext", ... next to `url`.
+    static func renamedCandidate(_ url: URL, index: Int) -> URL {
+        let ext = url.pathExtension
+        let base = ext.isEmpty ? url.lastPathComponent : url.deletingPathExtension().lastPathComponent
+        let name = ext.isEmpty ? "\(base) \(index)" : "\(base) \(index).\(ext)"
+        return url.deletingLastPathComponent().appendingPathComponent(name)
+    }
+}
+
+/// One download, after conflict planning.
+struct SFTPStagedDownload: Equatable, Sendable {
+    let sourceIndex: Int
+    let name: String
+    let remotePath: String
+    let isDirectory: Bool
+    /// Listed size of a regular remote file; the staged copy must match it.
+    let expectedSize: Int64?
+    let destination: URL
+    /// Set when the user approved replacing this existing regular file.
+    let replacing: LocalFileIdentity?
+}
+
+/// Downloads into a hidden staging directory next to each destination (so
+/// placement is a same-volume rename), then places only verified items.
+/// A failed, cancelled or interrupted batch never touches existing files.
+final class SFTPDownloadBatch {
+    /// What to do when a name that was free at planning time is taken by
+    /// the time an item is placed.
+    enum NewConflict: Sendable { case rename, skip, fail }
+
+    let items: [SFTPStagedDownload]
+    let checkpoints: SFTPCheckpoints
+    let stagedURLs: [URL]
+    private(set) var stagingDirectories: [URL] = []
+    private let onNewConflict: NewConflict
+
+    init(items: [SFTPStagedDownload], onNewConflict: NewConflict, checkpoints: SFTPCheckpoints = SFTPCheckpoints()) throws {
+        self.items = items
+        self.onNewConflict = onNewConflict
+        self.checkpoints = checkpoints
+        var areas: [String: URL] = [:]
+        var staged: [URL] = []
+        var created: [URL] = []
+        let fm = FileManager.default
+        do {
+            for (index, item) in items.enumerated() {
+                let parent = item.destination.deletingLastPathComponent()
+                let area: URL
+                if let existing = areas[parent.path] { area = existing } else {
+                    area = parent.appendingPathComponent(".serverdash-download-\(UUID().uuidString)", isDirectory: true)
+                    try fm.createDirectory(at: area, withIntermediateDirectories: false,
+                                           attributes: [.posixPermissions: 0o700])
+                    areas[parent.path] = area
+                    created.append(area)
+                }
+                staged.append(area.appendingPathComponent("item-\(index)"))
+            }
+        } catch {
+            for area in created { try? fm.removeItem(at: area) }
+            throw error
+        }
+        stagedURLs = staged
+        stagingDirectories = created
+    }
+
+    var commands: [String] {
+        checkpoints.bracket(zip(items, stagedURLs).map { item, staged in
+            "\(item.isDirectory ? "get -pR" : "get -p") \(SFTPCommandText.quote(item.remotePath)) \(SFTPCommandText.quote(staged.path))"
+        })
+    }
+
+    /// Removes every staging directory this batch created (and only those).
+    func discard() {
+        for directory in stagingDirectories { try? FileManager.default.removeItem(at: directory) }
+    }
+
+    /// Verifies each item from the transcript and its staged copy, places
+    /// the verified ones and removes the staging directories.
+    func finish(stderr: String) -> (completed: Int, skipped: Int, failures: [SFTPPartialTransferError.Failure]) {
+        defer { discard() }
+        let evidence = checkpoints.evidence(stderr: stderr, itemCount: items.count)
+        var completed = 0, skipped = 0
+        var failures: [SFTPPartialTransferError.Failure] = []
+        for (index, item) in items.enumerated() {
+            func fail(_ reason: String) {
+                failures.append(.init(sourceIndex: item.sourceIndex, name: item.name, reason: reason))
+            }
+            if let reason = SFTPCheckpoints.reason(evidence[index]) { fail(reason); continue }
+            let staged = stagedURLs[index]
+            guard let copy = LocalFileIdentity.read(staged) else { fail("未生成本地副本"); continue }
+            if item.isDirectory {
+                guard copy.kind == .directory else { fail("下载结果不是文件夹"); continue }
+            } else {
+                guard copy.kind == .regular else { fail("下载结果不是普通文件"); continue }
+                if let expected = item.expectedSize, copy.size != expected {
+                    fail("大小不一致（应为 \(expected) 字节，实际 \(copy.size) 字节），可能是传输中断或远端文件已变化")
+                    continue
+                }
+            }
+            do {
+                if let approved = item.replacing {
+                    try LocalPlacement.replace(staged, approved: approved, at: item.destination)
+                } else {
+                    try placeNew(staged, at: item.destination)
+                }
+                completed += 1
+            } catch is LocalPlacement.ChangedError {
+                fail("本地目标在传输期间被修改或替换，未覆盖")
+            } catch is SkippedError {
+                skipped += 1
+            } catch is LocalPlacement.OccupiedError {
+                fail("目标位置出现了新的同名项目，未覆盖")
+            } catch {
+                fail("无法放置下载结果：\(error.localizedDescription)")
+            }
+        }
+        return (completed, skipped, failures)
+    }
+
+    private struct SkippedError: Error {}
+
+    private func placeNew(_ staged: URL, at destination: URL) throws {
+        do {
+            try LocalPlacement.placeNew(staged, at: destination)
+        } catch is LocalPlacement.OccupiedError {
+            switch onNewConflict {
+            case .fail: throw LocalPlacement.OccupiedError()
+            case .skip: throw SkippedError()
+            case .rename:
+                for index in 2..<10_000 {
+                    do {
+                        try LocalPlacement.placeNew(staged, at: LocalPlacement.renamedCandidate(destination, index: index))
+                        return
+                    } catch is LocalPlacement.OccupiedError { continue }
+                }
+                throw LocalPlacement.OccupiedError()
+            }
+        }
+    }
+}
+
+/// Remote entry kinds as far as upload planning cares.
+enum SFTPRemoteEntryKind: Equatable, Sendable { case file, directory, other }
+
+/// Plans and verifies an upload batch from a fresh listing of the pinned
+/// directory. Overwrite is offered only file-over-file: a directory or a
+/// type mismatch would merge, nest or follow a link on the server.
+enum SFTPUploadPlanner {
+    struct Entry: Equatable, Sendable {
+        let sourceIndex: Int
+        let localURL: URL
+        let remoteName: String
+        let isDirectory: Bool
+        let localSize: Int64
+    }
+
+    static func unsafeOverwrites(localURLs: [URL], existing: [String: SFTPRemoteEntryKind],
+                                 isDirectory: (URL) -> Bool) -> [String] {
+        var unsafe: [String] = []
+        var seen = Set<String>()
+        for url in localURLs {
+            let name = url.lastPathComponent
+            guard let kind = existing[name] else {
+                // Repeated names within the batch are replaced file-over-file only.
+                if !seen.insert(name).inserted, isDirectory(url) { unsafe.append(name) }
+                continue
+            }
+            seen.insert(name)
+            if isDirectory(url) || kind != .file { unsafe.append(name) }
+        }
+        return unsafe
+    }
+
+    /// Verifies each entry against the transcript and the final listing of
+    /// the same session (name -> kind and size).
+    static func verify(_ entries: [Entry], evidence: [SFTPCheckpoints.Evidence],
+                       finalListing: [String: (kind: SFTPRemoteEntryKind, size: Int64)]?)
+        -> (completed: Int, failures: [SFTPPartialTransferError.Failure]) {
+        var completed = 0
+        var failures: [SFTPPartialTransferError.Failure] = []
+        for (index, entry) in entries.enumerated() {
+            func fail(_ reason: String) {
+                failures.append(.init(sourceIndex: entry.sourceIndex, name: entry.remoteName, reason: reason))
+            }
+            if let reason = SFTPCheckpoints.reason(evidence[index]) { fail(reason); continue }
+            guard let finalListing else { fail("无法读取上传后的远端目录，未能确认结果"); continue }
+            guard let remote = finalListing[entry.remoteName] else { fail("上传后远端目录中没有此项目"); continue }
+            if entry.isDirectory {
+                guard remote.kind == .directory else { fail("远端同名项目不是文件夹"); continue }
+            } else {
+                guard remote.kind == .file else { fail("远端同名项目不是普通文件"); continue }
+                guard remote.size == entry.localSize else {
+                    fail("远端大小 \(remote.size) 字节与本地 \(entry.localSize) 字节不一致")
+                    continue
+                }
+            }
+            completed += 1
+        }
+        return (completed, failures)
     }
 }
