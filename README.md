@@ -208,7 +208,9 @@ The project uses local `Vendor/SwiftTerm`, `Vendor/Citadel`, `Vendor/swift-nio-s
 
 ## Development Status
 
-Version 1.0.5 (build 10) refines native macOS layout, stable group/tag filters, SFTP selection and scroll retention, editor search/undo, and local Shell validation. Batched startup queries, incremental history maintenance and cached browser/search/highlight work reduce repeated computation while preserving monitoring cadence and connection lifecycles. Swift 5.9, complete strict-concurrency checking, SwiftData V5 and mobile features are unchanged; RDP remains in development. See the [1.0.5 release notes](Docs/RELEASE_NOTES_1.0.5.md), [scoped performance results](Docs/MAC_PERFORMANCE_QA.md), and [macOS workbench acceptance record](Docs/WORKBENCH_UI_QA.md).
+Version 1.0.6 (build 11) is a stability update to 1.0.5: deleting machines keeps every credential until the database deletion is saved and refuses targets that changed after confirmation; editors reject stale forms; SFTP transfers verify each item, never overwrite files created during a download, and retry only unfinished items after a verified partial result. See the [1.0.6 release notes](Docs/RELEASE_NOTES_1.0.6.md). Until a v1.0.6 release is published, the latest downloadable build is 1.0.5 (below).
+
+Version 1.0.5 (build 10) refined native macOS layout, stable group/tag filters, SFTP selection and scroll retention, editor search/undo, and local Shell validation. Batched startup queries, incremental history maintenance and cached browser/search/highlight work reduce repeated computation while preserving monitoring cadence and connection lifecycles. Swift 5.9, complete strict-concurrency checking, SwiftData V5 and mobile features are unchanged; RDP remains in development. See the [1.0.5 release notes](Docs/RELEASE_NOTES_1.0.5.md), [scoped performance results](Docs/MAC_PERFORMANCE_QA.md), and [macOS workbench acceptance record](Docs/WORKBENCH_UI_QA.md).
 
 The universal `ServerDashMobile` target builds for iPhone and iPad Simulator. Its focused suite currently contains 65 tests, including 41 shared session-migration cases for format mapping, malformed-input handling, duplicate detection, skipped-session reporting, ZIP traversal/symlink hardening, secret omission, Keychain authorization, cancellation, and rollback; the remaining tests cover connection contracts, local Citadel password/key/PTY integration, actionable authentication-error mapping, host trust and cancellation, monitoring concurrency/backoff, background recovery/deletion cleanup, metadata search, fleet summaries, card rendering, platform capability gating, and secret redaction. The vendored NIOSSH suite adds two malformed-ECDSA-signature regression tests. Physical-device SSH/SFTP and accessibility checks remain explicitly unexecuted; see the [mobile device checklist](Docs/MOBILE_DEVICE_TEST_CHECKLIST.md).
 
@@ -323,10 +325,10 @@ branch, and legacy-worktree overrides are listed by the
 Build the macOS, iPhone Simulator, and iPad Simulator GitHub Release artifacts, plus an unsigned iOS Device Release compile check:
 
 ```bash
-./Scripts/build-release-artifacts.sh 1.0.5
+./Scripts/build-release-artifacts.sh 1.0.6
 ```
 
-Artifacts and SHA-256 checksums are written to `dist/v1.0.5/`. See the [Simulator installation guide](Docs/SIMULATOR_INSTALL.md) for the mobile ZIP files and the [1.0.5 release notes](Docs/RELEASE_NOTES_1.0.5.md) for the changes and verification scope.
+Artifacts and SHA-256 checksums are written to `dist/v1.0.6/`. See the [Simulator installation guide](Docs/SIMULATOR_INSTALL.md) for the mobile ZIP files and the [1.0.6 release notes](Docs/RELEASE_NOTES_1.0.6.md) for the changes and verification scope.
 
 ## Project Layout
 

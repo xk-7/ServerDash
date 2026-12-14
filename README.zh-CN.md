@@ -194,7 +194,9 @@ ServerDash 是一款面向 Linux VPS 的原生 macOS、iPhone 与 iPad 监控、
 
 ## 开发与验证状态
 
-1.0.5（Build 10）完善 macOS 原生紧凑布局、稳定分组／标签筛选、SFTP 选择与滚动保留、编辑器搜索／撤销和本地 Shell 校验。批量启动查询、分批历史维护及浏览／搜索／高亮缓存减少重复计算，保留监控频率与连接生命周期。Swift 5.9、完整严格并发检查、SwiftData V5 和移动端功能保持不变；RDP 仍为开发中。详见 [1.0.5 发布通知](Docs/RELEASE_NOTES_1.0.5.md)、[分项性能结果](Docs/MAC_PERFORMANCE_QA.md)和[macOS 工作台验收记录](Docs/WORKBENCH_UI_QA.md)。
+1.0.6（Build 11）是 1.0.5 的稳定性更新：删除主机时数据库删除保存成功前不会删除任何凭据，确认后发生变化的目标会被拒绝；编辑器拒绝过期表单；SFTP 逐项核验传输结果，下载不会覆盖传输期间新出现的文件，经确认的部分失败只重试未完成项目。详见 [1.0.6 发布通知](Docs/RELEASE_NOTES_1.0.6.md)。在 v1.0.6 正式发布前，可下载的最新版本仍为下文的 1.0.5。
+
+1.0.5（Build 10）完善了 macOS 原生紧凑布局、稳定分组／标签筛选、SFTP 选择与滚动保留、编辑器搜索／撤销和本地 Shell 校验。批量启动查询、分批历史维护及浏览／搜索／高亮缓存减少重复计算，保留监控频率与连接生命周期。Swift 5.9、完整严格并发检查、SwiftData V5 和移动端功能保持不变；RDP 仍为开发中。详见 [1.0.5 发布通知](Docs/RELEASE_NOTES_1.0.5.md)、[分项性能结果](Docs/MAC_PERFORMANCE_QA.md)和[macOS 工作台验收记录](Docs/WORKBENCH_UI_QA.md)。
 
 通用 `ServerDashMobile` Target 已通过 iPhone 与 iPad Simulator 构建。移动端专项套件现有 65 项测试，其中 41 项为三端共用的会话迁移测试，覆盖格式映射、畸形输入处理、重复识别、跳过原因、ZIP 路径穿越与符号链接防护、敏感信息排除、Keychain 授权、取消与事务回滚；其余用例覆盖连接协议、本地 Citadel 密码/密钥/PTY 集成、可操作的认证错误映射、主机信任及取消、监控并发与退避、后台恢复和删除清理、跨字段筛选、状态汇总、卡片截图、平台能力门控和凭据脱敏。Vendored NIOSSH 另有两项畸形 ECDSA 签名安全回归测试。实体设备 SSH/SFTP 与辅助功能检查尚未执行，详见[移动端实机检查清单](Docs/MOBILE_DEVICE_TEST_CHECKLIST.md)。
 
@@ -285,10 +287,10 @@ DMG 脚本默认要求工作区干净、用于 Apple 构建且包含本地已知
 构建正式 GitHub Release 的 macOS、iPhone Simulator、iPad Simulator 产物，并验证无签名 iOS Device Release 编译：
 
 ```bash
-./Scripts/build-release-artifacts.sh 1.0.5
+./Scripts/build-release-artifacts.sh 1.0.6
 ```
 
-产物和 SHA-256 校验文件输出到 `dist/v1.0.5/`；移动端 ZIP 的安装方式见[模拟器安装说明](Docs/SIMULATOR_INSTALL.md)，版本变化与验收范围见[1.0.5 发布通知](Docs/RELEASE_NOTES_1.0.5.md)。
+产物和 SHA-256 校验文件输出到 `dist/v1.0.6/`；移动端 ZIP 的安装方式见[模拟器安装说明](Docs/SIMULATOR_INSTALL.md)，版本变化与验收范围见[1.0.6 发布通知](Docs/RELEASE_NOTES_1.0.6.md)。
 
 ## 项目结构
 
