@@ -18,6 +18,10 @@ struct KeychainMachineCredentialVault: MachineCredentialVault {
         case .rdp(let id): try RDPCredentials.delete(id)
         }
     }
+
+    func revision(of item: MachineCredentialItem) -> UInt64 {
+        CredentialRevisionLedger.shared.revision(MachineDeletionCoordination.ledgerKey(item))
+    }
 }
 
 struct EditorLeaseMachineDeletionLeasing: MachineDeletionLeasing {
@@ -35,10 +39,19 @@ extension MachineDeletionCoordinator {
 }
 
 enum MachineDeletionCoordination {
-    /// Stable within a process for one persisted entity; a record recreated
+    /// The persisted identifier itself, compared by value. A record recreated
     /// with the same UUID gets a different identifier.
-    static func entityToken(_ id: PersistentIdentifier) -> String {
-        (try? JSONEncoder().encode(id)).map { String(decoding: $0, as: UTF8.self) } ?? String(describing: id)
+    static func entity(_ id: PersistentIdentifier) -> MachineEntityIdentity { MachineEntityIdentity(id) }
+
+    static func ledgerKey(_ item: MachineCredentialItem) -> String {
+        switch item {
+        case .keychain(let account): CredentialRevisionLedger.keychainKey(account)
+        case .rdp(let id): CredentialRevisionLedger.rdpKey(id)
+        }
+    }
+
+    static func revisions(_ items: [MachineCredentialItem]) -> [MachineCredentialItem: UInt64] {
+        Dictionary(items.map { ($0, CredentialRevisionLedger.shared.revision(ledgerKey($0))) }) { first, _ in first }
     }
 
     @MainActor
@@ -54,6 +67,17 @@ enum MachineDeletionCoordination {
     static func rdpContentToken(_ record: RDPConnectionRecord) -> String {
         [record.host, String(record.port), record.username, record.domain,
          record.credentialReference?.uuidString ?? "-"].joined(separator: "|")
+    }
+
+    @MainActor
+    static func vncContentToken(_ record: VNCConnectionRecord) -> String {
+        [record.host, String(record.port)].joined(separator: "|")
+    }
+
+    @MainActor
+    static func serialContentToken(_ record: SerialConnectionRecord) -> String {
+        [record.devicePath, String(record.baudRate), String(record.dataBits), record.parityRawValue,
+         String(record.stopBits), record.flowControlRawValue].joined(separator: "|")
     }
 
     static func rdpRecord(_ id: UUID) -> String { "connection-model.rdp.\(id.uuidString)" }
@@ -87,19 +111,22 @@ extension MachineDeletionTarget {
                 id.uuidString,
                 passphrase
             ] + owned.compactMap { if case .keychain(let account) = $0 { account } else { nil } },
-            entityToken: MachineDeletionCoordination.entityToken(server.persistentModelID),
-            contentToken: MachineDeletionCoordination.sshContentToken(server, rules: rules, routes: routes)
+            entity: MachineDeletionCoordination.entity(server.persistentModelID),
+            contentToken: MachineDeletionCoordination.sshContentToken(server, rules: rules, routes: routes),
+            credentialRevisions: MachineDeletionCoordination.revisions(owned)
         )
     }
 
     @MainActor
     static func rdp(_ record: RDPConnectionRecord) -> MachineDeletionTarget {
-        MachineDeletionTarget(
+        let owned: [MachineCredentialItem] = record.credentialReference.map { [.rdp($0)] } ?? []
+        return MachineDeletionTarget(
             id: record.id, kind: .rdp, name: record.displayName,
-            ownedCredentials: record.credentialReference.map { [.rdp($0)] } ?? [],
+            ownedCredentials: owned,
             coordinationKeys: [MachineDeletionCoordination.rdpRecord(record.id)],
-            entityToken: MachineDeletionCoordination.entityToken(record.persistentModelID),
-            contentToken: MachineDeletionCoordination.rdpContentToken(record)
+            entity: MachineDeletionCoordination.entity(record.persistentModelID),
+            contentToken: MachineDeletionCoordination.rdpContentToken(record),
+            credentialRevisions: MachineDeletionCoordination.revisions(owned)
         )
     }
 
@@ -107,14 +134,16 @@ extension MachineDeletionTarget {
     static func vnc(_ record: VNCConnectionRecord) -> MachineDeletionTarget {
         MachineDeletionTarget(id: record.id, kind: .vnc, name: record.displayName,
                               coordinationKeys: [MachineDeletionCoordination.vncRecord(record.id)],
-                              entityToken: MachineDeletionCoordination.entityToken(record.persistentModelID))
+                              entity: MachineDeletionCoordination.entity(record.persistentModelID),
+                              contentToken: MachineDeletionCoordination.vncContentToken(record))
     }
 
     @MainActor
     static func serial(_ record: SerialConnectionRecord) -> MachineDeletionTarget {
         MachineDeletionTarget(id: record.id, kind: .serial, name: record.displayName,
                               coordinationKeys: [MachineDeletionCoordination.serialRecord(record.id)],
-                              entityToken: MachineDeletionCoordination.entityToken(record.persistentModelID))
+                              entity: MachineDeletionCoordination.entity(record.persistentModelID),
+                              contentToken: MachineDeletionCoordination.serialContentToken(record))
     }
 }
 
@@ -201,7 +230,7 @@ struct SwiftDataMachineDeletionStore: MachineDeletionStore {
         for target in targets {
             let stale = MachineDeletionStaleTargetError(machine: target.key, name: target.name)
             func same(_ id: PersistentIdentifier) -> Bool {
-                MachineDeletionCoordination.entityToken(id) == target.entityToken
+                target.entity == MachineDeletionCoordination.entity(id)
             }
             switch target.kind {
             case .ssh:
@@ -217,11 +246,13 @@ struct SwiftDataMachineDeletionStore: MachineDeletionStore {
                 else { throw stale }
                 resolved.append(record)
             case .vnc:
-                guard let record = vnc.first(where: { $0.id == target.id }), same(record.persistentModelID)
+                guard let record = vnc.first(where: { $0.id == target.id }), same(record.persistentModelID),
+                      MachineDeletionCoordination.vncContentToken(record) == target.contentToken
                 else { throw stale }
                 resolved.append(record)
             case .serial:
-                guard let record = serial.first(where: { $0.id == target.id }), same(record.persistentModelID)
+                guard let record = serial.first(where: { $0.id == target.id }), same(record.persistentModelID),
+                      MachineDeletionCoordination.serialContentToken(record) == target.contentToken
                 else { throw stale }
                 resolved.append(record)
             }
@@ -297,7 +328,19 @@ struct PendingCredentialCleanupBanner: View {
     private var isHidden: Bool { hiddenSnapshot == coordinator.pendingCleanups && lastRetry == nil }
 
     var body: some View {
-        if (!coordinator.pendingCleanups.isEmpty || lastRetry != nil) && !isHidden {
+        if isHidden && !coordinator.pendingCleanups.isEmpty {
+            // Collapsed, not gone: the retry stays one click away on this page.
+            Button {
+                hiddenSnapshot = nil
+            } label: {
+                Label("\(coordinator.pendingCleanups.count) 项凭据待清理", systemImage: "exclamationmark.triangle")
+            }
+            .buttonStyle(.borderless)
+            .font(.caption)
+            .foregroundStyle(.orange)
+            .help("展开凭据清理提示以重试；仅在本次运行期间可重试")
+            .accessibilityIdentifier("machines.credentialCleanup.reopen")
+        } else if (!coordinator.pendingCleanups.isEmpty || lastRetry != nil) && !isHidden {
             HStack(alignment: .top, spacing: AppleDesign.Spacing.xs) {
                 Image(systemName: coordinator.pendingCleanups.isEmpty ? "checkmark.circle" : "exclamationmark.triangle")
                     .foregroundStyle(coordinator.pendingCleanups.isEmpty ? Color.secondary : Color.orange)
@@ -327,8 +370,8 @@ struct PendingCredentialCleanupBanner: View {
                     hiddenSnapshot = coordinator.pendingCleanups
                 } label: { Image(systemName: "xmark") }
                     .buttonStyle(.plain)
-                    .accessibilityLabel("暂时隐藏凭据清理提示")
-                    .help("暂时隐藏；待清理项保留，仍可在本次运行内重试")
+                    .accessibilityLabel("收起凭据清理提示")
+                    .help("收起为小提示；待清理项保留，仍可在本次运行内重试")
             }
             .font(.caption)
             .accessibilityIdentifier("machines.credentialCleanup")

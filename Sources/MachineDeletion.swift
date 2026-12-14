@@ -73,6 +73,13 @@ enum MachineCredentialItem: Hashable, Sendable {
     }
 }
 
+/// Typed identity of a persisted record, compared by value (never through an
+/// encoded form whose field order may vary between contexts or launches).
+struct MachineEntityIdentity: Hashable, @unchecked Sendable {
+    private let value: AnyHashable
+    init<Value: Hashable & Sendable>(_ value: Value) { self.value = AnyHashable(value) }
+}
+
 struct MachineDeletionTarget: Identifiable, Hashable, Sendable {
     let id: UUID
     let kind: MachineDeletionKind
@@ -84,10 +91,14 @@ struct MachineDeletionTarget: Identifiable, Hashable, Sendable {
     /// Process-local lease keys shared with editors and other deletions.
     var coordinationKeys: [String] = []
     /// Identity of the persisted entity the user confirmed (not just its UUID),
-    /// and a digest of its credential-relevant content at that moment. The
+    /// and a digest of its connection-relevant content at that moment. The
     /// store rejects the batch if either differs when it is about to delete.
-    var entityToken = ""
+    /// Both are captured when the confirmation is first shown.
+    var entity: MachineEntityIdentity?
     var contentToken = ""
+    /// In-process write revision of each owned credential when the
+    /// confirmation was shown; any in-app write since then makes it stale.
+    var credentialRevisions: [MachineCredentialItem: UInt64] = [:]
 
     var key: MachineKey { MachineKey(kind: kind, id: id) }
 
@@ -231,7 +242,7 @@ struct CredentialCleanupRetryReport: Equatable, Sendable {
 struct MachineDeletionStaleTargetError: LocalizedError, Equatable, Sendable {
     let machine: MachineKey
     let name: String
-    var errorDescription: String? { "“\(name)”在确认删除后已被删除、重建或修改，请刷新后重新选择" }
+    var errorDescription: String? { "“\(name)”在确认删除后已被删除、重建、修改或更换了凭据，未删除任何内容。请刷新后重新选择" }
 }
 
 /// Database side: reads references and commits record deletions atomically.
@@ -268,6 +279,9 @@ protocol MachineCredentialVault {
     /// Current value of the credential, nil when absent.
     func value(of item: MachineCredentialItem) throws -> String?
     func delete(_ item: MachineCredentialItem) throws
+    /// Process-local count of in-app writes to this credential. Reading it
+    /// never touches the Keychain.
+    func revision(of item: MachineCredentialItem) -> UInt64
 }
 
 /// Exclusive process-local leases shared with credential editors.
@@ -287,6 +301,27 @@ final class MachineDeletionCoordinator: ObservableObject {
     init(vault: any MachineCredentialVault, leasing: any MachineDeletionLeasing) {
         self.vault = vault
         self.leasing = leasing
+    }
+
+    /// Records unchanged in the store and no in-app credential write since
+    /// the confirmation was shown; otherwise the failing machine and reason.
+    private func confirmedStateError(_ targets: [MachineDeletionTarget],
+                                     store: any MachineDeletionStore) -> (machine: MachineKey, message: String)? {
+        do {
+            try store.verifyUnchanged(targets)
+        } catch let error as MachineDeletionStaleTargetError {
+            return (error.machine, error.localizedDescription)
+        } catch {
+            return (targets[0].key, error.localizedDescription)
+        }
+        for target in targets {
+            for item in target.ownedCredentials
+            where vault.revision(of: item) != target.credentialRevisions[item, default: 0] {
+                let error = MachineDeletionStaleTargetError(machine: target.key, name: target.name)
+                return (target.key, error.localizedDescription)
+            }
+        }
+        return nil
     }
 
     static func fingerprint(_ value: String) -> Data {
@@ -316,6 +351,13 @@ final class MachineDeletionCoordinator: ObservableObject {
         runtime.beginDeletion(of: ids)
         defer { runtime.endDeletion(of: ids) }
 
+        // Preflight 0: the records and credentials are still the ones shown
+        // in the confirmation. Checked before any tunnel is stopped.
+        if let stale = confirmedStateError(targets, store: store) {
+            return Self.aborted(targets, failing: stale.machine,
+                                outcome: .keptPreflightFailed(stale.message), stopped: [])
+        }
+
         // Preflight 1: tunnels. Any failure aborts the whole batch.
         var stoppedTunnels = Set<MachineKey>()
         for target in targets where target.kind == .ssh {
@@ -343,14 +385,9 @@ final class MachineDeletionCoordinator: ObservableObject {
 
         // Preflight 2: the records are still the confirmed ones (tunnel stops
         // can wait; an editor or a re-import may have run meanwhile).
-        do {
-            try store.verifyUnchanged(targets)
-        } catch let error as MachineDeletionStaleTargetError {
-            return Self.aborted(targets, failing: error.machine,
-                                outcome: .keptPreflightFailed(error.localizedDescription), stopped: stoppedTunnels)
-        } catch {
-            return Self.aborted(targets, failing: targets[0].key,
-                                outcome: .keptPreflightFailed(error.localizedDescription), stopped: stoppedTunnels)
+        if let stale = confirmedStateError(targets, store: store) {
+            return Self.aborted(targets, failing: stale.machine,
+                                outcome: .keptPreflightFailed(stale.message), stopped: stoppedTunnels)
         }
 
         // Preflight 3: a complete reference snapshot and a fingerprint for

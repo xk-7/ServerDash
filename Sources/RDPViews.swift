@@ -47,6 +47,9 @@ struct RDPEditorView: View {
     @State private var settings = RDPSettings()
     @State private var error: String?
     @State private var loaded = false
+    /// The stored record as this form loaded it. Saves compare against it,
+    /// never against the shared (possibly already updated) model object.
+    @State private var baseline: RDPEditorBaseline?
     @State private var invalidStoredSettings = false
     @FocusState private var focusedField: RDPEditorFocusField?
     var body: some View {
@@ -173,6 +176,7 @@ struct RDPEditorView: View {
     private func load() {
         guard !loaded else { return }; loaded = true
         guard let record else { return }
+        baseline = RDPEditorBaseline(record)
         name = record.name; host = record.host; port = String(record.port); username = record.username; domain = record.domain
         group = record.groupName; tags = record.tagsText; notes = record.notes; savePassword = record.credentialReference != nil
         do { settings = try record.settings() } catch { self.error = error.localizedDescription; invalidStoredSettings = true }
@@ -205,8 +209,9 @@ struct RDPEditorView: View {
                 username: username.trimmingCharacters(in: .whitespacesAndNewlines), domain: domain.trimmingCharacters(in: .whitespacesAndNewlines),
                 groupName: group, tagsText: tags, notes: notes, settings: settings)
             let config = try candidate.configuration()
-            let oldCredential = record?.credentialReference
-            let sameDestination = record.map { $0.host.lowercased() == config.host.lowercased() && $0.port == config.port && $0.username == config.username && $0.domain == config.domain } ?? false
+            if record != nil, baseline == nil { throw RDPStaleEditorError() }
+            let oldCredential = baseline?.credentialReference
+            let sameDestination = baseline.map { $0.host.lowercased() == config.host.lowercased() && $0.port == config.port && $0.username == config.username && $0.domain == config.domain } ?? false
             if savePassword && !password.isEmpty {
                 let id = UUID(); try RDPCredentials.save(password, id: id); newCredential = id; candidate.credentialReference = id
             } else if savePassword && sameDestination { candidate.credentialReference = oldCredential }
@@ -218,7 +223,7 @@ struct RDPEditorView: View {
                 // Editing must update the very entity this form was opened for.
                 // A deleted, recreated or concurrently re-keyed record is stale.
                 guard let existing, existing.persistentModelID == record.persistentModelID,
-                      existing.credentialReference == oldCredential else {
+                      RDPEditorBaseline(existing) == baseline else {
                     throw RDPStaleEditorError()
                 }
             }
@@ -250,7 +255,24 @@ struct RDPEditorView: View {
 
 struct RDPStaleEditorError: LocalizedError {
     var errorDescription: String? {
-        "此 RDP 机器已在其他位置删除、重建或修改了密码，未保存任何更改。请关闭编辑器后重新打开。"
+        "此 RDP 机器在打开编辑器后已在其他位置删除、重建或修改，未保存任何更改，已保存的新内容和密码保持不变。请关闭编辑器后重新打开。"
+    }
+}
+
+/// Every stored field an RDP form edits, captured when the form loads.
+struct RDPEditorBaseline: Equatable {
+    let entity: PersistentIdentifier
+    let name, host, username, domain, groupName, tagsText, notes: String
+    let port: Int
+    let settingsData: Data
+    let credentialReference: UUID?
+
+    @MainActor
+    init(_ record: RDPConnectionRecord) {
+        entity = record.persistentModelID
+        name = record.name; host = record.host; username = record.username; domain = record.domain
+        groupName = record.groupName; tagsText = record.tagsText; notes = record.notes
+        port = record.port; settingsData = record.settingsData; credentialReference = record.credentialReference
     }
 }
 
@@ -261,6 +283,8 @@ struct RDPMachineDetail: View {
     let onBack: () -> Void
     @State private var editing = false
     @State private var deleting = false
+    /// Frozen when the confirmation opens; confirming never rebuilds it.
+    @State private var deletionTarget: MachineDeletionTarget?
     @State private var error: String?
     var body: some View {
         GeometryReader { geometry in
@@ -271,7 +295,7 @@ struct RDPMachineDetail: View {
                 Button("机器", systemImage: "chevron.left", action: onBack)
                 Spacer()
                 Button("编辑", systemImage: "pencil") { editing = true }
-                Button("删除", systemImage: "trash", role: .destructive) { deleting = true }
+                Button("删除", systemImage: "trash", role: .destructive) { deletionTarget = .rdp(record); deleting = true }
             }
             Label(record.displayName, systemImage: "desktopcomputer").font(.title2.bold())
             Text("RDP · \(record.username)@\(record.host):\(record.port)")
@@ -298,7 +322,8 @@ struct RDPMachineDetail: View {
                 Button("删除并取消传输", role: .destructive) {
                     // Shared engine: isolated save first, sessions closed and the
                     // credential removed only after it succeeds; failures stay visible.
-                    let target = MachineDeletionTarget.rdp(record)
+                    guard let target = deletionTarget else { return }
+                    deletionTarget = nil
                     let store = SwiftDataMachineDeletionStore(container: context.container)
                     let runtime = AppStateMachineDeletionRuntime(appState: appState)
                     Task {

@@ -17,6 +17,29 @@ enum KeychainError: LocalizedError {
     }
 }
 
+/// Process-local write counter per credential. Every in-app Keychain write
+/// for SSH and RDP credentials bumps it, so a confirmation captured earlier
+/// can tell that a credential was replaced without reading any secret.
+/// Nothing is persisted; external Keychain clients are not observed.
+final class CredentialRevisionLedger: @unchecked Sendable {
+    static let shared = CredentialRevisionLedger()
+    private let lock = NSLock()
+    private var revisions: [String: UInt64] = [:]
+
+    static func keychainKey(_ account: String) -> String { "keychain:\(account)" }
+    static func rdpKey(_ id: UUID) -> String { "rdp:\(id.uuidString)" }
+
+    func bump(_ key: String) {
+        lock.lock(); defer { lock.unlock() }
+        revisions[key, default: 0] &+= 1
+    }
+
+    func revision(_ key: String) -> UInt64 {
+        lock.lock(); defer { lock.unlock() }
+        return revisions[key, default: 0]
+    }
+}
+
 enum KeychainService {
     static let serviceName: String = {
 #if SERVERDASH_MAC_QA
@@ -98,6 +121,8 @@ enum KeychainService {
     }
 
     static func saveSecret(_ value: String, account: String) throws {
+        // Bumped even when the write fails: its outcome is then unknown.
+        defer { CredentialRevisionLedger.shared.bump(CredentialRevisionLedger.keychainKey(account)) }
         let data = Data(value.utf8)
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -143,6 +168,7 @@ enum KeychainService {
     }
 
     static func deleteSecret(account: String) throws {
+        defer { CredentialRevisionLedger.shared.bump(CredentialRevisionLedger.keychainKey(account)) }
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,

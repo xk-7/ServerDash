@@ -154,4 +154,57 @@ final class MachineDeletionStoreTests: XCTestCase {
         XCTAssertThrowsError(try SwiftDataMachineDeletionStore(container: container)
             .liveCredentialReferences(excluding: []))
     }
+    func testUnchangedTargetsOfEveryKindVerifyAcrossContextsEveryTime() throws {
+        let (container, main) = try fixture()
+        let server = ServerRecord(name: "A", host: "192.0.2.20", username: "fixture")
+        let rdp = try RDPConnectionRecord(name: "R", host: "192.0.2.21", username: "fixture")
+        let vnc = VNCConnectionRecord(name: "V", host: "192.0.2.22")
+        let serial = SerialConnectionRecord(name: "S", devicePath: "/dev/cu.fixture")
+        main.insert(server); main.insert(rdp); main.insert(vnc); main.insert(serial)
+        try main.save()
+        let targets = [try MachineDeletionTarget.ssh(server, context: main), .rdp(rdp), .vnc(vnc), .serial(serial)]
+        let store = SwiftDataMachineDeletionStore(container: container)
+        // Identity is compared by value, so repeated fresh contexts never disagree.
+        for _ in 0..<25 { XCTAssertNoThrow(try store.verifyUnchanged(targets)) }
+        for target in targets { XCTAssertNoThrow(try store.verifyUnchanged([target])) }
+    }
+
+    func testEditedVNCAddressAndSerialDeviceMakeTheirTargetsStale() throws {
+        let (container, main) = try fixture()
+        let vnc = VNCConnectionRecord(name: "V", host: "192.0.2.22")
+        let serial = SerialConnectionRecord(name: "S", devicePath: "/dev/cu.fixture")
+        main.insert(vnc); main.insert(serial)
+        try main.save()
+        let vncTarget = MachineDeletionTarget.vnc(vnc), serialTarget = MachineDeletionTarget.serial(serial)
+        let editor = ModelContext(container)
+        try editor.fetch(FetchDescriptor<VNCConnectionRecord>()).first?.host = "192.0.2.99"
+        try editor.fetch(FetchDescriptor<SerialConnectionRecord>()).first?.devicePath = "/dev/cu.other"
+        try editor.save()
+        let store = SwiftDataMachineDeletionStore(container: container)
+        XCTAssertThrowsError(try store.verifyUnchanged([vncTarget]))
+        XCTAssertThrowsError(try store.verifyUnchanged([serialTarget]))
+        XCTAssertThrowsError(try store.commitDeletion(of: [vncTarget, serialTarget]))
+        XCTAssertEqual(try ModelContext(container).fetch(FetchDescriptor<VNCConnectionRecord>()).first?.host, "192.0.2.99")
+    }
+
+    func testTargetsCaptureInAppCredentialRevisionsWithoutReadingTheKeychain() throws {
+        let (_, main) = try fixture()
+        let server = ServerRecord(name: "A", host: "192.0.2.20", username: "fixture")
+        let rdp = try RDPConnectionRecord(name: "R", host: "192.0.2.21", username: "fixture")
+        let credential = UUID()
+        rdp.credentialReference = credential
+        main.insert(server); main.insert(rdp)
+        try main.save()
+        // Only the in-memory ledger is touched; no Keychain call is made.
+        CredentialRevisionLedger.shared.bump(CredentialRevisionLedger.keychainKey(server.id.uuidString))
+        let sshTarget = try MachineDeletionTarget.ssh(server, context: main)
+        let rdpTarget = MachineDeletionTarget.rdp(rdp)
+        let vault = KeychainMachineCredentialVault()
+        let password = MachineCredentialItem.keychain(account: server.id.uuidString)
+        XCTAssertEqual(sshTarget.credentialRevisions[password], vault.revision(of: password))
+        XCTAssertEqual(rdpTarget.credentialRevisions[.rdp(credential)], vault.revision(of: .rdp(credential)))
+        CredentialRevisionLedger.shared.bump(CredentialRevisionLedger.rdpKey(credential))
+        XCTAssertNotEqual(rdpTarget.credentialRevisions[.rdp(credential)], vault.revision(of: .rdp(credential)),
+                          "a later in-app write is visible to the deletion engine")
+    }
 }

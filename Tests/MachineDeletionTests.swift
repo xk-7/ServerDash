@@ -59,6 +59,8 @@ private final class FakeRuntime: MachineDeletionRuntime {
     var stopFailures: Set<UUID> = []
     var gates: [CheckedContinuation<Void, Never>] = []
     var holdStops = false
+    /// Runs inside each stop, modelling an editor saving while tunnels stop.
+    var onStop: (() -> Void)?
 
     func releaseStops() {
         holdStops = false
@@ -71,6 +73,7 @@ private final class FakeRuntime: MachineDeletionRuntime {
 
     func stopPortForwards(ruleIDs: [UUID], serverID: UUID) async throws {
         if holdStops { await withCheckedContinuation { gates.append($0) } }
+        onStop?()
         if stopFailures.contains(serverID) { ledger.events.append("stop-failed"); throw FixtureError.stop }
         ledger.events.append("stop")
     }
@@ -93,8 +96,14 @@ private final class FakeVault: MachineCredentialVault {
     var values: [MachineCredentialItem: String] = [:]
     var failingDeletes: Set<MachineCredentialItem> = []
     var failingReads: Set<MachineCredentialItem> = []
+    /// In-app write revisions; tests bump these to model an editor saving.
+    var revisions: [MachineCredentialItem: UInt64] = [:]
 
     init(ledger: Ledger) { self.ledger = ledger }
+
+    nonisolated func revision(of item: MachineCredentialItem) -> UInt64 {
+        MainActor.assumeIsolated { revisions[item, default: 0] }
+    }
 
     nonisolated func value(of item: MachineCredentialItem) throws -> String? {
         try MainActor.assumeIsolated {
@@ -187,6 +196,52 @@ final class MachineDeletionTests: XCTestCase {
         XCTAssertNil(vault.values[password(a.id)])
         XCTAssertTrue(engine.pendingCleanups.isEmpty)
         XCTAssertTrue(report.isCompleteSuccess)
+    }
+
+    func testPasswordReplacedAfterConfirmationKeepsTheBatchBeforeStoppingAnyTunnel() async {
+        // The confirmation captured revision 0; an editor then saved a new
+        // password for A without changing any record field.
+        let a = ssh("A"), r = rdp("R")
+        vault.revisions[password(a.id)] = 1
+        vault.values[password(a.id)] = "new password"
+        let report = await engine.delete([a, r], store: store, runtime: runtime)
+        XCTAssertEqual(report.entries.map(\.outcome), [
+            .keptPreflightFailed("“A”在确认删除后已被删除、重建、修改或更换了凭据，未删除任何内容。请刷新后重新选择"),
+            .keptBatchAborted(tunnelsStopped: false)
+        ])
+        XCTAssertTrue(ledger.events.isEmpty, "no tunnel stopped, nothing committed or deleted")
+        XCTAssertEqual(vault.values[password(a.id)], "new password")
+        XCTAssertNotNil(store.records[a.key])
+        XCTAssertNotNil(store.records[r.key])
+    }
+
+    func testRevisionCapturedAtConfirmationStillDeletesNormally() async {
+        let a = ssh("A")
+        vault.revisions[password(a.id)] = 3
+        var confirmed = a
+        confirmed.credentialRevisions = [password(a.id): 3]
+        let report = await engine.delete([confirmed], store: store, runtime: runtime)
+        XCTAssertEqual(report.entries.map(\.outcome), [.deleted])
+    }
+
+    func testRecordEditedBeforeExecutionIsRejectedBeforeAnyTunnelStops() async {
+        let a = ssh("A"), v = plain("V", kind: .vnc)
+        store.tokens[v.key] = "edited address"
+        let report = await engine.delete([a, v], store: store, runtime: runtime)
+        XCTAssertEqual(report.entries.map(\.outcome).last, .keptPreflightFailed(
+            "“V”在确认删除后已被删除、重建、修改或更换了凭据，未删除任何内容。请刷新后重新选择"))
+        XCTAssertEqual(report.entries.first?.outcome, .keptBatchAborted(tunnelsStopped: false))
+        XCTAssertTrue(ledger.events.isEmpty)
+    }
+
+    func testPasswordReplacedWhileTunnelsStopKeepsTheBatch() async {
+        let a = ssh("A"), b = ssh("B")
+        let vault = self.vault!, account = password(b.id)
+        runtime.onStop = { vault.revisions[account] = 1; vault.values[account] = "new" }
+        let report = await engine.delete([a, b], store: store, runtime: runtime)
+        XCTAssertTrue(report.deletedKeys.isEmpty)
+        XCTAssertFalse(ledger.events.contains { $0.hasPrefix("commit") })
+        XCTAssertEqual(vault.values[account], "new")
     }
 
     func testSecondHostTunnelFailureKeepsTheWholeBatchAndEveryCredential() async {
@@ -398,7 +453,7 @@ final class MachineDeletionTests: XCTestCase {
         let report = await task.value
         XCTAssertEqual(report.entries.map(\.outcome), [
             .keptBatchAborted(tunnelsStopped: true),
-            .keptPreflightFailed("“R”在确认删除后已被删除、重建或修改，请刷新后重新选择")
+            .keptPreflightFailed("“R”在确认删除后已被删除、重建、修改或更换了凭据，未删除任何内容。请刷新后重新选择")
         ])
         XCTAssertEqual(vault.values, before)
         XCTAssertNotNil(store.records[a.key])

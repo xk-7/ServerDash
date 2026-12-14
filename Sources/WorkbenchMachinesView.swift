@@ -104,6 +104,9 @@ struct MachineManagementView: View {
     @State private var batchError: String?
     @State private var confirmDelete = false
     @State private var deleteRequest: MachineBatchOrganizationRequest?
+    /// Targets frozen when the confirmation opened: browser ID and the
+    /// record, content and credential revisions the user is looking at.
+    @State private var frozenDeletion: [(browserID: String, target: MachineDeletionTarget)] = []
     @State private var isDeleting = false
     @State private var deletionDetails: String?
     @State private var selectedImport: SessionTransferSource?
@@ -847,7 +850,14 @@ struct MachineManagementView: View {
 
     private func deleteButton(for ids: Set<String>) -> some View {
         Button("删除 \(ids.count) 台主机…", role: .destructive) {
-            deleteRequest = MachineBatchOrganizationRequest(selectedIDs: ids)
+            let request = MachineBatchOrganizationRequest(selectedIDs: ids)
+            do {
+                // Bind the confirmation to what is shown now; confirming later
+                // never re-resolves the selection against newer records.
+                let victims = try request.resolve(machines: all)
+                frozenDeletion = try victims.map { ($0.id, try $0.deletionTarget(context: context)) }
+            } catch { self.error = error.localizedDescription; return }
+            deleteRequest = request
             confirmDelete = true
         }
         .disabled(isDeleting || ids.isEmpty)
@@ -912,16 +922,12 @@ struct MachineManagementView: View {
         .onChange(of: batchTag) { _, _ in batchError = nil }
     }
     private func deleteSelected() {
-        guard !isDeleting, let deleteRequest else { return }
-        let victims: [WorkbenchMachine]
-        do { victims = try deleteRequest.resolve(machines: all) }
-        catch { self.error = error.localizedDescription; return }
-        guard !victims.isEmpty else { return }
-        let targets: [MachineDeletionTarget]
-        do { targets = try victims.map { try $0.deletionTarget(context: context) } }
-        catch { self.error = error.localizedDescription; return }
+        guard !isDeleting, deleteRequest != nil, !frozenDeletion.isEmpty else { return }
+        let frozen = frozenDeletion
+        frozenDeletion = []
+        let targets = frozen.map(\.target)
         isDeleting = true
-        operationFeedback = "正在删除 \(victims.count) 台主机…"
+        operationFeedback = "正在删除 \(targets.count) 台主机…"
         let store = SwiftDataMachineDeletionStore(container: context.container)
         let runtime = AppStateMachineDeletionRuntime(appState: appState)
         Task {
@@ -930,7 +936,7 @@ struct MachineManagementView: View {
             // Deselect only machines that are really gone; kept ones stay selected.
             // Protocol and UUID together identify a machine (tables may share UUIDs).
             let deletedKeys = report.deletedKeys
-            selection.subtract(zip(victims, targets).filter { deletedKeys.contains($0.1.key) }.map(\.0.id))
+            selection.subtract(frozen.filter { deletedKeys.contains($0.target.key) }.map(\.browserID))
             self.deleteRequest = nil
             operationFeedback = report.summary
             if !report.isCompleteSuccess, !report.details.isEmpty { deletionDetails = report.details }

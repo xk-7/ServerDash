@@ -108,6 +108,8 @@ struct ContentView: View {
     @State private var showingSessionExport = false
     @State private var editingServer: ServerRecord?
     @State private var serverPendingDeletion: ServerRecord?
+    /// Frozen when the confirmation opens; confirming never rebuilds it.
+    @State private var serverDeletionTarget: MachineDeletionTarget?
     @State private var serverDeletionDetails: String?
     private var route: MainContentRoute {
         get { appState.route }
@@ -245,8 +247,8 @@ struct ContentView: View {
             )
         ) {
             Button("删除服务器", role: .destructive) {
-                guard let server = serverPendingDeletion else { return }
-                Task { await deleteServerAndReferences(server) }
+                guard let target = serverDeletionTarget else { return }
+                Task { await deleteServerAndReferences(target) }
             }
         } message: {
             Text(serverDeletionSummary)
@@ -338,7 +340,7 @@ struct ContentView: View {
                 backTitle: origin.title,
                 onBack: returnToOrigin,
                 onEdit: { editingServer = selectedServer },
-                onDelete: { serverPendingDeletion = selectedServer }
+                onDelete: { requestServerDeletion(selectedServer) }
             )
         } else {
             switch sidebarDestination {
@@ -379,7 +381,7 @@ struct ContentView: View {
                     onImport: { showingSessionImport = true },
                     onExport: { showingSessionExport = true },
                     onEdit: { editingServer = $0 },
-                    onDelete: { serverPendingDeletion = $0 }
+                    onDelete: { requestServerDeletion($0) }
                 )
             case .identities:
                 IdentityManagementView()
@@ -447,14 +449,21 @@ struct ContentView: View {
     }
 
     @MainActor
-    private func deleteServerAndReferences(_ server: ServerRecord) async {
-        defer { serverPendingDeletion = nil }
-        let serverID = server.id
-        let target: MachineDeletionTarget
-        do { target = try .ssh(server, context: modelContext) } catch {
+    private func requestServerDeletion(_ server: ServerRecord?) {
+        guard let server else { return }
+        do {
+            serverDeletionTarget = try .ssh(server, context: modelContext)
+            serverPendingDeletion = server
+        } catch {
+            serverDeletionTarget = nil
             serverDeletionDetails = error.localizedDescription
-            return
         }
+    }
+
+    @MainActor
+    private func deleteServerAndReferences(_ target: MachineDeletionTarget) async {
+        defer { serverPendingDeletion = nil; serverDeletionTarget = nil }
+        let serverID = target.id
         // Same engine as the machine page: tunnels stop first, the database is
         // saved in an isolated context, and credentials are removed only after
         // that save succeeds.
