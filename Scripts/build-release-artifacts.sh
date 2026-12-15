@@ -23,12 +23,20 @@ SOURCE_RELEASE_NOTICE="${ROOT_DIR}/Docs/RELEASE_NOTES_${VERSION}.md"
 DOCTOR_SCRIPT="${ROOT_DIR}/Scripts/dev-doctor.sh"
 RDP_ENSURE_SCRIPT="${ROOT_DIR}/Scripts/ensure-rdp-dependencies.sh"
 RELEASE_VERIFIER="${ROOT_DIR}/Scripts/verify-ci-release.sh"
+NORMALIZE_PERMISSIONS="${ROOT_DIR}/Scripts/normalize-release-permissions.sh"
 EXPECTED_BUILD="$(awk '$1 == "CURRENT_PROJECT_VERSION:" { value = $2; gsub(/\042/, "", value); print value; exit }' "${ROOT_DIR}/project.yml")"
 
 if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
     echo "Version must use numeric MAJOR.MINOR.PATCH form; received ${VERSION}." >&2
     exit 2
 fi
+
+for directory in "${ROOT_DIR}/.build" "${BUILD_ROOT}" "${ROOT_DIR}/dist"; do
+    if [[ -L "${directory}" ]]; then
+        echo "Refusing to clean or stage releases through a symbolic link: ${directory}" >&2
+        exit 1
+    fi
+done
 
 for tool in xcodegen xcodebuild codesign hdiutil ditto shasum lipo otool; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
@@ -94,20 +102,34 @@ if [[ ! -d "${MAC_APP}" ]]; then
     exit 1
 fi
 
-MAC_VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "${MAC_APP}/Contents/Info.plist")"
-MAC_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "${MAC_APP}/Contents/Info.plist")"
+MAC_STAGING="${BUILD_ROOT}/macOS-staging"
+STAGED_MAC_APP="${MAC_STAGING}/ServerDash.app"
+MAC_MAIN_RELATIVE="ServerDash.app/Contents/MacOS/ServerDash"
+mkdir "${MAC_STAGING}"
+# Preserve executable bits through the copy, even under a restrictive umask.
+cp -RPp "${MAC_APP}" "${STAGED_MAC_APP}"
+bash "${NORMALIZE_PERMISSIONS}" "${MAC_STAGING}" "${MAC_MAIN_RELATIVE}"
+
+MAC_VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "${STAGED_MAC_APP}/Contents/Info.plist")"
+MAC_BUILD="$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "${STAGED_MAC_APP}/Contents/Info.plist")"
 if [[ "${MAC_VERSION}" != "${VERSION}" || "${MAC_BUILD}" != "${EXPECTED_BUILD}" ]]; then
     echo "macOS app metadata mismatch: expected ${VERSION} (build ${EXPECTED_BUILD}), found ${MAC_VERSION} (build ${MAC_BUILD})" >&2
     exit 1
 fi
 
-codesign --force --deep --sign - "${MAC_APP}"
-codesign --verify --deep --strict --verbose=2 "${MAC_APP}"
-bash "${RELEASE_VERIFIER}" "${MAC_APP}"
+# Deep signing writes to these paths in both the app and nested bundles.
+signature_links="$(find -P "${STAGED_MAC_APP}" -type l \
+    \( -iname _CodeSignature -o -ipath '*/_CodeSignature/CodeResources' \) -print)"
+if [[ -n "${signature_links}" ]]; then
+    echo "Refusing to sign through symbolic links: ${signature_links}" >&2
+    exit 1
+fi
+codesign --force --deep --sign - "${STAGED_MAC_APP}"
+# Signing can create new directories and resources under the caller's umask.
+bash "${NORMALIZE_PERMISSIONS}" "${MAC_STAGING}" "${MAC_MAIN_RELATIVE}"
+codesign --verify --deep --strict --verbose=2 "${STAGED_MAC_APP}"
+bash "${RELEASE_VERIFIER}" "${STAGED_MAC_APP}"
 
-MAC_STAGING="${BUILD_ROOT}/macOS-staging"
-mkdir -p "${MAC_STAGING}"
-cp -R "${MAC_APP}" "${MAC_STAGING}/ServerDash.app"
 ln -s /Applications "${MAC_STAGING}/Applications"
 hdiutil create -volname "ServerDash ${VERSION}" -srcfolder "${MAC_STAGING}" -format UDZO -ov "${MAC_DMG}"
 hdiutil verify "${MAC_DMG}"
@@ -178,11 +200,13 @@ done
 
 IPHONE_STAGING="${BUILD_ROOT}/ServerDash-iPhone-Simulator"
 IPAD_STAGING="${BUILD_ROOT}/ServerDash-iPad-Simulator"
-mkdir -p "${IPHONE_STAGING}" "${IPAD_STAGING}"
-cp -R "${IPHONE_APP}" "${IPHONE_STAGING}/ServerDashMobile.app"
-cp -R "${IPAD_APP}" "${IPAD_STAGING}/ServerDashMobile.app"
-cp "${ROOT_DIR}/Docs/SIMULATOR_INSTALL.md" "${IPHONE_STAGING}/安装说明.md"
-cp "${ROOT_DIR}/Docs/SIMULATOR_INSTALL.md" "${IPAD_STAGING}/安装说明.md"
+mkdir "${IPHONE_STAGING}" "${IPAD_STAGING}"
+cp -RPp "${IPHONE_APP}" "${IPHONE_STAGING}/ServerDashMobile.app"
+cp -RPp "${IPAD_APP}" "${IPAD_STAGING}/ServerDashMobile.app"
+for staging in "${IPHONE_STAGING}" "${IPAD_STAGING}"; do
+    cp "${ROOT_DIR}/Docs/SIMULATOR_INSTALL.md" "${staging}/安装说明.md"
+    bash "${NORMALIZE_PERMISSIONS}" "${staging}" "ServerDashMobile.app/ServerDashMobile"
+done
 ditto -c -k --sequesterRsrc --keepParent "${IPHONE_STAGING}" "${IPHONE_ZIP}"
 ditto -c -k --sequesterRsrc --keepParent "${IPAD_STAGING}" "${IPAD_ZIP}"
 cp "${SOURCE_RELEASE_NOTICE}" "${RELEASE_NOTICE}"
@@ -202,6 +226,6 @@ cp "${SOURCE_RELEASE_NOTICE}" "${RELEASE_NOTICE}"
 
 echo "Release artifacts created in ${DIST_DIR}:"
 ls -lh "${DIST_DIR}"
-echo "macOS architectures: $(lipo -archs "${MAC_APP}/Contents/MacOS/ServerDash")"
+echo "macOS architectures: $(lipo -archs "${MAC_STAGING}/${MAC_MAIN_RELATIVE}")"
 echo "iPhone simulator architectures: $(lipo -archs "${IPHONE_APP}/ServerDashMobile")"
 echo "iPad simulator architectures: $(lipo -archs "${IPAD_APP}/ServerDashMobile")"
