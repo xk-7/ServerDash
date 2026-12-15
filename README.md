@@ -9,7 +9,7 @@ ServerDash is a native macOS, iPhone, and iPad monitoring, SSH terminal, and SFT
 ### RDP remote desktop (macOS, in development)
 
 - RDP machines live alongside SSH machines, with protocol filtering and dedicated desktop session tabs.
-- Current source embeds FreeRDP/WinPR 3.34.2 and OpenSSL 3.5.10 (released 1.0.6 builds contain 3.31.0 and 3.5.8); NLA/CredSSP and TLS 1.2+ only, certificate fingerprint confirmation and optional local Keychain password storage.
+- Version 1.0.7 embeds FreeRDP/WinPR 3.34.2 and OpenSSL 3.5.10 (the v1.0.6 macOS build contains 3.31.0 and 3.5.8); NLA/CredSSP and TLS 1.2+ only, certificate fingerprint confirmation and optional local Keychain password storage.
 - Resolution/color requests, fullscreen/multi-display configuration, keyboard modes, opt-in clipboard/directory redirection and audio configuration are implemented for controlled testing.
 - **Windows login, audio, file exchange, real multi-display operation and performance remain unverified.** This is not a completed RDP release. See [usage and current limits](Docs/RDP.md) and [acceptance record](Docs/RDP_QA.md).
 - iPhone/iPad do not gain RDP in this iteration. RDP does not enter SSH monitoring, identity, recording, AI or export flows.
@@ -208,7 +208,9 @@ The project uses local `Vendor/SwiftTerm`, `Vendor/Citadel`, `Vendor/swift-nio-s
 
 ## Development Status
 
-Version 1.0.6 (build 11) is a stability update to 1.0.5: deleting machines keeps every credential until the database deletion is saved and refuses targets that changed after confirmation; editors reject stale forms; SFTP transfers verify each item, never overwrite files created during a download, and retry only unfinished items after a verified partial result. See the [1.0.6 release notes](Docs/RELEASE_NOTES_1.0.6.md). Until a v1.0.6 release is published, the latest downloadable build is 1.0.5 (below).
+Version 1.0.7 (build 12) is a security maintenance update to 1.0.6 for the macOS RDP component: the embedded FreeRDP/WinPR moves from 3.31.0 to 3.34.2 and OpenSSL from 3.5.8 to 3.5.10 (3.5 LTS), picking up upstream fixes published since 1.0.6 was built. Options added upstream after 3.31.0 stay disabled, so enabled RDP channels and features match 1.0.6; other app features are unchanged. RDP remains in development and has not been tested against a real Windows host. See the [1.0.7 release notes](Docs/RELEASE_NOTES_1.0.7.md) and [RDP acceptance record](Docs/RDP_QA.md).
+
+Version 1.0.6 (build 11) was a stability update to 1.0.5: deleting machines keeps every credential until the database deletion is saved and refuses targets that changed after confirmation; editors reject stale forms; SFTP transfers verify each item, never overwrite files created during a download, and retry only unfinished items after a verified partial result. See the [1.0.6 release notes](Docs/RELEASE_NOTES_1.0.6.md).
 
 Version 1.0.5 (build 10) refined native macOS layout, stable group/tag filters, SFTP selection and scroll retention, editor search/undo, and local Shell validation. Batched startup queries, incremental history maintenance and cached browser/search/highlight work reduce repeated computation while preserving monitoring cadence and connection lifecycles. Swift 5.9, complete strict-concurrency checking, SwiftData V5 and mobile features are unchanged; RDP remains in development. See the [1.0.5 release notes](Docs/RELEASE_NOTES_1.0.5.md), [scoped performance results](Docs/MAC_PERFORMANCE_QA.md), and [macOS workbench acceptance record](Docs/WORKBENCH_UI_QA.md).
 
@@ -225,7 +227,7 @@ on long-lived Windows branches and is never merged back into `main`; macOS RDP
 support for remote Windows hosts remains part of the Apple app. See the
 [branch policy](Docs/BRANCH_POLICY.md).
 
-Latest stable release: [ServerDash 1.0.5](https://github.com/xk-7/ServerDash/releases/tag/v1.0.5) (build 10). The macOS artifact remains ad-hoc signed and not notarized; iPhone and iPad artifacts are Xcode Simulator builds, while physical-device distribution still requires Apple signing and TestFlight/App Store delivery.
+Download the current version from the [latest GitHub Release](https://github.com/xk-7/ServerDash/releases/latest); earlier versions are listed on the [releases page](https://github.com/xk-7/ServerDash/releases). The v1.0.6 macOS build still embeds FreeRDP 3.31.0 and OpenSSL 3.5.8; use 1.0.7 or later for the updated RDP libraries. The macOS artifact remains ad-hoc signed and not notarized; iPhone and iPad artifacts are Xcode Simulator builds, while physical-device distribution still requires Apple signing and TestFlight/App Store delivery.
 
 ## Build and Run
 
@@ -325,10 +327,10 @@ branch, and legacy-worktree overrides are listed by the
 Build the macOS, iPhone Simulator, and iPad Simulator GitHub Release artifacts, plus an unsigned iOS Device Release compile check:
 
 ```bash
-./Scripts/build-release-artifacts.sh 1.0.6
+./Scripts/build-release-artifacts.sh 1.0.7
 ```
 
-Artifacts and SHA-256 checksums are written to `dist/v1.0.6/`. See the [Simulator installation guide](Docs/SIMULATOR_INSTALL.md) for the mobile ZIP files and the [1.0.6 release notes](Docs/RELEASE_NOTES_1.0.6.md) for the changes and verification scope.
+Artifacts and SHA-256 checksums are written to `dist/v1.0.7/`. See the [Simulator installation guide](Docs/SIMULATOR_INSTALL.md) for the mobile ZIP files and the [1.0.7 release notes](Docs/RELEASE_NOTES_1.0.7.md) for the changes and verification scope.
 
 ## Project Layout
 

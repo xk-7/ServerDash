@@ -194,7 +194,9 @@ ServerDash 是一款面向 Linux VPS 的原生 macOS、iPhone 与 iPad 监控、
 
 ## 开发与验证状态
 
-1.0.6（Build 11）是 1.0.5 的稳定性更新：删除主机时数据库删除保存成功前不会删除任何凭据，确认后发生变化的目标会被拒绝；编辑器拒绝过期表单；SFTP 逐项核验传输结果，下载不会覆盖传输期间新出现的文件，经确认的部分失败只重试未完成项目。详见 [1.0.6 发布通知](Docs/RELEASE_NOTES_1.0.6.md)。在 v1.0.6 正式发布前，可下载的最新版本仍为下文的 1.0.5。
+1.0.7（Build 12）是 1.0.6 针对 macOS RDP 组件的安全维护更新：内嵌 FreeRDP/WinPR 由 3.31.0 升级至 3.34.2，OpenSSL 由 3.5.8 升级至 3.5.10（3.5 LTS），纳入 1.0.6 构建之后上游公开的修复。3.31.0 之后上游新增的选项保持关闭，启用的 RDP 通道与功能和 1.0.6 相同，其他功能不变。RDP 仍为开发中，尚未在真实 Windows 主机上测试。详见 [1.0.7 发布通知](Docs/RELEASE_NOTES_1.0.7.md)和 [RDP 验收记录](Docs/RDP_QA.md)。
+
+1.0.6（Build 11）是 1.0.5 的稳定性更新：删除主机时数据库删除保存成功前不会删除任何凭据，确认后发生变化的目标会被拒绝；编辑器拒绝过期表单；SFTP 逐项核验传输结果，下载不会覆盖传输期间新出现的文件，经确认的部分失败只重试未完成项目。详见 [1.0.6 发布通知](Docs/RELEASE_NOTES_1.0.6.md)。
 
 1.0.5（Build 10）完善了 macOS 原生紧凑布局、稳定分组／标签筛选、SFTP 选择与滚动保留、编辑器搜索／撤销和本地 Shell 校验。批量启动查询、分批历史维护及浏览／搜索／高亮缓存减少重复计算，保留监控频率与连接生命周期。Swift 5.9、完整严格并发检查、SwiftData V5 和移动端功能保持不变；RDP 仍为开发中。详见 [1.0.5 发布通知](Docs/RELEASE_NOTES_1.0.5.md)、[分项性能结果](Docs/MAC_PERFORMANCE_QA.md)和[macOS 工作台验收记录](Docs/WORKBENCH_UI_QA.md)。
 
@@ -210,7 +212,7 @@ ServerDash 是一款面向 Linux VPS 的原生 macOS、iPhone 与 iPad 监控、
 不会反向合入 `main`；macOS 连接远端 Windows 主机的 RDP 能力仍属于 Apple
 应用。详见[分支政策](Docs/BRANCH_POLICY.md)。
 
-最新正式版本为 [ServerDash 1.0.5](https://github.com/xk-7/ServerDash/releases/tag/v1.0.5)（Build 10）。macOS 附件继续使用 ad-hoc 签名且未经公证；iPhone 与 iPad 附件是 Xcode Simulator 构建，实体设备分发仍需 Apple 签名与 TestFlight / App Store 流程。
+请从 [GitHub 最新正式版本](https://github.com/xk-7/ServerDash/releases/latest)下载当前版本，历史版本见[全部发布](https://github.com/xk-7/ServerDash/releases)。v1.0.6 的 macOS 安装包仍内嵌 FreeRDP 3.31.0 和 OpenSSL 3.5.8；如需更新后的 RDP 依赖，请使用 1.0.7 或更高版本。macOS 附件继续使用 ad-hoc 签名且未经公证；iPhone 与 iPad 附件是 Xcode Simulator 构建，实体设备分发仍需 Apple 签名与 TestFlight / App Store 流程。
 
 ## 运行
 
@@ -287,10 +289,10 @@ DMG 脚本默认要求工作区干净、用于 Apple 构建且包含本地已知
 构建正式 GitHub Release 的 macOS、iPhone Simulator、iPad Simulator 产物，并验证无签名 iOS Device Release 编译：
 
 ```bash
-./Scripts/build-release-artifacts.sh 1.0.6
+./Scripts/build-release-artifacts.sh 1.0.7
 ```
 
-产物和 SHA-256 校验文件输出到 `dist/v1.0.6/`；移动端 ZIP 的安装方式见[模拟器安装说明](Docs/SIMULATOR_INSTALL.md)，版本变化与验收范围见[1.0.6 发布通知](Docs/RELEASE_NOTES_1.0.6.md)。
+产物和 SHA-256 校验文件输出到 `dist/v1.0.7/`；移动端 ZIP 的安装方式见[模拟器安装说明](Docs/SIMULATOR_INSTALL.md)，版本变化与验收范围见[1.0.7 发布通知](Docs/RELEASE_NOTES_1.0.7.md)。
 
 ## 项目结构
 
