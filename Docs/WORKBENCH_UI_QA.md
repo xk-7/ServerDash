@@ -409,3 +409,9 @@ SFTP 重试和监控调度的新增测试主要使用注入执行器与受控 ac
 - **XCUI 原生表格鼠标选行仍有未确诊差异。** 初始用例的 outlineRow 不可点击；改点地址、协议标记，以及显式激活应用/标题栏后，合成单击仍未产生选择。诊断确认目标坐标对应第 002 台的协议列，点击前后数量均为 0；这不是 Runner 初始化失败。日志 `/tmp/serverdash-host-management-xcui-selection-diagnostics.log`、`/tmp/serverdash-host-management-xcui-selection-active.log` 和同名结果包保留。
 - 真实 CUA 坐标检查中，初始列表第一次协议列点击只让表格获焦，再次点击可选中该行；从网格切换列表后点击协议列也能选中。上述观察不足以确认 XCUI 差异的唯一根因。最终选择保持用例改为先通过网格复选框选择一台，再切换列表及往返侧栏，始终核对同一原生行的 `isSelected` 和“已选 1 台”。**这一通过结果覆盖选择保持，不替代原生表格鼠标选行路径的自动化验收**；该路径保留为限制，没有放宽选择断言或修改生产表格代码。
 - 最终 QA 测试构建同样启用完整并发检查，没有第一方编译警告。源码及文档 `git diff --check` 通过。中文 IME、VoiceOver、实体移动设备与真实远端的未执行范围仍以上文记录为准。
+
+## 手动运行完整 Mac UI 测试
+
+在 GitHub Actions 的 **macOS → Run workflow** 选择待验收分支，勾选 **Run the full signed ServerDashMacQA UI suite**。也可在仓库中执行 `gh workflow run macos.yml --ref '验收分支名' -f 'run_mac_ui=true'`。默认关闭，推送和拉取请求不会运行这一步。
+
+在 **Strict build and tests → Run signed Mac UI tests** 确认该步骤执行成功。它在同一台临时托管 Mac 上配置屏幕，用独立的 DerivedData 构建并验证 ad-hoc 签名，串行执行整个 `ServerDashMacQA` 方案。结果必须与测试源码中的方法一一对应，当前 25 项均须通过，不能重复或跳过。新增方法也会纳入核对。日志只报告阶段、屏幕尺寸、退出码、测试计数和源码内的失败方法名，不上传 UI 原始日志、截图或结果包。

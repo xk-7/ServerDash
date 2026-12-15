@@ -31,9 +31,10 @@ struct SSHConnectionRouteEditor: View {
                 routeOnly: true,
                 importSource: importSource
             )
+                .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("mac.editor.route.content")
         }
-        .frame(minWidth: 520, idealWidth: 860, minHeight: 380, idealHeight: 600)
+        .frame(minWidth: 520, idealWidth: 860, minHeight: 380)
     }
 }
 

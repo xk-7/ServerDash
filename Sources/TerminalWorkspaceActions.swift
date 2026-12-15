@@ -86,7 +86,7 @@ struct TerminalBatchExecutionSheet: View {
                 }
             }
         }
-        .frame(minWidth: 500, idealWidth: 620, minHeight: 420, idealHeight: 560)
+        .frame(minWidth: 500, idealWidth: 620, minHeight: 420)
     }
     private func targetList(_ entries: [TerminalBatchTarget], editable: Bool) -> some View {
         ScrollView {
@@ -199,7 +199,7 @@ struct TerminalTunnelManagerView: View {
             .scrollContentBackground(.hidden)
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(minWidth: 520, idealWidth: 650, minHeight: 440, idealHeight: 580)
+        .frame(minWidth: 520, idealWidth: 650, minHeight: 440)
             .task {
                 while !Task.isCancelled {
                     await appState.refreshPortForwardSnapshots()

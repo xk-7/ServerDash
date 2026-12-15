@@ -107,7 +107,6 @@ struct TerminalWorkspaceView: View {
 
     var body: some View {
         TerminalWorkspaceContent(registry: appState.terminalRegistry, workspace: appState.terminalRegistry.workspace)
-            .accessibilityIdentifier("terminal.workspace")
     }
 }
 
@@ -447,6 +446,9 @@ private struct TerminalWorkspaceContent: View {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("终端工作区")
+        .accessibilityIdentifier("terminal.workspace")
         .sheet(isPresented: $showingSerialEditor) { SerialEditorView() }
         .alert("无法打开会话", isPresented: Binding(get: { workspaceError != nil }, set: { if !$0 { workspaceError = nil } })) {
             Button("好") { workspaceError = nil }

@@ -42,9 +42,10 @@ struct TerminalAppearanceSettingsView: View {
                     previewContents
                         .padding(.top, AppleDesign.Spacing.sm)
                 } label: {
+                    // A DisclosureGroup identifier also overrides its picker and preview.
                     Label("终端预览", systemImage: "eye")
+                        .accessibilityIdentifier("mac.settings.terminal.previewDisclosure")
                 }
-                .accessibilityIdentifier("mac.settings.terminal.previewDisclosure")
             }
             HStack {
                 Text("全局设置只应用于之后新建的终端。")
@@ -65,6 +66,8 @@ struct TerminalAppearanceSettingsView: View {
             previewDark: $previewDark,
             inForm: true
         )
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("终端外观")
         .accessibilityIdentifier("mac.settings.terminal.editor")
     }
 
@@ -76,6 +79,8 @@ struct TerminalAppearanceSettingsView: View {
             }
             .pickerStyle(.segmented)
             TerminalAppearancePreview(profile: store.profile, dark: previewDark)
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("终端预览")
                 .accessibilityIdentifier("mac.settings.terminal.preview")
             let theme = store.theme(dark: previewDark)
             if theme.contrastRatio < 4.5 {

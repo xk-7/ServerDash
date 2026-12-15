@@ -6,6 +6,11 @@ on:
     branches:
       - main
   workflow_dispatch:
+    inputs:
+      run_mac_ui:
+        description: Run the full signed ServerDashMacQA UI suite
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -249,6 +254,86 @@ jobs:
           if-no-files-found: warn
           include-hidden-files: true
           retention-days: 7
+
+      - name: Run signed Mac UI tests
+        if: github.event_name == 'workflow_dispatch' && inputs.run_mac_ui == true
+        shell: bash
+        env:
+          SERVERDASH_RUNNER_ENVIRONMENT: ${{ runner.environment }}
+        run: |
+          set -euo pipefail
+          umask 077
+          qa="$(mktemp -d "${RUNNER_TEMP:?}/serverdash-mac-ui.XXXXXXXX")"
+          trap 'rm -r -- "$qa" 2>/dev/null || :' EXIT
+
+          echo 'Preparing the hosted Mac display'
+          xcrun --sdk macosx swift Scripts/configure-mac-ui-display.swift --prepare 2>/dev/null |
+            sed -nE '/^Screen \([-0-9., ]+\) pt, visibleFrame \([-0-9., ]+\) pt, scale [0-9.]+$/p'
+
+          # The strict build is unsigned. Reuse its verified RDP cache, never its products.
+          common=(
+            -project ServerDash.xcodeproj -scheme ServerDashMacQA -configuration Debug -destination platform=macOS
+            -derivedDataPath "$qa/DD" -parallel-testing-enabled NO -skipPackagePluginValidation
+            -onlyUsePackageVersionsFromResolvedFile -disableAutomaticPackageResolution
+            CODE_SIGNING_ALLOWED=YES CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= CODE_SIGN_STYLE=Manual
+            COMPILER_INDEX_STORE_ENABLE=NO SWIFT_STRICT_CONCURRENCY=complete
+            "SERVERDASH_RDP_CACHE_DIR=$SERVERDASH_RDP_CACHE_DIR" RDP_FREERDP_URL=file:///dev/null
+            RDP_OPENSSL_URL=file:///dev/null RDP_CMAKE_URL=file:///dev/null
+          )
+          echo 'Building and verifying the ad-hoc QA app and runner'
+          xcodebuild "${common[@]}" build-for-testing >"$qa/build.log" 2>&1
+          products="$qa/DD/Build/Products/Debug"
+          app_id="$(plutil -extract CFBundleIdentifier raw -o - "$products/ServerDashMacQA.app/Contents/Info.plist" 2>/dev/null)"
+          [[ "$app_id" == com.serverdash.app.macqa ]] || { echo 'Unexpected Mac QA bundle identifier.' >&2; exit 1; }
+          for product in ServerDashMacQA.app ServerDashMacQAUITests-Runner.app; do
+            codesign --verify --deep --strict "$products/$product" >/dev/null 2>&1
+            codesign -dvvv "$products/$product" >"$qa/signature" 2>&1
+            grep -Fxq 'Signature=adhoc' "$qa/signature"
+          done
+
+          test_rc=
+          xcodebuild "${common[@]}" -collect-test-diagnostics never -resultBundlePath "$qa/UI.xcresult" \
+            test-without-building >"$qa/test.log" 2>&1 || test_rc=$?
+          echo "Mac UI test exit ${test_rc:-0}"
+
+          # Report only numeric counts and failed identifiers present in the checked-out test source.
+          python3 -IB -c '
+          import json, re, subprocess, sys
+          from pathlib import Path
+
+          def report(kind):
+              tool = subprocess.run(["xcrun", "xcresulttool", "get", "test-results", kind, "--path", sys.argv[1]],
+                                    stdout=subprocess.PIPE)
+              if tool.returncode:
+                  sys.exit(tool.returncode)
+              return json.loads(tool.stdout)
+
+          summary = report("summary")
+          fields = ["totalTestCount", "passedTests", "failedTests", "skippedTests", "expectedFailures"]
+          counts = [summary[k] for k in fields]
+          if not all(type(n) is int and n >= 0 for n in counts):
+              sys.exit(1)
+          print("Mac UI", *(f"{k}={v}" for k, v in zip(fields, counts)))
+          source = "\n".join(path.read_text() for path in Path("MacUITests").rglob("*.swift"))
+          methods = re.findall(r"^\s*func\s+(test\w+)\s*\(", source, re.M)
+          expected = set(methods)
+          cases = []
+          nodes = report("tests")["testNodes"]
+          while nodes:
+              node = nodes.pop()
+              nodes.extend(node.get("children", []))
+              if node["nodeType"] == "Test Case":
+                  name = node["name"].rsplit("/", 1)[-1].removesuffix("()")
+                  cases.append((name, node["result"]))
+                  if name in expected and node["result"] == "Failed":
+                      print("Failed", name)
+          n = len(expected)
+          passed = (n >= 25 and n == len(methods) and counts == [n, n, 0, 0, 0]
+                    and summary["result"] == "Passed" and summary.get("testFailures") in (None, [])
+                    and sorted(cases) == [(name, "Passed") for name in sorted(expected)])
+          sys.exit(0 if passed else 1)
+          ' "$qa/UI.xcresult" 2>/dev/null || exit "${test_rc:-$?}"
+          exit "${test_rc:-0}"
 
   main-release-smoke:
     name: Main release smoke

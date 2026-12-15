@@ -488,8 +488,15 @@ enum MacUIFixture {
         guard isEnabled else { return }
         let width = argument("--fixture-width").flatMap(Double.init) ?? 1440
         let height = argument("--fixture-height").flatMap(Double.init) ?? 900
-        window.setContentSize(NSSize(width: max(900, width), height: max(620, height)))
+        let size = NSSize(width: max(900, width), height: max(620, height))
         window.title = "ServerDash · 隔离验收"
+        #if SERVERDASH_MAC_QA
+        if hasArgument("--fixture-wide-presentation"), size == MacQAWideWindow.size {
+            MacQAWideWindow.shared.present(window)
+            return
+        }
+        #endif
+        window.setContentSize(size)
         window.center()
         if let resizedWidth = argument("--fixture-resize-width").flatMap(Double.init),
            let resizedHeight = argument("--fixture-resize-height").flatMap(Double.init) {
@@ -500,6 +507,78 @@ enum MacUIFixture {
         }
     }
 }
+
+#if SERVERDASH_MAC_QA
+/// The wide XCUI launches need a whole, visible 1920×1080 window, including
+/// its title bar. Presentation options belong to the foreground app only.
+@MainActor
+private final class MacQAWideWindow: NSObject {
+    static let shared = MacQAWideWindow()
+    static let size = NSSize(width: 1_920, height: 1_080)
+    private let hiddenBars: NSApplication.PresentationOptions = [.hideDock, .hideMenuBar]
+    private weak var window: NSWindow?
+    private var previousOptions: NSApplication.PresentationOptions?
+    private var layoutTimer: Timer?
+    private var deadline = ContinuousClock.now
+
+    func present(_ window: NSWindow) {
+        restore()
+        self.window = window
+        let center = NotificationCenter.default
+        for name in [NSWindow.willCloseNotification, NSWindow.didResignKeyNotification] {
+            center.addObserver(self, selector: #selector(restore(_:)), name: name, object: window)
+        }
+        for name in [NSApplication.willResignActiveNotification, NSApplication.willTerminateNotification] {
+            center.addObserver(self, selector: #selector(restore(_:)), name: name, object: NSApp)
+        }
+
+        // Both foreground activation and the change to visibleFrame are
+        // asynchronous. Observe them without resizing the window repeatedly.
+        deadline = .now.advanced(by: .seconds(5))
+        let timer = Timer(timeInterval: 0.05, target: self, selector: #selector(placeWhenReady(_:)),
+                          userInfo: nil, repeats: true)
+        layoutTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+        timer.fire()
+    }
+
+    @objc private func placeWhenReady(_ timer: Timer) {
+        guard let window, ContinuousClock.now < deadline else { restore(); return }
+        guard NSApp.isActive, window.isVisible, window.isKeyWindow, let screen = window.screen else { return }
+        let size = Self.size
+        guard screen.frame.width >= size.width, screen.frame.height >= size.height else {
+            restore()
+            return
+        }
+        let visible = screen.visibleFrame
+        guard visible.width >= size.width, visible.height >= size.height else {
+            if previousOptions == nil {
+                previousOptions = NSApp.presentationOptions
+                NSApp.presentationOptions = hiddenBars
+            }
+            return
+        }
+        guard previousOptions == nil || NSApp.currentSystemPresentationOptions.isSuperset(of: hiddenBars) else { return }
+        let frame = NSRect(x: floor(visible.midX - size.width / 2), y: floor(visible.midY - size.height / 2),
+                           width: size.width, height: size.height)
+        guard screen.frame.contains(frame), visible.contains(frame) else { restore(); return }
+        timer.invalidate()
+        layoutTimer = nil
+        window.setFrame(frame, display: true, animate: false)
+    }
+
+    @objc private func restore(_ notification: Notification? = nil) {
+        layoutTimer?.invalidate()
+        layoutTimer = nil
+        NotificationCenter.default.removeObserver(self)
+        window = nil
+        if let previousOptions {
+            self.previousOptions = nil
+            NSApp.presentationOptions = previousOptions
+        }
+    }
+}
+#endif
 
 @MainActor
 struct MacUIFixtureRootView: View {
