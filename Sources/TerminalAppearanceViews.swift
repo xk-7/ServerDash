@@ -65,6 +65,8 @@ struct TerminalAppearanceSettingsView: View {
             previewDark: $previewDark,
             inForm: true
         )
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("终端外观")
         .accessibilityIdentifier("mac.settings.terminal.editor")
     }
 
@@ -76,6 +78,8 @@ struct TerminalAppearanceSettingsView: View {
             }
             .pickerStyle(.segmented)
             TerminalAppearancePreview(profile: store.profile, dark: previewDark)
+                .accessibilityElement(children: .contain)
+                .accessibilityLabel("终端预览")
                 .accessibilityIdentifier("mac.settings.terminal.preview")
             let theme = store.theme(dark: previewDark)
             if theme.contrastRatio < 4.5 {

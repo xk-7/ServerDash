@@ -370,7 +370,7 @@ struct GIFExportView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
         }
-        .frame(minWidth: 520, idealWidth: 620, minHeight: 420, idealHeight: 560)
+        .frame(minWidth: 520, idealWidth: 620, minHeight: 420)
         .background(.background)
         .interactiveDismissDisabled(running)
         .onAppear { options.end = min(300, document.duration); updatePreview() }

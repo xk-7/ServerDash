@@ -51,13 +51,20 @@ final class ServerDashMacQAUITests: XCTestCase {
         checkbox.click()
         XCTAssertTrue(waitForLabel("已选 1 台", on: summary, timeout: 5))
 
-        let listMode = app.radioButtons["list.bullet"].firstMatch
+        let window = app.windows.firstMatch
+        let listMode = window.radioButtons["list.bullet"].firstMatch
         XCTAssertTrue(listMode.waitForExistence(timeout: 5))
+        XCTAssertTrue(waitForHittable(listMode, timeout: 5),
+                      "The list segment \(listMode.frame) must be clickable in the 1440×900 window \(window.frame).")
         listMode.click()
-        let table = app.descendants(matching: .any)["machines.browser.table"]
+        let table = window.descendants(matching: .any)["machines.browser.table"].firstMatch
         XCTAssertTrue(table.waitForExistence(timeout: 10))
-        let firstHost = table.descendants(matching: .outlineRow)
-            .containing(NSPredicate(format: "label == %@", "002 应用服务器"))
+        // AppKit exposes SwiftUI Table rows as AXRow under either an outline or a table.
+        // Identify the host by its own name, then read selection on the native row.
+        let rowTypes = [XCUIElement.ElementType.outlineRow.rawValue, XCUIElement.ElementType.tableRow.rawValue]
+        let firstHost = table.descendants(matching: .any)
+            .matching(NSPredicate(format: "elementType IN %@", rowTypes))
+            .containing(named("002 应用服务器"))
             .firstMatch
         XCTAssertTrue(firstHost.waitForExistence(timeout: 5))
         let selected = waitForSelected(firstHost, timeout: 5)
@@ -91,15 +98,15 @@ final class ServerDashMacQAUITests: XCTestCase {
             for width in [900, 1440] {
                 let app = launch(page: "sftp", width: width, height: width == 900 ? 620 : 900, theme: theme)
                 assertFixturePage("sftp", in: app)
-                XCTAssertTrue(app.descendants(matching: .any)["sftp.browser.table"].waitForExistence(timeout: 10))
+                let table = app.descendants(matching: .any)["sftp.browser.table"].firstMatch
+                XCTAssertTrue(table.waitForExistence(timeout: 10))
                 XCTAssertTrue(app.descendants(matching: .any)["sftp.browser.path"].exists)
                 XCTAssertTrue(app.descendants(matching: .any)["sftp.browser.search"].exists)
                 XCTAssertTrue(app.buttons["sftp.browser.refresh"].exists)
                 XCTAssertTrue(app.descendants(matching: .any)["sftp.browser.more"].exists)
-                let fixtureFile = app.descendants(matching: .any)
-                    .matching(NSPredicate(format: "label CONTAINS %@", "上海生产环境核心数据库配置文件.yaml"))
-                    .firstMatch
-                XCTAssertTrue(fixtureFile.exists)
+                let fixtureFile = table.staticTexts["上海生产环境核心数据库配置文件.yaml"].firstMatch
+                XCTAssertTrue(fixtureFile.waitForExistence(timeout: 5),
+                              "The offline listing must show the full sample filename at \(width) pt in \(theme) mode.")
                 app.terminate()
             }
         }
@@ -182,9 +189,9 @@ final class ServerDashMacQAUITests: XCTestCase {
                 assertFixturePage("settings", in: terminal)
                 XCTAssertTrue(terminal.descendants(matching: .any)["mac.settings.terminal.editor"].waitForExistence(timeout: 10))
                 if width == 900 {
-                    XCTAssertTrue(terminal.descendants(matching: .any)["mac.settings.terminal.previewDisclosure"].exists)
+                    XCTAssertTrue(previewDisclosure(in: terminal).waitForExistence(timeout: 5))
                 } else {
-                    XCTAssertTrue(terminal.descendants(matching: .any)["mac.settings.terminal.preview"].exists)
+                    XCTAssertTrue(terminal.descendants(matching: .any)["mac.settings.terminal.preview"].waitForExistence(timeout: 5))
                 }
                 terminal.terminate()
 
@@ -193,7 +200,7 @@ final class ServerDashMacQAUITests: XCTestCase {
                     extraArguments: ["--fixture-settings-page", "shortcuts"]
                 )
                 assertFixturePage("settings", in: shortcuts)
-                XCTAssertTrue(shortcuts.descendants(matching: .any)["mac.settings.shortcuts.search"].waitForExistence(timeout: 10))
+                XCTAssertTrue(shortcuts.textFields["mac.settings.shortcuts.search"].waitForExistence(timeout: 10))
                 shortcuts.terminate()
             }
         }
@@ -202,21 +209,31 @@ final class ServerDashMacQAUITests: XCTestCase {
     func testTerminalSettingsPreviewAndShellDraftValidationAtMinimumWindow() {
         let app = launch(page: "settings", extraArguments: ["--fixture-settings-page", "terminal"])
         defer { app.terminate() }
-        let disclosure = app.descendants(matching: .any)["mac.settings.terminal.previewDisclosure"]
+        let disclosure = previewDisclosure(in: app)
+        let preview = app.descendants(matching: .any)["mac.settings.terminal.preview"]
         XCTAssertTrue(disclosure.waitForExistence(timeout: 10))
+        XCTAssertTrue(preview.waitForExistence(timeout: 5), "The preview must start expanded.")
         disclosure.click()
-        XCTAssertTrue(waitForNonExistence(app.descendants(matching: .any)["mac.settings.terminal.preview"]))
+        XCTAssertTrue(waitForNonExistence(preview))
         disclosure.click()
-        XCTAssertTrue(app.descendants(matching: .any)["mac.settings.terminal.preview"].waitForExistence(timeout: 5))
+        XCTAssertTrue(preview.waitForExistence(timeout: 5))
 
         let path = app.textFields["mac.settings.terminal.shellPath"]
         XCTAssertTrue(path.waitForExistence(timeout: 5))
+        let originalPath = path.value as? String
         path.click()
+        path.typeKey("a", modifierFlags: .command)
         path.typeText("relative/shell")
-        XCTAssertFalse(app.buttons["mac.settings.terminal.shellSave"].isEnabled)
+        XCTAssertEqual(path.value as? String, "relative/shell")
         XCTAssertTrue(app.descendants(matching: .any)["mac.settings.terminal.shellError"].waitForExistence(timeout: 5))
-        app.buttons["mac.settings.terminal.shellCancel"].click()
+        let save = app.buttons["mac.settings.terminal.shellSave"]
+        XCTAssertTrue(save.waitForExistence(timeout: 5))
+        XCTAssertFalse(save.isEnabled)
+        let cancel = app.buttons["mac.settings.terminal.shellCancel"]
+        XCTAssertTrue(cancel.isEnabled)
+        cancel.click()
         XCTAssertFalse((path.value as? String ?? "").contains("relative/shell"), "Cancel must restore the effective Shell path.")
+        XCTAssertEqual(path.value as? String, originalPath)
     }
 
     func testAllSettingsCategoriesOpenFromIsolatedLaunchArguments() {
@@ -234,11 +251,10 @@ final class ServerDashMacQAUITests: XCTestCase {
         for category in categories {
             let app = launch(page: "settings", extraArguments: ["--fixture-settings-page", category.id])
             assertFixturePage("settings", in: app)
+            let content = settingsContent(containing: category.expectedContent, in: app)
             XCTAssertTrue(
-                app.descendants(matching: .any)
-                    .matching(NSPredicate(format: "label CONTAINS %@", category.expectedContent))
-                    .firstMatch.waitForExistence(timeout: 5),
-                "Settings category \(category.id) should render its own native form content."
+                content.waitForExistence(timeout: 5),
+                "Settings category \(category.id) should display “\(category.expectedContent)” in its native form."
             )
             app.terminate()
         }
@@ -342,36 +358,36 @@ final class ServerDashMacQAUITests: XCTestCase {
     }
 
     func testConnectionEditorsUseRealSheetsAndFitMinimumWindow() {
-        let scenarios: [(kind: String, identifier: String, action: String, field: String?, expectsCancel: Bool)] = [
-            ("ssh", "mac.editor.server", "mac.editor.server.save", "mac.editor.server.host", true),
-            ("rdp", "mac.editor.rdp", "mac.editor.rdp.save", "mac.editor.rdp.host", true),
-            ("vnc", "mac.editor.vnc", "mac.editor.vnc.save", "mac.editor.vnc.host", true),
-            ("serial", "mac.editor.serial", "mac.editor.serial.save", "mac.editor.serial.device", true),
-            ("identity", "mac.editor.identity", "mac.editor.identity.save", "mac.editor.identity.username", true),
-            ("key", "mac.editor.ssh-key", "mac.editor.ssh-key.save", "mac.editor.ssh-key.file", true),
-            ("snippet", "mac.editor.snippet", "mac.editor.snippet.save", "mac.editor.snippet.command", true),
-            ("route", "mac.editor.route", "mac.editor.route.save", "mac.editor.route.alias", false),
-            ("tunnel", "mac.editor.tunnel", "mac.editor.tunnel.save", nil, true),
+        let scenarios: [(kind: String, identifier: String, title: String, field: String?, expectsCancel: Bool)] = [
+            ("ssh", "mac.editor.server", "添加服务器", "mac.editor.server.host", true),
+            ("rdp", "mac.editor.rdp", "添加 RDP 远程桌面", "mac.editor.rdp.host", true),
+            ("vnc", "mac.editor.vnc", "新建 VNC 主机", "mac.editor.vnc.host", true),
+            ("serial", "mac.editor.serial", "新建串口连接", "mac.editor.serial.device", true),
+            ("identity", "mac.editor.identity", "新建身份", "mac.editor.identity.username", true),
+            ("key", "mac.editor.ssh-key", "导入 SSH 密钥", "mac.editor.ssh-key.file", true),
+            ("snippet", "mac.editor.snippet", "新建代码片段", "mac.editor.snippet.command", true),
+            ("route", "mac.editor.route", "连接路线与代理", "mac.editor.route.alias", false),
+            ("tunnel", "mac.editor.tunnel", "SSH 隧道管理", nil, true),
         ]
 
         for scenario in scenarios {
             let app = launch(page: "connection-editor", extraArguments: ["--fixture-connection-editor", scenario.kind])
             assertFixturePage("connection-editor", in: app)
-            assertSheet(
+            let sheet = assertSheet(
                 scenario.identifier,
-                titleIdentifier: "\(scenario.identifier).title",
-                actionIdentifier: scenario.action,
+                title: scenario.title,
+                actionIdentifier: "\(scenario.identifier).save",
                 in: app
             )
             if let field = scenario.field {
                 XCTAssertTrue(
-                    app.descendants(matching: .any)[field].waitForExistence(timeout: 5),
+                    sheet.descendants(matching: .any)[field].waitForExistence(timeout: 5),
                     "\(scenario.kind) should render a real editable field inside the sheet."
                 )
             }
             if scenario.expectsCancel {
                 XCTAssertTrue(
-                    app.buttons["\(scenario.identifier).cancel"].waitForExistence(timeout: 5),
+                    sheet.buttons["\(scenario.identifier).cancel"].waitForExistence(timeout: 5),
                     "\(scenario.kind) should expose the native cancellation action."
                 )
             } else {
@@ -386,9 +402,9 @@ final class ServerDashMacQAUITests: XCTestCase {
 
     func testEditorAndImportExportRoutesUseRealSheetsAtMinimumSize() {
         let scenarios: [(page: String, arguments: [String], identifier: String, title: String, action: String)] = [
-            ("editor", [], "mac.remote-editor", "mac.remote-editor.title", "mac.remote-editor.done"),
-            ("import-export", [], "mac.import", "mac.import.title", "mac.import.primary"),
-            ("import-export", ["--fixture-transfer-mode", "export"], "mac.export", "mac.export.title", "mac.export.primary"),
+            ("editor", [], "mac.remote-editor", "远程文件编辑器", "mac.remote-editor.done"),
+            ("import-export", [], "mac.import", "选择来源", "mac.import.primary"),
+            ("import-export", ["--fixture-transfer-mode", "export"], "mac.export", "导出会话", "mac.export.primary"),
         ]
 
         for scenario in scenarios {
@@ -396,7 +412,7 @@ final class ServerDashMacQAUITests: XCTestCase {
             assertFixturePage(scenario.page, in: app)
             assertSheet(
                 scenario.identifier,
-                titleIdentifier: scenario.title,
+                title: scenario.title,
                 actionIdentifier: scenario.action,
                 in: app
             )
@@ -405,9 +421,9 @@ final class ServerDashMacQAUITests: XCTestCase {
     }
 
     func testBatchAndRecordingConfigurationUseOfflineNativeSheetsAtMinimumSize() {
-        let scenarios: [(page: String, identifier: String, action: String, field: String)] = [
-            ("batch-execution", "mac.batch-execution", "mac.batch-execution.save", "mac.batch-execution.command"),
-            ("recording-config", "mac.recording-config", "mac.recording-config.save", "mac.recording-config.start"),
+        let scenarios: [(page: String, identifier: String, title: String, field: String)] = [
+            ("batch-execution", "mac.batch-execution", "批量执行命令", "mac.batch-execution.command"),
+            ("recording-config", "mac.recording-config", "导出 GIF 片段", "mac.recording-config.start"),
         ]
 
         for theme in ["light", "dark"] {
@@ -415,17 +431,17 @@ final class ServerDashMacQAUITests: XCTestCase {
                 let app = launch(page: scenario.page, theme: theme)
                 assertFixturePage(scenario.page, in: app)
                 assertWindow(in: app, minimumWidth: 895, minimumHeight: 615)
-                assertSheet(
+                let sheet = assertSheet(
                     scenario.identifier,
-                    titleIdentifier: "\(scenario.identifier).title",
-                    actionIdentifier: scenario.action,
+                    title: scenario.title,
+                    actionIdentifier: "\(scenario.identifier).save",
                     in: app
                 )
                 XCTAssertTrue(
-                    app.descendants(matching: .any)[scenario.field].waitForExistence(timeout: 5),
+                    sheet.descendants(matching: .any)[scenario.field].waitForExistence(timeout: 5),
                     "\(scenario.page) should expose a stable editable field inside its native sheet."
                 )
-                XCTAssertTrue(app.buttons["\(scenario.identifier).cancel"].waitForExistence(timeout: 5))
+                XCTAssertTrue(sheet.buttons["\(scenario.identifier).cancel"].waitForExistence(timeout: 5))
                 app.terminate()
             }
         }
@@ -448,7 +464,7 @@ final class ServerDashMacQAUITests: XCTestCase {
         let ssh = machineChooser.buttons["SSH 服务器"].firstMatch
         XCTAssertTrue(ssh.waitForExistence(timeout: 5))
         ssh.click()
-        assertSheet("mac.editor.server", titleIdentifier: "mac.editor.server.title",
+        assertSheet("mac.editor.server", title: "添加服务器",
                     actionIdentifier: "mac.editor.server.save", in: app)
         XCTAssertTrue(app.sheets.firstMatch.buttons["mac.editor.server.cancel"].firstMatch.waitForExistence(timeout: 5))
     }
@@ -541,7 +557,7 @@ final class ServerDashMacQAUITests: XCTestCase {
         defer { app.terminate() }
         assertSheet(
             "mac.remote-editor",
-            titleIdentifier: "mac.remote-editor.title",
+            title: "远程文件编辑器",
             actionIdentifier: "mac.remote-editor.done",
             in: app
         )
@@ -570,7 +586,7 @@ final class ServerDashMacQAUITests: XCTestCase {
         defer { app.terminate() }
         assertSheet(
             "mac.remote-editor",
-            titleIdentifier: "mac.remote-editor.title",
+            title: "远程文件编辑器",
             actionIdentifier: "mac.remote-editor.done",
             in: app
         )
@@ -586,12 +602,15 @@ final class ServerDashMacQAUITests: XCTestCase {
         let search = app.textFields["mac.remote-editor.search.field"]
         XCTAssertTrue(search.waitForExistence(timeout: 5))
         search.typeText("monitoring")
-        let feedback = app.descendants(matching: .any)["mac.remote-editor.search.result"]
+        XCTAssertEqual(search.value as? String, "monitoring")
+        let feedback = app.sheets.firstMatch.staticTexts["mac.remote-editor.search.result"].firstMatch
         XCTAssertTrue(feedback.waitForExistence(timeout: 5))
-        XCTAssertTrue((feedback.label).contains("处"), "A matching query should show its position or count.")
+        XCTAssertTrue(waitForLabel("1 处", on: feedback, timeout: 5),
+                      "Expected one occurrence. Got \(feedback.label) / \(feedback.value as? String ?? "").")
         search.click()
         search.typeKey("a", modifierFlags: .command)
         search.typeText("missing-qa-token")
+        XCTAssertEqual(search.value as? String, "missing-qa-token")
         XCTAssertTrue(waitForLabel("无匹配", on: feedback, timeout: 5))
     }
 
@@ -611,10 +630,13 @@ final class ServerDashMacQAUITests: XCTestCase {
         let app = launch(page: "error")
         defer { app.terminate() }
         assertFixturePage("error", in: app)
-        let alert = app.alerts.firstMatch
+        // AppKit presents this window-modal SwiftUI alert as an attached sheet.
+        // Its native buttons expose their action titles.
+        let alert = app.sheets.firstMatch
         XCTAssertTrue(alert.waitForExistence(timeout: 10), "The error fixture should present a native alert.")
-        XCTAssertTrue(app.buttons["macqa.error.retry"].waitForExistence(timeout: 5))
-        XCTAssertTrue(app.buttons["macqa.error.cancel"].exists)
+        XCTAssertTrue(alert.staticTexts["无法载入工作台"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(alert.buttons["重试"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(alert.buttons["取消"].firstMatch.exists)
     }
 
     private func launch(
@@ -643,8 +665,8 @@ final class ServerDashMacQAUITests: XCTestCase {
             return
         }
         if page == "settings" {
-            let terminalCategory = app.descendants(matching: .any)
-                .matching(NSPredicate(format: "label == %@", "终端"))
+            let terminalCategory = app.windows.firstMatch.descendants(matching: .any)
+                .matching(named("终端"))
                 .firstMatch
             XCTAssertTrue(terminalCategory.waitForExistence(timeout: 10))
             return
@@ -653,6 +675,33 @@ final class ServerDashMacQAUITests: XCTestCase {
             app.descendants(matching: .any)["macqa.page.\(page)"].waitForExistence(timeout: 10),
             "The isolated QA route \(page) should render its native content."
         )
+    }
+
+    private func named(_ text: String) -> NSPredicate {
+        NSPredicate(format: "label == %@ OR title == %@ OR value == %@", text, text, text)
+    }
+
+    private func settingsContent(containing text: String, in app: XCUIApplication) -> XCUIElement {
+        // The text of a macOS Form row can be a control title, a static
+        // AXValue or an input prompt. Toggles and sliders have numeric values.
+        let fields = [XCUIElement.ElementType.textField.rawValue, XCUIElement.ElementType.searchField.rawValue]
+        let textRoles = fields + [XCUIElement.ElementType.staticText.rawValue]
+        return app.windows.firstMatch.descendants(matching: .any).matching(NSPredicate(
+            format: "label CONTAINS %@ OR title CONTAINS %@ "
+                + "OR (elementType IN %@ AND value CONTAINS %@) "
+                + "OR (elementType IN %@ AND placeholderValue CONTAINS %@)",
+            text, text, textRoles, text, fields, text
+        )).firstMatch
+    }
+
+    private func previewDisclosure(in app: XCUIApplication) -> XCUIElement {
+        // DisclosureGroup may propagate its identifier to its contents. Only
+        // the native disclosure control should receive the two clicks.
+        let roles = [XCUIElement.ElementType.disclosureTriangle.rawValue, XCUIElement.ElementType.button.rawValue]
+        return app.windows.firstMatch.descendants(matching: .any).matching(NSPredicate(
+            format: "elementType IN %@ AND (identifier == %@ OR label == %@ OR title == %@)",
+            roles, "mac.settings.terminal.previewDisclosure", "终端预览", "终端预览"
+        )).element
     }
 
     private func assertWindow(in app: XCUIApplication, minimumWidth: CGFloat, minimumHeight: CGFloat) {
@@ -705,38 +754,40 @@ final class ServerDashMacQAUITests: XCTestCase {
 
     private func waitForLabel(_ value: String, on element: XCUIElement, timeout: TimeInterval) -> Bool {
         let expectation = XCTNSPredicateExpectation(
-            predicate: NSPredicate(format: "label CONTAINS %@ OR value CONTAINS %@", value, value),
+            predicate: NSPredicate(
+                format: "exists == true AND (label CONTAINS %@ OR title CONTAINS %@ OR value CONTAINS %@)",
+                value, value, value
+            ),
             object: element
         )
         return XCTWaiter.wait(for: [expectation], timeout: timeout) == .completed
     }
 
+    @discardableResult
     private func assertSheet(
         _ identifier: String,
-        titleIdentifier: String,
+        title: String,
         actionIdentifier: String,
         in app: XCUIApplication
-    ) {
+    ) -> XCUIElement {
         let sheet = app.sheets.firstMatch
         XCTAssertTrue(sheet.waitForExistence(timeout: 10), "\(identifier) should be presented as a native sheet.")
-        // SwiftUI may fold the root identifier into its hosting AX node.
-        // Verify the title and action within the real native sheet instead.
-        let title: XCUIElement
-        switch identifier {
-        case "mac.remote-editor": title = sheet.staticTexts["远程文件编辑器"].firstMatch
-        case "mac.editor.server": title = sheet.staticTexts["添加服务器"].firstMatch
-        default: title = sheet.descendants(matching: .any)[titleIdentifier].firstMatch
-        }
-        XCTAssertTrue(title.waitForExistence(timeout: 5))
-        XCTAssertTrue(sheet.buttons[actionIdentifier].firstMatch.waitForExistence(timeout: 5))
+        // NavigationStack can promote the principal toolbar text to the native
+        // sheet title and drop the SwiftUI identifier. Check the displayed title.
+        XCTAssertTrue(sheet.staticTexts[title].firstMatch.waitForExistence(timeout: 5),
+                      "\(identifier) must display the sheet title “\(title)”.")
+        XCTAssertTrue(sheet.buttons[actionIdentifier].firstMatch.waitForExistence(timeout: 5),
+                      "\(identifier) must expose its primary action \(actionIdentifier).")
 
         let windowFrame = app.windows.firstMatch.frame
         let sheetFrame = sheet.frame
-        XCTAssertLessThanOrEqual(sheetFrame.width, windowFrame.width + 2, "The sheet must fit within the window width.")
-        XCTAssertLessThanOrEqual(sheetFrame.height, windowFrame.height + 2, "The sheet must fit within the window height.")
-        XCTAssertGreaterThanOrEqual(sheetFrame.minX, windowFrame.minX - 2)
-        XCTAssertGreaterThanOrEqual(sheetFrame.minY, windowFrame.minY - 2)
-        XCTAssertLessThanOrEqual(sheetFrame.maxX, windowFrame.maxX + 2)
-        XCTAssertLessThanOrEqual(sheetFrame.maxY, windowFrame.maxY + 2)
+        let bounds = "\(identifier) sheet \(sheetFrame) must fit inside its window \(windowFrame)."
+        XCTAssertLessThanOrEqual(sheetFrame.width, windowFrame.width + 2, bounds)
+        XCTAssertLessThanOrEqual(sheetFrame.height, windowFrame.height + 2, bounds)
+        XCTAssertGreaterThanOrEqual(sheetFrame.minX, windowFrame.minX - 2, bounds)
+        XCTAssertGreaterThanOrEqual(sheetFrame.minY, windowFrame.minY - 2, bounds)
+        XCTAssertLessThanOrEqual(sheetFrame.maxX, windowFrame.maxX + 2, bounds)
+        XCTAssertLessThanOrEqual(sheetFrame.maxY, windowFrame.maxY + 2, bounds)
+        return sheet
     }
 }
