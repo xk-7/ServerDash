@@ -2,7 +2,7 @@
 
 本项目的重要变更记录在此文件中。
 
-## 1.0.7 - 未发布
+## 1.0.7（Build 12）
 
 ### Security
 
@@ -15,7 +15,7 @@
 
 ### Verification
 
-- 从官方锁定源码在隔离缓存冷构建 arm64＋x86_64 并通过校验；离线缓存回归（含旧版、伪造标签和混合切片拒绝）与 RDP 桥 sanitizer 检查通过。Release 通用主程序构建及严格并发 build-for-testing（含 MacQA、移动端）通过，第一方告警为 0，可执行文件两个架构均只含新依赖版本。未执行真实 Windows 主机或带宿主测试。附件尚未生成或发布。
+- 从官方锁定源码在隔离缓存冷构建 arm64＋x86_64 并通过校验；离线缓存回归（含旧版、伪造标签和混合切片拒绝）与 RDP 桥 sanitizer 检查通过。Release 通用主程序构建及严格并发 build-for-testing（含 MacQA、移动端）通过，第一方告警为 0，可执行文件两个架构均只含新依赖版本。本地未运行带宿主测试，未在真实 Windows 主机上验收。安装包与校验清单见 [GitHub Release v1.0.7](https://github.com/xk-7/ServerDash/releases/tag/v1.0.7)。
 
 ## 1.0.6 - 2026-12-15
 
