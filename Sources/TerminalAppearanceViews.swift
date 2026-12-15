@@ -42,9 +42,10 @@ struct TerminalAppearanceSettingsView: View {
                     previewContents
                         .padding(.top, AppleDesign.Spacing.sm)
                 } label: {
+                    // A DisclosureGroup identifier also overrides its picker and preview.
                     Label("终端预览", systemImage: "eye")
+                        .accessibilityIdentifier("mac.settings.terminal.previewDisclosure")
                 }
-                .accessibilityIdentifier("mac.settings.terminal.previewDisclosure")
             }
             HStack {
                 Text("全局设置只应用于之后新建的终端。")

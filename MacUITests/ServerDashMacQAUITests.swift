@@ -192,7 +192,7 @@ final class ServerDashMacQAUITests: XCTestCase {
                 if width == 900 {
                     XCTAssertTrue(previewDisclosure(in: terminal).waitForExistence(timeout: 5))
                 } else {
-                    XCTAssertTrue(terminal.descendants(matching: .any)["mac.settings.terminal.preview"].waitForExistence(timeout: 5))
+                    XCTAssertTrue(terminal.groups["mac.settings.terminal.preview"].waitForExistence(timeout: 5))
                 }
                 terminal.terminate()
 
@@ -211,16 +211,21 @@ final class ServerDashMacQAUITests: XCTestCase {
         let app = launch(page: "settings", extraArguments: ["--fixture-settings-page", "terminal"])
         defer { app.terminate() }
         let disclosure = previewDisclosure(in: app)
-        let preview = app.descendants(matching: .any)["mac.settings.terminal.preview"]
+        let preview = app.groups["mac.settings.terminal.preview"]
         XCTAssertTrue(disclosure.waitForExistence(timeout: 10))
         XCTAssertTrue(preview.waitForExistence(timeout: 5), "The preview must start expanded.")
+        let form = app.windows.firstMatch.scrollViews.containing(.group, identifier: "mac.settings.terminal.editor").element
+        XCTAssertTrue(form.waitForExistence(timeout: 5))
+        revealTerminalSetting(disclosure, in: form)
         disclosure.click()
         XCTAssertTrue(waitForNonExistence(preview))
+        revealTerminalSetting(disclosure, in: form)
         disclosure.click()
         XCTAssertTrue(preview.waitForExistence(timeout: 5))
 
         let path = app.textFields["mac.settings.terminal.shellPath"]
         XCTAssertTrue(path.waitForExistence(timeout: 5))
+        revealTerminalSetting(path, in: form)
         let originalPath = path.value as? String
         path.click()
         path.typeKey("a", modifierFlags: .command)
@@ -232,6 +237,7 @@ final class ServerDashMacQAUITests: XCTestCase {
         XCTAssertFalse(save.isEnabled)
         let cancel = app.buttons["mac.settings.terminal.shellCancel"]
         XCTAssertTrue(cancel.isEnabled)
+        revealTerminalSetting(cancel, in: form)
         cancel.click()
         XCTAssertFalse((path.value as? String ?? "").contains("relative/shell"), "Cancel must restore the effective Shell path.")
         XCTAssertEqual(path.value as? String, originalPath)
@@ -714,13 +720,20 @@ final class ServerDashMacQAUITests: XCTestCase {
     }
 
     private func previewDisclosure(in app: XCUIApplication) -> XCUIElement {
-        // DisclosureGroup may propagate its identifier to its contents. Only
-        // the native disclosure control should receive the two clicks.
-        let roles = [XCUIElement.ElementType.disclosureTriangle.rawValue, XCUIElement.ElementType.button.rawValue]
-        return app.windows.firstMatch.descendants(matching: .any).matching(NSPredicate(
-            format: "elementType IN %@ AND (identifier == %@ OR label == %@ OR title == %@)",
-            roles, "mac.settings.terminal.previewDisclosure", "终端预览", "终端预览"
+        app.windows.firstMatch.disclosureTriangles.matching(NSPredicate(
+            format: "identifier == %@ OR label == %@", "mac.settings.terminal.previewDisclosure", "终端预览"
         )).element
+    }
+
+    private func revealTerminalSetting(_ control: XCUIElement, in form: XCUIElement) {
+        // The grouped Form exposes offscreen rows in AX, even at minimum width.
+        let viewport = form.frame
+        let frame = control.frame
+        if !viewport.contains(frame) {
+            form.scroll(byDeltaX: 0, deltaY: viewport.midY - frame.midY)
+        }
+        XCTAssertTrue(waitForHittable(control, timeout: 5))
+        XCTAssertTrue(form.frame.contains(control.frame))
     }
 
     private func assertWindow(in app: XCUIApplication, minimumWidth: CGFloat, minimumHeight: CGFloat) {
