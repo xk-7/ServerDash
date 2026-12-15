@@ -648,15 +648,139 @@ run_offline_builder() {
         RDP_OUTPUT_DIR="$REUSE_BUILD" /bin/bash "$BUILDER" >/dev/null 2>&1
 }
 run_offline_builder && fail "offline builder unexpectedly succeeded"
-for stale_path in install-arm64 install-x86_64 openssl-arm64 freerdp-x86_64 \
-    libServerDashRDP-arm64.a universal/libServerDashRDP.a; do
+for stale_path in install-arm64 install-x86_64 openssl-arm64 freerdp-x86_64; do
     assert_missing "$REUSE_BUILD/$stale_path" "builder kept objects from another recipe"
 done
+# Merged archives are always rewritten by libtool/lipo, so they are not pre-deleted.
+assert_exists "$REUSE_BUILD/libServerDashRDP-arm64.a" "builder pre-deleted a merged archive"
 grep -Fq "dependencies=$(shasum -a 256 "$ROOT/Vendor/RDP/dependencies.sha256" | awk '{ print $1 }')" \
     "$REUSE_BUILD/.serverdash-rdp-recipe" || fail "builder did not record the current recipe"
 mkdir -p "$REUSE_BUILD/install-arm64/lib"
 printf 'current\n' > "$REUSE_BUILD/install-arm64/lib/libssl.a"
 run_offline_builder && fail "offline builder unexpectedly succeeded"
 assert_exists "$REUSE_BUILD/install-arm64/lib/libssl.a" "builder discarded objects from the current recipe"
+
+# Managed builder paths that are links or have an unexpected type are refused
+# before any cleanup, stamp write or output write, and every file inside and
+# outside the private fixture keeps its content. All fixtures live in TEST_ROOT.
+SAFETY_ROOT="$TEST_ROOT/builder-safety"
+SAFETY_OUTSIDE="$SAFETY_ROOT/outside"
+SAFETY_DOWNLOADS="$SAFETY_ROOT/downloads"
+
+new_safety_root() {
+    local root="$SAFETY_ROOT/$1"
+    rm -rf "$root" "$SAFETY_OUTSIDE"
+    mkdir -p "$root/install-arm64/lib" "$root/universal" "$SAFETY_OUTSIDE/lib" "$SAFETY_OUTSIDE/universal"
+    printf 'com.serverdash.app.native-rdp-builder-v1\n' > "$root/.serverdash-rdp-builder-v1"
+    printf 'dependencies=stale\n' > "$root/.serverdash-rdp-recipe"
+    printf 'stale arm64 openssl\n' > "$root/install-arm64/lib/libssl.a"
+    printf 'outside library\n' > "$SAFETY_OUTSIDE/universal/libServerDashRDP.a"
+    printf 'outside openssl\n' > "$SAFETY_OUTSIDE/lib/libssl.a"
+    printf 'outside stamp\n' > "$SAFETY_OUTSIDE/stamp"
+    printf '%s\n' "$root"
+}
+
+snapshot_tree() {
+    (cd "$1" && find . \( -type f -o -type l -o -type d \) -print | LC_ALL=C sort | while IFS= read -r entry; do
+        if [[ -L "$entry" ]]; then
+            printf '%s -> %s\n' "$entry" "$(readlink "$entry")"
+        elif [[ -f "$entry" ]]; then
+            printf '%s %s\n' "$entry" "$(shasum -a 256 "$entry" | awk '{ print $1 }')"
+        else
+            printf '%s/\n' "$entry"
+        fi
+    done)
+}
+
+run_safety_builder() {
+    local root="$1"
+    local output="${2:-$1}"
+    env PATH="$FAKE_CURL_DIRECTORY:$PATH" RDP_BUILD_ROOT="$root" RDP_DOWNLOAD_CACHE="$SAFETY_DOWNLOADS" \
+        RDP_OUTPUT_DIR="$output" /bin/bash "$BUILDER" >"$SAFETY_ROOT/builder.log" 2>&1
+}
+
+expect_safety_refusal() {
+    local label="$1"
+    local root="$2"
+    local output="${3:-$2}"
+    local before_root
+    local before_output
+    local before_outside
+
+    before_root="$(snapshot_tree "$root")"
+    before_output="$(snapshot_tree "$output")"
+    before_outside="$(snapshot_tree "$SAFETY_OUTSIDE")"
+    run_safety_builder "$root" "$output" && fail "builder accepted $label"
+    grep -Fq 'managed path must' "$SAFETY_ROOT/builder.log" || fail "builder did not report $label: $(cat "$SAFETY_ROOT/builder.log")"
+    assert_equal "$before_root" "$(snapshot_tree "$root")" "builder changed its root after refusing $label"
+    assert_equal "$before_output" "$(snapshot_tree "$output")" "builder changed its output after refusing $label"
+    assert_equal "$before_outside" "$(snapshot_tree "$SAFETY_OUTSIDE")" "builder changed data outside its root for $label"
+}
+
+mkdir -p "$SAFETY_ROOT"
+root="$(new_safety_root universal-link)"
+rm -rf "$root/universal"; ln -s "$SAFETY_OUTSIDE/universal" "$root/universal"
+expect_safety_refusal "a linked universal directory" "$root"
+
+root="$(new_safety_root install-link)"
+rm -rf "$root/install-arm64"; ln -s "$SAFETY_OUTSIDE" "$root/install-arm64"
+expect_safety_refusal "a linked install prefix" "$root"
+
+root="$(new_safety_root build-tree-link)"
+ln -s "$SAFETY_OUTSIDE" "$root/freerdp-x86_64"
+expect_safety_refusal "a linked FreeRDP build tree" "$root"
+
+root="$(new_safety_root stamp-link)"
+rm -f "$root/.serverdash-rdp-recipe"; ln -s "$SAFETY_OUTSIDE/stamp" "$root/.serverdash-rdp-recipe"
+expect_safety_refusal "a linked recipe stamp" "$root"
+
+root="$(new_safety_root stamp-directory)"
+rm -f "$root/.serverdash-rdp-recipe"; mkdir "$root/.serverdash-rdp-recipe"
+expect_safety_refusal "a recipe stamp directory" "$root"
+
+root="$(new_safety_root archive-directory)"
+mkdir "$root/libServerDashRDP-arm64.a"
+expect_safety_refusal "a merged archive directory" "$root"
+
+root="$(new_safety_root openssl-file)"
+printf 'not a directory\n' > "$root/openssl-x86_64"
+expect_safety_refusal "an OpenSSL build tree file" "$root"
+
+root="$(new_safety_root merged-archive-link)"
+ln -s "$SAFETY_OUTSIDE/universal/libServerDashRDP.a" "$root/universal/libServerDashRDP.a"
+expect_safety_refusal "a linked universal archive" "$root"
+
+root="$(new_safety_root separate-output)"
+output="$SAFETY_ROOT/separate-output-dir"
+rm -rf "$output"; mkdir -p "$output/universal"
+printf 'com.serverdash.app.native-rdp-builder-v1\n' > "$output/.serverdash-rdp-builder-v1"
+ln -s "$SAFETY_OUTSIDE" "$output/universal/Headers"
+expect_safety_refusal "linked output headers" "$root" "$output"
+rm -f "$output/universal/Headers"; ln -s "$SAFETY_OUTSIDE" "$output/ServerDashRDP.xcframework"
+expect_safety_refusal "a linked output XCFramework" "$root" "$output"
+
+# A recipe stamp that shares an inode with an outside file is replaced by
+# rename: the outside file keeps its bytes, the stamp gets the full new recipe,
+# and no staging file remains.
+root="$(new_safety_root stamp-hardlink)"
+rm -f "$root/.serverdash-rdp-recipe"; ln "$SAFETY_OUTSIDE/stamp" "$root/.serverdash-rdp-recipe"
+run_safety_builder "$root" && fail "offline builder unexpectedly succeeded"
+assert_equal "outside stamp" "$(cat "$SAFETY_OUTSIDE/stamp")" "recipe update wrote through a hard link"
+grep -Fq "dependencies=$(shasum -a 256 "$ROOT/Vendor/RDP/dependencies.sha256" | awk '{ print $1 }')" \
+    "$root/.serverdash-rdp-recipe" || fail "hard-linked recipe stamp was not replaced"
+assert_equal "3" "$(wc -l < "$root/.serverdash-rdp-recipe" | tr -d '[:space:]')" "recipe stamp is incomplete"
+if find "$root" -maxdepth 1 -name '.serverdash-rdp-recipe.*' -print | grep -q .; then
+    fail "recipe staging file was left behind"
+fi
+assert_missing "$root/install-arm64" "recipe change kept a stale install prefix"
+assert_equal "outside openssl" "$(cat "$SAFETY_OUTSIDE/lib/libssl.a")" "recipe cleanup changed outside data"
+
+# Normal reuse in the same fixture family is unaffected: an exact recipe keeps
+# valid per-architecture objects.
+mkdir -p "$root/install-arm64/lib"
+printf 'current\n' > "$root/install-arm64/lib/libssl.a"
+run_safety_builder "$root" && fail "offline builder unexpectedly succeeded"
+assert_equal "current" "$(cat "$root/install-arm64/lib/libssl.a")" "exact recipe discarded valid objects"
+rm -rf "$SAFETY_ROOT"
 
 printf 'RDP cache tests passed.\n'

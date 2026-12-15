@@ -104,25 +104,62 @@ RDP_BUILD="$(claim_owned_directory "$RDP_BUILD" "RDP_BUILD_ROOT")"
 RDP_DOWNLOADS="$(claim_owned_directory "$RDP_DOWNLOADS" "RDP_DOWNLOAD_CACHE" "verified-downloads")"
 RDP_OUTPUT="$(claim_owned_directory "$RDP_OUTPUT" "RDP_OUTPUT_DIR")"
 
-# A reused build root may hold OpenSSL/FreeRDP objects from another pinned
-# release or build recipe. Per-architecture build trees, install prefixes and
-# merged archives are only reused when they were produced by this exact
-# manifest and builder; otherwise they are discarded before any download.
+# Every managed entry below a claimed root must be either absent or a real
+# file/directory of the expected type. Links and unexpected types are refused
+# before anything is removed, created or overwritten, so cleanup and output
+# writes never follow a path outside these roots.
+require_managed_entry() {
+    local path="$1"
+    local kind="$2"
+
+    if [[ -L "$path" ]]; then
+        fail "managed path must not be a symbolic link: $path"
+    fi
+    [[ -e "$path" ]] || return 0
+    case "$kind" in
+        directory) [[ -d "$path" ]] || fail "managed path must be a directory: $path" ;;
+        file) [[ -f "$path" ]] || fail "managed path must be a regular file: $path" ;;
+        *) fail "unknown managed path kind: $kind" ;;
+    esac
+}
+
 RDP_RECIPE_FILE="$RDP_BUILD/.serverdash-rdp-recipe"
+for RDP_MANAGED_DIRECTORY in sources tools universal; do
+    require_managed_entry "$RDP_BUILD/$RDP_MANAGED_DIRECTORY" directory
+done
+for RDP_MANAGED_ARCH in arm64 x86_64; do
+    require_managed_entry "$RDP_BUILD/install-$RDP_MANAGED_ARCH" directory
+    require_managed_entry "$RDP_BUILD/openssl-$RDP_MANAGED_ARCH" directory
+    require_managed_entry "$RDP_BUILD/freerdp-$RDP_MANAGED_ARCH" directory
+    require_managed_entry "$RDP_BUILD/libServerDashRDP-$RDP_MANAGED_ARCH.a" file
+done
+require_managed_entry "$RDP_BUILD/universal/libServerDashRDP.a" file
+require_managed_entry "$RDP_RECIPE_FILE" file
+require_managed_entry "$RDP_OUTPUT/universal" directory
+require_managed_entry "$RDP_OUTPUT/universal/Headers" directory
+require_managed_entry "$RDP_OUTPUT/universal/libServerDashRDP.a" file
+require_managed_entry "$RDP_OUTPUT/ServerDashRDP.xcframework" directory
+
+# A reused build root may hold OpenSSL/FreeRDP objects from another pinned
+# release or build recipe. Per-architecture build trees and install prefixes
+# are only reused when they were produced by this exact manifest and builder;
+# otherwise they are discarded before any download. Merged archives are always
+# rewritten by libtool/lipo and need no pre-deletion. The stamp is replaced by
+# an atomic rename of a complete private file, never written in place.
 RDP_RECIPE="$(printf '%s\n' \
     "dependencies=$(shasum -a 256 "$RDP_DEPENDENCIES" | awk '{ print $1 }')" \
     "builder=$(shasum -a 256 "$0" | awk '{ print $1 }')" \
     "deployment=$RDP_DEPLOYMENT_TARGET")"
-if [[ -L "$RDP_RECIPE_FILE" || ( -e "$RDP_RECIPE_FILE" && ! -f "$RDP_RECIPE_FILE" ) ]]; then
-    fail "build recipe stamp is invalid: $RDP_RECIPE_FILE"
-fi
 if [[ ! -f "$RDP_RECIPE_FILE" || "$(cat "$RDP_RECIPE_FILE")" != "$RDP_RECIPE" ]]; then
     for RDP_STALE_ARCH in arm64 x86_64; do
         rm -rf "$RDP_BUILD/install-$RDP_STALE_ARCH" "$RDP_BUILD/openssl-$RDP_STALE_ARCH" \
-            "$RDP_BUILD/freerdp-$RDP_STALE_ARCH" "$RDP_BUILD/libServerDashRDP-$RDP_STALE_ARCH.a"
+            "$RDP_BUILD/freerdp-$RDP_STALE_ARCH"
     done
-    rm -f "$RDP_BUILD/universal/libServerDashRDP.a"
-    printf '%s\n' "$RDP_RECIPE" > "$RDP_RECIPE_FILE"
+    RDP_RECIPE_STAGING="$(mktemp "$RDP_BUILD/.serverdash-rdp-recipe.XXXXXX")"
+    RDP_DOWNLOAD_TEMPORARIES+=("$RDP_RECIPE_STAGING")
+    printf '%s\n' "$RDP_RECIPE" > "$RDP_RECIPE_STAGING"
+    require_managed_entry "$RDP_RECIPE_FILE" file
+    mv -f "$RDP_RECIPE_STAGING" "$RDP_RECIPE_FILE"
 fi
 
 mkdir -p "$RDP_BUILD/sources" "$RDP_BUILD/tools" \
