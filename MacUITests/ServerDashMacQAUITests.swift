@@ -1,3 +1,4 @@
+import CoreGraphics
 import XCTest
 
 @MainActor
@@ -654,9 +655,27 @@ final class ServerDashMacQAUITests: XCTestCase {
             "--fixture-hosts", "8",
             "--fixture-theme", theme,
         ] + extraArguments
+        let wide = width == 1920 && height == 1080
+        if wide { app.launchArguments.append("--fixture-wide-presentation") }
         app.launch()
         XCTAssertTrue(app.windows.firstMatch.waitForExistence(timeout: 15), "The QA application should open a real macOS window.")
+        if wide { assertVisibleWideWindow(in: app) }
         return app
+    }
+
+    private func assertVisibleWideWindow(in app: XCUIApplication) {
+        let window = app.windows.firstMatch
+        // AX and Quartz both use a top-left origin. Verify the actual window
+        // against the display independently of the app's AppKit placement.
+        let display = CGDisplayBounds(CGMainDisplayID())
+        let fits = NSPredicate { object, _ in
+            guard let window = object as? XCUIElement, window.exists else { return false }
+            let frame = window.frame
+            return frame.size == CGSize(width: 1920, height: 1080) && display.contains(frame)
+        }
+        let layout = XCTNSPredicateExpectation(predicate: fits, object: window)
+        XCTAssertEqual(XCTWaiter.wait(for: [layout], timeout: 10), .completed,
+                       "Expected a visible 1920×1080 window. Window \(window.frame), display \(display).")
     }
 
     private func assertFixturePage(_ page: String, in app: XCUIApplication) {
