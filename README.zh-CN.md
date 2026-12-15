@@ -194,7 +194,7 @@ ServerDash 是一款面向 Linux VPS 的原生 macOS、iPhone 与 iPad 监控、
 
 ## 开发与验证状态
 
-1.0.7（Build 12）是 1.0.6 针对 macOS RDP 组件的安全维护更新：内嵌 FreeRDP/WinPR 由 3.31.0 升级至 3.34.2，OpenSSL 由 3.5.8 升级至 3.5.10（3.5 LTS），纳入 1.0.6 构建之后上游公开的修复。3.31.0 之后上游新增的选项保持关闭，启用的 RDP 构建选项与通道和 1.0.6 相同，其他功能不变。RDP 仍为开发中，尚未在真实 Windows 主机上测试。详见 [1.0.7 发布通知](Docs/RELEASE_NOTES_1.0.7.md)和 [RDP 验收记录](Docs/RDP_QA.md)；安装包与校验清单见 [v1.0.7 发布页](https://github.com/xk-7/ServerDash/releases/tag/v1.0.7)。
+1.0.7（Build 12）是 1.0.6 针对 macOS RDP 组件的安全维护更新：内嵌 FreeRDP/WinPR 由 3.31.0 升级至 3.34.2，OpenSSL 由 3.5.8 升级至 3.5.10（3.5 LTS），纳入上游已发布的安全修复。3.31.0 之后上游新增的选项保持关闭，启用的 RDP 构建选项与通道和 1.0.6 相同，其他功能不变。RDP 仍为开发中，尚未在真实 Windows 主机上测试。详见 [1.0.7 发布通知](Docs/RELEASE_NOTES_1.0.7.md)和 [RDP 验收记录](Docs/RDP_QA.md)；安装包与校验清单见 [v1.0.7 发布页](https://github.com/xk-7/ServerDash/releases/tag/v1.0.7)。
 
 1.0.6（Build 11）是 1.0.5 的稳定性更新：删除主机时数据库删除保存成功前不会删除任何凭据，确认后发生变化的目标会被拒绝；编辑器拒绝过期表单；SFTP 逐项核验传输结果，下载不会覆盖传输期间新出现的文件，经确认的部分失败只重试未完成项目。详见 [1.0.6 发布通知](Docs/RELEASE_NOTES_1.0.6.md)。
 
