@@ -12,6 +12,14 @@ RDP_BUILD_JOBS="${RDP_BUILD_JOBS:-4}"
 RDP_DOWNLOAD_TEMPORARIES=()
 RDP_BUILDER_MARKER_NAME=".serverdash-rdp-builder-v1"
 RDP_BUILDER_MARKER_VALUE="com.serverdash.app.native-rdp-builder-v1"
+# Pinned upstream releases. Archive names must match Vendor/RDP/dependencies.sha256;
+# ensure-rdp-dependencies.sh cross-checks these values against the built payload.
+RDP_FREERDP_VERSION="3.34.2"
+RDP_OPENSSL_VERSION="3.5.10"
+RDP_CMAKE_VERSION="3.31.12"
+RDP_FREERDP_NAME="freerdp-$RDP_FREERDP_VERSION"
+RDP_OPENSSL_NAME="openssl-$RDP_OPENSSL_VERSION"
+RDP_CMAKE_NAME="cmake-$RDP_CMAKE_VERSION-macos-universal"
 
 fail() {
     printf 'RDP dependency build failed: %s\n' "$*" >&2
@@ -96,6 +104,64 @@ RDP_BUILD="$(claim_owned_directory "$RDP_BUILD" "RDP_BUILD_ROOT")"
 RDP_DOWNLOADS="$(claim_owned_directory "$RDP_DOWNLOADS" "RDP_DOWNLOAD_CACHE" "verified-downloads")"
 RDP_OUTPUT="$(claim_owned_directory "$RDP_OUTPUT" "RDP_OUTPUT_DIR")"
 
+# Every managed entry below a claimed root must be either absent or a real
+# file/directory of the expected type. Links and unexpected types are refused
+# before anything is removed, created or overwritten, so cleanup and output
+# writes never follow a path outside these roots.
+require_managed_entry() {
+    local path="$1"
+    local kind="$2"
+
+    if [[ -L "$path" ]]; then
+        fail "managed path must not be a symbolic link: $path"
+    fi
+    [[ -e "$path" ]] || return 0
+    case "$kind" in
+        directory) [[ -d "$path" ]] || fail "managed path must be a directory: $path" ;;
+        file) [[ -f "$path" ]] || fail "managed path must be a regular file: $path" ;;
+        *) fail "unknown managed path kind: $kind" ;;
+    esac
+}
+
+RDP_RECIPE_FILE="$RDP_BUILD/.serverdash-rdp-recipe"
+for RDP_MANAGED_DIRECTORY in sources tools universal; do
+    require_managed_entry "$RDP_BUILD/$RDP_MANAGED_DIRECTORY" directory
+done
+for RDP_MANAGED_ARCH in arm64 x86_64; do
+    require_managed_entry "$RDP_BUILD/install-$RDP_MANAGED_ARCH" directory
+    require_managed_entry "$RDP_BUILD/openssl-$RDP_MANAGED_ARCH" directory
+    require_managed_entry "$RDP_BUILD/freerdp-$RDP_MANAGED_ARCH" directory
+    require_managed_entry "$RDP_BUILD/libServerDashRDP-$RDP_MANAGED_ARCH.a" file
+done
+require_managed_entry "$RDP_BUILD/universal/libServerDashRDP.a" file
+require_managed_entry "$RDP_RECIPE_FILE" file
+require_managed_entry "$RDP_OUTPUT/universal" directory
+require_managed_entry "$RDP_OUTPUT/universal/Headers" directory
+require_managed_entry "$RDP_OUTPUT/universal/libServerDashRDP.a" file
+require_managed_entry "$RDP_OUTPUT/ServerDashRDP.xcframework" directory
+
+# A reused build root may hold OpenSSL/FreeRDP objects from another pinned
+# release or build recipe. Per-architecture build trees and install prefixes
+# are only reused when they were produced by this exact manifest and builder;
+# otherwise they are discarded before any download. Merged archives are always
+# rewritten by libtool/lipo and need no pre-deletion. The stamp is replaced by
+# an atomic rename of a complete private file, never written in place.
+RDP_RECIPE="$(printf '%s\n' \
+    "dependencies=$(shasum -a 256 "$RDP_DEPENDENCIES" | awk '{ print $1 }')" \
+    "builder=$(shasum -a 256 "$0" | awk '{ print $1 }')" \
+    "deployment=$RDP_DEPLOYMENT_TARGET")"
+if [[ ! -f "$RDP_RECIPE_FILE" || "$(cat "$RDP_RECIPE_FILE")" != "$RDP_RECIPE" ]]; then
+    for RDP_STALE_ARCH in arm64 x86_64; do
+        rm -rf "$RDP_BUILD/install-$RDP_STALE_ARCH" "$RDP_BUILD/openssl-$RDP_STALE_ARCH" \
+            "$RDP_BUILD/freerdp-$RDP_STALE_ARCH"
+    done
+    RDP_RECIPE_STAGING="$(mktemp "$RDP_BUILD/.serverdash-rdp-recipe.XXXXXX")"
+    RDP_DOWNLOAD_TEMPORARIES+=("$RDP_RECIPE_STAGING")
+    printf '%s\n' "$RDP_RECIPE" > "$RDP_RECIPE_STAGING"
+    require_managed_entry "$RDP_RECIPE_FILE" file
+    mv -f "$RDP_RECIPE_STAGING" "$RDP_RECIPE_FILE"
+fi
+
 mkdir -p "$RDP_BUILD/sources" "$RDP_BUILD/tools" \
     "$RDP_BUILD/universal" "$RDP_OUTPUT/universal"
 
@@ -143,21 +209,21 @@ download() {
     mv -f "$temporary" "$destination"
 }
 
-download freerdp-3.31.0.tar.gz "${RDP_FREERDP_URL:-https://pub.freerdp.com/releases/freerdp-3.31.0.tar.gz}"
-download openssl-3.5.8.tar.gz "${RDP_OPENSSL_URL:-https://github.com/openssl/openssl/releases/download/openssl-3.5.8/openssl-3.5.8.tar.gz}"
-download cmake-3.31.12-macos-universal.tar.gz "${RDP_CMAKE_URL:-https://github.com/Kitware/CMake/releases/download/v3.31.12/cmake-3.31.12-macos-universal.tar.gz}"
+download "$RDP_FREERDP_NAME.tar.gz" "${RDP_FREERDP_URL:-https://pub.freerdp.com/releases/$RDP_FREERDP_NAME.tar.gz}"
+download "$RDP_OPENSSL_NAME.tar.gz" "${RDP_OPENSSL_URL:-https://github.com/openssl/openssl/releases/download/$RDP_OPENSSL_NAME/$RDP_OPENSSL_NAME.tar.gz}"
+download "$RDP_CMAKE_NAME.tar.gz" "${RDP_CMAKE_URL:-https://github.com/Kitware/CMake/releases/download/v$RDP_CMAKE_VERSION/$RDP_CMAKE_NAME.tar.gz}"
 (cd "$RDP_DOWNLOADS" && shasum -a 256 -c "$RDP_DEPENDENCIES")
 
-for RDP_NAME in freerdp-3.31.0 openssl-3.5.8; do
+for RDP_NAME in "$RDP_FREERDP_NAME" "$RDP_OPENSSL_NAME"; do
     if [[ ! -d "$RDP_BUILD/sources/$RDP_NAME" ]]; then
         tar -xzf "$RDP_DOWNLOADS/$RDP_NAME.tar.gz" -C "$RDP_BUILD/sources"
     fi
 done
-if [[ ! -d "$RDP_BUILD/tools/cmake-3.31.12-macos-universal" ]]; then
-    tar -xzf "$RDP_DOWNLOADS/cmake-3.31.12-macos-universal.tar.gz" -C "$RDP_BUILD/tools"
+if [[ ! -d "$RDP_BUILD/tools/$RDP_CMAKE_NAME" ]]; then
+    tar -xzf "$RDP_DOWNLOADS/$RDP_CMAKE_NAME.tar.gz" -C "$RDP_BUILD/tools"
 fi
 
-RDP_CMAKE="$RDP_BUILD/tools/cmake-3.31.12-macos-universal/CMake.app/Contents/bin/cmake"
+RDP_CMAKE="$RDP_BUILD/tools/$RDP_CMAKE_NAME/CMake.app/Contents/bin/cmake"
 RDP_SDK="$(xcrun --sdk macosx --show-sdk-path)"
 RDP_ARCHIVES=()
 RDP_HEADER_ARCH=""
@@ -178,13 +244,13 @@ for RDP_ARCH in $RDP_ARCHITECTURES; do
     mkdir -p "$RDP_BUILD/openssl-$RDP_ARCH"
     if [[ ! -f "$RDP_PREFIX/lib/libssl.a" ]]; then
         (cd "$RDP_BUILD/openssl-$RDP_ARCH"
-         "$RDP_BUILD/sources/openssl-3.5.8/Configure" "darwin64-$RDP_ARCH-cc" \
+         "$RDP_BUILD/sources/$RDP_OPENSSL_NAME/Configure" "darwin64-$RDP_ARCH-cc" \
              no-shared no-tests no-module --libdir=lib --prefix=/ --openssldir=/etc/ssl \
              -mmacosx-version-min="$RDP_DEPLOYMENT_TARGET" -isysroot "$RDP_SDK"
          make -j"$RDP_BUILD_JOBS" build_libs
          make DESTDIR="$RDP_PREFIX" install_dev)
     fi
-    "$RDP_CMAKE" -S "$RDP_BUILD/sources/freerdp-3.31.0" -B "$RDP_BUILD/freerdp-$RDP_ARCH" \
+    "$RDP_CMAKE" -S "$RDP_BUILD/sources/$RDP_FREERDP_NAME" -B "$RDP_BUILD/freerdp-$RDP_ARCH" \
         -DCMAKE_BUILD_TYPE=Release -DCMAKE_INTERPROCEDURAL_OPTIMIZATION=OFF -DCMAKE_OSX_ARCHITECTURES="$RDP_ARCH" \
         -DCMAKE_OSX_DEPLOYMENT_TARGET="$RDP_DEPLOYMENT_TARGET" -DCMAKE_OSX_SYSROOT="$RDP_SDK" \
         -DCMAKE_INSTALL_PREFIX=/ -DCMAKE_INSTALL_LIBDIR=lib -DCMAKE_INSTALL_INCLUDEDIR=include \
@@ -200,7 +266,8 @@ for RDP_ARCH in $RDP_ARCHITECTURES; do
         -DCHANNEL_AUDIN=OFF -DCHANNEL_VIDEO=OFF -DCHANNEL_TSMF=OFF \
         -DBUILD_TESTING=OFF -DWITH_DEBUG_ALL=OFF -DWITH_VERBOSE_WINPR_ASSERT=ON \
         -DWITH_ABSOLUTE_PLUGIN_LOAD_PATHS=OFF \
-        -DWITH_CCACHE=OFF -DWITH_CLANG_FORMAT=OFF -DWITH_TLS_DATA_LIMIT=ON
+        -DWITH_CCACHE=OFF -DWITH_CLANG_FORMAT=OFF -DWITH_TLS_DATA_LIMIT=ON \
+        -DWITH_APPLE_VIDEOTOOLBOX=OFF -DWITH_CLIPRDR_FILE_APPLE=OFF -DWITH_RDPEUDP=OFF
     "$RDP_CMAKE" --build "$RDP_BUILD/freerdp-$RDP_ARCH" --parallel "$RDP_BUILD_JOBS"
     DESTDIR="$RDP_PREFIX" "$RDP_CMAKE" --install "$RDP_BUILD/freerdp-$RDP_ARCH"
     # FreeRDP 3 installs some archives below usr/lib and some channel archives

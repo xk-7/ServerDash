@@ -2,7 +2,22 @@
 
 本项目的重要变更记录在此文件中。
 
-## 1.0.6 - 未发布
+## 1.0.7（Build 12）
+
+### Security
+
+- macOS 内嵌 RDP 依赖由 FreeRDP/WinPR 3.31.0、OpenSSL 3.5.8 升级至 FreeRDP/WinPR 3.34.2、OpenSSL 3.5.10（继续 3.5 LTS），覆盖上游公告 GHSA-2hm9-2h5q-x525（3.33.0 修复）、GHSA-v57c-65hw-v6vr（3.34.0 修复）等此前已公开的 FreeRDP 问题，以及 OpenSSL 3.5 漏洞列表中 3.5.10 之前的修复。源码哈希经官方发布附件、上游校验文件及官网下载列表核对；构建继续保持 NLA/TLS 1.2+、静态双架构和原有通道范围。3.31.0 没有、3.34.2 新增的三个选项均显式关闭：`WITH_APPLE_VIDEOTOOLBOX`（VideoToolbox H.264）与 `WITH_CLIPRDR_FILE_APPLE`（剪贴板文件）在 macOS 默认开启，`WITH_RDPEUDP`（实验性 UDP 多传输）默认即关闭。2026-12-15 发布的 v1.0.6 安装包仍内嵌 FreeRDP/WinPR 3.31.0、OpenSSL 3.5.8；1.0.7 是首个包含本升级的版本。
+
+### Changed
+
+- 将 macOS 与移动端版本元数据提升至 1.0.7（Build 12），发布脚本默认版本同步为 1.0.7。除 macOS 内嵌 RDP 依赖外，应用功能与 1.0.6 相同。
+- RDP 依赖缓存除哈希与架构外，还核对头文件、构建清单及 arm64／x86_64 每个静态库切片中的 FreeRDP/WinPR 与 OpenSSL 版本；仅改标签、旧切片或混入旧 OpenSSL 的缓存会被拒绝并重新构建。底层构建脚本在依赖清单或构建配方变化时丢弃复用目录中的旧库。
+
+### Verification
+
+- 从官方锁定源码在隔离缓存冷构建 arm64＋x86_64 并通过校验；离线缓存回归（含旧版、伪造标签和混合切片拒绝）与 RDP 桥 sanitizer 检查通过。Release 通用主程序构建及严格并发 build-for-testing（含 MacQA、移动端）通过，第一方告警为 0，可执行文件两个架构均只含新依赖版本。本地未运行带宿主测试，未在真实 Windows 主机上验收。安装包与校验清单见 [GitHub Release v1.0.7](https://github.com/xk-7/ServerDash/releases/tag/v1.0.7)。
+
+## 1.0.6 - 2026-12-15
 
 ### Fixed
 
@@ -19,7 +34,7 @@
 
 ### Verification
 
-- 严格并发 build-for-testing（macOS、QA、移动端）通过，第一方告警为 0；生成工程一致。无宿主删除测试 27/27、SFTP 传输安全测试 52/52；依赖宿主的测试本地仅编译，由 GitHub CI 执行。未执行真实主机、钥匙串、真实窗口与实体设备验收；附件尚未生成或发布。
+- 严格并发 build-for-testing（macOS、QA、移动端）通过，第一方告警为 0；生成工程一致。无宿主删除测试 27/27、SFTP 传输安全测试 52/52；依赖宿主的测试本地仅编译，由 GitHub CI 执行。未执行真实主机、钥匙串、真实窗口与实体设备验收；附件尚未生成或发布（合并检查时的历史记录；v1.0.6 已于 2026-12-15 发布，见 [GitHub Release](https://github.com/xk-7/ServerDash/releases/tag/v1.0.6)）。
 
 ## 1.0.5 - 2026-09-27
 

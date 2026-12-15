@@ -106,6 +106,31 @@ DEPENDENCY_MANIFEST_SHA256="$(sha256_file "$RDP_DEPENDENCIES")"
 BUILD_SCRIPT_SHA256="$(sha256_file "$RDP_BUILDER")"
 BOOTSTRAP_SCRIPT_SHA256="$(sha256_file "$SCRIPT_PATH")"
 
+# The pinned archive names are the single source of the expected library
+# versions. Payload verification compares them with the generated headers and
+# with each architecture slice of the static archive, so relabelled or stale
+# libraries can never satisfy a cache hit.
+pinned_version() {
+    awk -v prefix="$1-" '
+        index($2, prefix) == 1 && $2 ~ /\.tar\.gz$/ {
+            version = substr($2, length(prefix) + 1)
+            sub(/\.tar\.gz$/, "", version)
+            if (version ~ /^[0-9]+\.[0-9]+\.[0-9]+$/) {
+                print version
+                count += 1
+            } else {
+                invalid = 1
+            }
+        }
+        END { exit((count == 1 && !invalid) ? 0 : 1) }
+    ' "$RDP_DEPENDENCIES"
+}
+
+FREERDP_VERSION="$(pinned_version freerdp)" \
+    || fail "dependency manifest must pin exactly one freerdp-<major>.<minor>.<patch>.tar.gz"
+OPENSSL_VERSION="$(pinned_version openssl)" \
+    || fail "dependency manifest must pin exactly one openssl-<major>.<minor>.<patch>.tar.gz"
+
 if [[ -n "${_SERVERDASH_RDP_TEST_TOOLCHAIN_FINGERPRINT:-}" ]]; then
     XCODE_VERSION_TEXT="test-xcode"
     SWIFT_VERSION_TEXT="test-swift"
@@ -313,6 +338,65 @@ verify_structure() {
     fi
 }
 
+header_define() {
+    # Prints the single quoted value of a `#define NAME "value"` macro.
+    LC_ALL=C awk -v name="$2" '
+        $0 ~ "^[[:space:]]*#[[:space:]]*define[[:space:]]+" name "[[:space:]]+\"" {
+            value = $0
+            sub("^[^\"]*\"", "", value)
+            sub("\".*$", "", value)
+            print value
+            count += 1
+        }
+        END { exit(count == 1 ? 0 : 1) }
+    ' "$1"
+}
+
+archive_slice_versions_match() {
+    local archive="$1"
+    local architecture="$2"
+    local slice_directory
+    local status=1
+
+    slice_directory="$(mktemp -d "${TMPDIR:-/tmp}/serverdash-rdp-slice.XXXXXX")" || return 1
+    if "$RDP_LIPO" "$archive" -thin "$architecture" -output "$slice_directory/slice.a" >/dev/null 2>&1 \
+        && [[ -s "$slice_directory/slice.a" ]]; then
+        # FreeRDP and WinPR embed their release as a standalone string; OpenSSL
+        # embeds `OpenSSL <version> <date>`. Any other OpenSSL release banner
+        # indicates mixed or stale objects in this slice.
+        if /usr/bin/strings -a "$slice_directory/slice.a" | LC_ALL=C awk \
+            -v freerdp="$FREERDP_VERSION" -v openssl="OpenSSL $OPENSSL_VERSION " '
+                $0 == freerdp { found_freerdp = 1 }
+                index($0, openssl) == 1 { found_openssl = 1; next }
+                $0 ~ /^OpenSSL [0-9]+\.[0-9]+\.[0-9]+ / { foreign = 1 }
+                END { exit((found_freerdp && found_openssl && !foreign) ? 0 : 1) }
+            '; then
+            status=0
+        fi
+    fi
+    rm -rf "$slice_directory"
+    return "$status"
+}
+
+verify_versions() {
+    local artifact="$1"
+    local headers="$artifact/Headers"
+    local identifier
+    local archive
+    local architecture
+
+    [[ "$(header_define "$headers/freerdp3/freerdp/version.h" FREERDP_VERSION_FULL)" == "$FREERDP_VERSION" ]] || return 1
+    [[ "$(header_define "$headers/winpr3/winpr/version.h" WINPR_VERSION_FULL)" == "$FREERDP_VERSION" ]] || return 1
+    [[ "$(header_define "$headers/openssl/opensslv.h" OPENSSL_VERSION_STR)" == "$OPENSSL_VERSION" ]] || return 1
+
+    identifier="$(plist_value "$artifact/ServerDashRDP.xcframework/Info.plist" AvailableLibraries.0.LibraryIdentifier)" || return 1
+    archive="$artifact/ServerDashRDP.xcframework/$identifier/libServerDashRDP.a"
+    [[ -n "$RDP_LIPO" && -x "$RDP_LIPO" ]] || return 1
+    for architecture in ${RDP_ARCHITECTURES_VALUE//,/ }; do
+        archive_slice_versions_match "$archive" "$architecture" || return 1
+    done
+}
+
 verify_payload() {
     local artifact="$1"
     local expected_key="$2"
@@ -354,6 +438,9 @@ verify_current_artifact() {
 
     verify_payload "$artifact" "$CONTENT_KEY" || return 1
     [[ "$(plist_value "$manifest" dependencyManifestSHA256)" == "$DEPENDENCY_MANIFEST_SHA256" ]] || return 1
+    [[ "$(plist_value "$manifest" freerdpVersion)" == "$FREERDP_VERSION" ]] || return 1
+    [[ "$(plist_value "$manifest" opensslVersion)" == "$OPENSSL_VERSION" ]] || return 1
+    verify_versions "$artifact" || return 1
     [[ "$(plist_value "$manifest" buildScriptSHA256)" == "$BUILD_SCRIPT_SHA256" ]] || return 1
     [[ "$(plist_value "$manifest" toolchainSHA256)" == "$TOOLCHAIN_SHA256" ]] || return 1
     [[ "$(plist_value "$manifest" deploymentTarget)" == "$RDP_DEPLOYMENT_TARGET_VALUE" ]] || return 1
@@ -375,6 +462,8 @@ write_manifest() {
     /usr/bin/plutil -insert cacheKey -string "$CONTENT_KEY" "$manifest"
     /usr/bin/plutil -insert createdAt -string "$(date -u '+%Y-%m-%dT%H:%M:%SZ')" "$manifest"
     /usr/bin/plutil -insert dependencyManifestSHA256 -string "$DEPENDENCY_MANIFEST_SHA256" "$manifest"
+    /usr/bin/plutil -insert freerdpVersion -string "$FREERDP_VERSION" "$manifest"
+    /usr/bin/plutil -insert opensslVersion -string "$OPENSSL_VERSION" "$manifest"
     /usr/bin/plutil -insert buildScriptSHA256 -string "$BUILD_SCRIPT_SHA256" "$manifest"
     /usr/bin/plutil -insert bootstrapScriptSHA256 -string "$BOOTSTRAP_SCRIPT_SHA256" "$manifest"
     /usr/bin/plutil -insert toolchainSHA256 -string "$TOOLCHAIN_SHA256" "$manifest"
@@ -525,6 +614,8 @@ build_current_artifact() {
     mv "$output_root/universal/Headers" "$candidate/Headers"
 
     verify_structure "$candidate" || fail "newly built RDP payload failed structural validation"
+    verify_versions "$candidate" \
+        || fail "newly built RDP payload does not contain FreeRDP/WinPR $FREERDP_VERSION and OpenSSL $OPENSSL_VERSION in its headers and every architecture slice"
     write_manifest "$candidate"
     verify_current_artifact "$candidate" || fail "newly built RDP payload failed manifest or hash validation"
     publish_candidate "$candidate" || fail "could not atomically publish RDP cache entry"
