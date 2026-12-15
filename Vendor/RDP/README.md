@@ -38,8 +38,12 @@ staying on the OpenSSL 3.5 LTS line. Published FreeRDP advisories for 3.31.0
 include [GDI OpaqueRect bounds overflow](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-2hm9-2h5q-x525)
 (fixed in 3.33.0) and [PatBlt/PolygonCB brush-cache NULL dereference](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-v57c-65hw-v6vr)
 (fixed in 3.34.0), and the other FreeRDP advisories published by that date list
-3.34.0 or earlier as patched. The only advisory without a patched release covers the RDSTLS server, which is
-not built (`WITH_SERVER=OFF`). Every entry on the
+3.34.0 or earlier as patched. The only advisory without a patched release
+([GHSA-rqgv-grx4-xm6x](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-rqgv-grx4-xm6x))
+concerns servers and proxies that accept RDSTLS authentication. ServerDash uses
+FreeRDP only as a client and is built with `WITH_SERVER=OFF`, so it ships no
+FreeRDP server or proxy. Shared core code, including server-side RDSTLS
+handling, is still compiled into the static library. Every entry on the
 [OpenSSL 3.5 vulnerability list](https://openssl-library.org/news/vulnerabilities-3.5/)
 on that date is fixed in 3.5.10 or earlier. Both are upstream version ranges;
 ServerDash performed no attack testing.
@@ -101,9 +105,12 @@ enabled, standalone clients/servers disabled, Mac Audio enabled. Optional
 Homebrew JSON/FFmpeg/H.264/JPEG/Opus/URI/Kerberos/CUPS/PCSC/FUSE integrations,
 microphone/printer/smart-card/USB/video channels and native protocol debug output
 are disabled. JSON is explicitly disabled to avoid ambient Homebrew linkage.
-FreeRDP 3.34 defaults Apple VideoToolbox H.264 decoding and Apple pasteboard file
-transfer in client-common to ON; both, and the experimental UDP multitransport,
-are pinned OFF so the codec and channel surface matches the earlier build.
+Three options that 3.31.0 did not have are set OFF explicitly.
+`WITH_APPLE_VIDEOTOOLBOX` (VideoToolbox H.264 decoding) and
+`WITH_CLIPRDR_FILE_APPLE` (client-common pasteboard file transfer) default to ON
+on macOS. `WITH_RDPEUDP` (experimental UDP multitransport) already defaults to
+OFF. With these settings, the enabled option and channel set matches the 3.31.0
+build.
 Runtime uses Apple's frameworks plus statically linked OpenSSL/FreeRDP/WinPR;
 Homebrew is not a runtime dependency.
 
