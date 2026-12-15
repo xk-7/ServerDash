@@ -37,13 +37,21 @@ and OpenSSL [3.5.10](https://github.com/openssl/openssl/releases/tag/openssl-3.5
 staying on the OpenSSL 3.5 LTS line. Published FreeRDP advisories for 3.31.0
 include [GDI OpaqueRect bounds overflow](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-2hm9-2h5q-x525)
 (fixed in 3.33.0) and [PatBlt/PolygonCB brush-cache NULL dereference](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-v57c-65hw-v6vr)
-(fixed in 3.34.0), and the other FreeRDP advisories published by that date list
-3.34.0 or earlier as patched. The only advisory without a patched release
-([GHSA-rqgv-grx4-xm6x](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-rqgv-grx4-xm6x))
-concerns servers and proxies that accept RDSTLS authentication. ServerDash uses
-FreeRDP only as a client and is built with `WITH_SERVER=OFF`, so it ships no
-FreeRDP server or proxy. Shared core code, including server-side RDSTLS
-handling, is still compiled into the static library. Every entry on the
+(fixed in 3.34.0). Every other published FreeRDP advisory that gives a patched
+version names 3.34.0 or earlier. Two published advisories name no patched
+version:
+
+- [GHSA-rqgv-grx4-xm6x](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-rqgv-grx4-xm6x)
+  concerns FreeRDP acting as a server or proxy that accepts RDSTLS
+  authentication. ServerDash does not enable a server role: it uses FreeRDP
+  only as a client and is built with `WITH_SERVER=OFF`. The static library
+  still contains shared core code, including server-side symbols.
+- [GHSA-rq8f-9xjh-pr3m](https://github.com/FreeRDP/FreeRDP/security/advisories/GHSA-rq8f-9xjh-pr3m)
+  lists both its affected and patched versions as N/A. It concerns parsing
+  `.rdp` connection files. The ServerDash bridge builds its settings directly
+  and does not call FreeRDP's `.rdp` file parser.
+
+Every entry on the
 [OpenSSL 3.5 vulnerability list](https://openssl-library.org/news/vulnerabilities-3.5/)
 on that date is fixed in 3.5.10 or earlier. Both are upstream version ranges;
 ServerDash performed no attack testing.
