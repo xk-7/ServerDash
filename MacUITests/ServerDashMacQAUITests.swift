@@ -214,14 +214,17 @@ final class ServerDashMacQAUITests: XCTestCase {
         let preview = app.groups["mac.settings.terminal.preview"]
         XCTAssertTrue(disclosure.waitForExistence(timeout: 10))
         XCTAssertTrue(preview.waitForExistence(timeout: 5), "The preview must start expanded.")
+        XCTAssertEqual(previewExpansionValue(disclosure), 1)
         let form = app.windows.firstMatch.scrollViews.containing(.group, identifier: "mac.settings.terminal.editor").element
         XCTAssertTrue(form.waitForExistence(timeout: 5))
         revealTerminalSetting(disclosure, in: form)
-        disclosure.click()
+        clickPreviewIndicator(disclosure, in: app)
         XCTAssertTrue(waitForNonExistence(preview))
+        XCTAssertEqual(previewExpansionValue(disclosure), 0)
         revealTerminalSetting(disclosure, in: form)
-        disclosure.click()
+        clickPreviewIndicator(disclosure, in: app)
         XCTAssertTrue(preview.waitForExistence(timeout: 5))
+        XCTAssertEqual(previewExpansionValue(disclosure), 1)
 
         let path = app.textFields["mac.settings.terminal.shellPath"]
         XCTAssertTrue(path.waitForExistence(timeout: 5))
@@ -723,6 +726,25 @@ final class ServerDashMacQAUITests: XCTestCase {
         app.windows.firstMatch.disclosureTriangles.matching(NSPredicate(
             format: "identifier == %@ OR label == %@", "mac.settings.terminal.previewDisclosure", "终端预览"
         )).element
+    }
+
+    private func previewExpansionValue(_ disclosure: XCUIElement) -> Double? {
+        let value = disclosure.value
+        return (value as? NSNumber)?.doubleValue ?? Double(value as? String ?? "")
+    }
+
+    private func clickPreviewIndicator(_ disclosure: XCUIElement, in app: XCUIApplication) {
+        let frame = disclosure.frame
+        let editor = app.groups["mac.settings.terminal.editor"].frame
+        // The disclosure's AX frame includes the gutter. Its arrow aligns with the editor.
+        let x = editor.minX + frame.height / 4
+        guard !editor.isEmpty, !frame.isEmpty, x > frame.minX, x < frame.maxX,
+              disclosure.isEnabled, app.state == .runningForeground else {
+            XCTFail("Expected the preview arrow inside the active disclosure.")
+            return
+        }
+        let dx = (x - frame.minX) / frame.width
+        disclosure.coordinate(withNormalizedOffset: CGVector(dx: dx, dy: 0.5)).click()
     }
 
     private func revealTerminalSetting(_ control: XCUIElement, in form: XCUIElement) {
