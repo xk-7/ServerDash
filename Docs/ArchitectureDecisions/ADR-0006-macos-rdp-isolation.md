@@ -18,9 +18,11 @@ upgrade retains the original database and backup, with no automatic rebuild.
 RDP passwords are either transient or separately scoped in this device's Keychain.
 Mobile compiles the shared schema but has neither RDP UI nor native libraries.
 
-FreeRDP/WinPR 3.31.0 and OpenSSL 3.5.8 are pinned and built into a static universal
-macOS library. The originally planned 3.30.0 was replaced, with approval, because
-of subsequently published security fixes. The application requires NLA/TLS1.2+,
+FreeRDP/WinPR and OpenSSL are pinned and built into a static universal macOS
+library. The originally planned 3.30.0 was replaced, with approval, by 3.31.0
+because of subsequently published security fixes. On 2026-12-15 the pins moved to
+FreeRDP/WinPR 3.34.2 and OpenSSL 3.5.10 (3.5 LTS) for later published fixes;
+The released ServerDash 1.0.6 build contains 3.31.0 and 3.5.8. The application requires NLA/TLS1.2+,
 rejects gateway/target redirection, owns certificate confirmation and isolates
 pins from SSH. Unknown self-signed certificates must have valid signatures and
 dates before a person may authorize them. No ignore-all mode exists.

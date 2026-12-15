@@ -2,6 +2,20 @@
 
 本项目的重要变更记录在此文件中。
 
+## 未发布
+
+### Security
+
+- macOS 内嵌 RDP 依赖由 FreeRDP/WinPR 3.31.0、OpenSSL 3.5.8 升级至 FreeRDP/WinPR 3.34.2、OpenSSL 3.5.10（继续 3.5 LTS），覆盖上游公告 GHSA-2hm9-2h5q-x525（3.33.0 修复）、GHSA-v57c-65hw-v6vr（3.34.0 修复）等此前已公开的 FreeRDP 问题，以及 OpenSSL 3.5 漏洞列表中 3.5.10 之前的修复。源码哈希经官方发布附件、上游校验文件及官网下载列表核对；构建继续保持 NLA/TLS 1.2+、静态双架构和原有通道范围，FreeRDP 3.34 新增且默认开启的 VideoToolbox H.264 与剪贴板文件选项、实验性 UDP 多传输均固定关闭。已发布的 1.0.6 安装包仍为旧依赖。
+
+### Changed
+
+- RDP 依赖缓存除哈希与架构外，还核对头文件、构建清单及 arm64／x86_64 每个静态库切片中的 FreeRDP/WinPR 与 OpenSSL 版本；仅改标签、旧切片或混入旧 OpenSSL 的缓存会被拒绝并重新构建。底层构建脚本在依赖清单或构建配方变化时丢弃复用目录中的旧库。
+
+### Verification
+
+- 从官方锁定源码在隔离缓存冷构建 arm64＋x86_64 并通过校验；离线缓存回归（含旧版、伪造标签和混合切片拒绝）与 RDP 桥 sanitizer 检查通过。Release 通用主程序构建及严格并发 build-for-testing（含 MacQA、移动端）通过，第一方告警为 0，可执行文件两个架构均只含新依赖版本。未执行真实 Windows 主机或带宿主测试。
+
 ## 1.0.6 - 未发布
 
 ### Fixed

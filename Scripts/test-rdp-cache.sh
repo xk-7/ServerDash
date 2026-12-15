@@ -117,11 +117,22 @@ if [[ "${FAKE_BUILD_FAIL:-0}" == "1" ]]; then
     exit 42
 fi
 
+# Each fixture archive line is "<arch>:<string>"; the fake lipo returns one
+# architecture's strings for -thin, standing in for a universal static archive.
+FIXTURE_ARCHIVE="$RDP_OUTPUT_DIR/ServerDashRDP.xcframework/macos-arm64_x86_64/libServerDashRDP.a"
+: > "$FIXTURE_ARCHIVE"
+for fixture_arch in arm64 x86_64; do
+    fixture_freerdp="$FAKE_FREERDP_VERSION"
+    fixture_openssl="$FAKE_OPENSSL_VERSION"
+    if [[ "${FAKE_STALE_ARCH:-}" == "$fixture_arch" || "${FAKE_STALE_ARCH:-}" == "all" ]]; then
+        fixture_freerdp="$FAKE_OLD_FREERDP_VERSION"
+        fixture_openssl="$FAKE_OLD_OPENSSL_VERSION"
+    fi
+    printf '%s:fixture archive\n%s:%s\n%s:OpenSSL %s 1 Jan 2026\n' \
+        "$fixture_arch" "$fixture_arch" "$fixture_freerdp" "$fixture_arch" "$fixture_openssl" >> "$FIXTURE_ARCHIVE"
+done
 if [[ "${FAKE_PAYLOAD_LEAK:-0}" == "1" ]]; then
-    printf 'machine-local /Users/fixture/cache/.staging.bad/build path\n' \
-        > "$RDP_OUTPUT_DIR/ServerDashRDP.xcframework/macos-arm64_x86_64/libServerDashRDP.a"
-else
-    printf 'fixture archive\n' > "$RDP_OUTPUT_DIR/ServerDashRDP.xcframework/macos-arm64_x86_64/libServerDashRDP.a"
+    printf 'arm64:machine-local /Users/fixture/cache/.staging.bad/build path\n' >> "$FIXTURE_ARCHIVE"
 fi
 cat > "$RDP_OUTPUT_DIR/ServerDashRDP.xcframework/Info.plist" <<'PLIST'
 <?xml version="1.0" encoding="UTF-8"?>
@@ -152,17 +163,92 @@ PLIST
 printf 'fixture\n' > "$RDP_OUTPUT_DIR/universal/Headers/freerdp3/freerdp/freerdp.h"
 printf 'fixture\n' > "$RDP_OUTPUT_DIR/universal/Headers/winpr3/winpr/wtypes.h"
 printf 'fixture\n' > "$RDP_OUTPUT_DIR/universal/Headers/openssl/ssl.h"
+header_freerdp="$FAKE_FREERDP_VERSION"
+header_openssl="$FAKE_OPENSSL_VERSION"
+if [[ "${FAKE_STALE_HEADERS:-0}" == "1" ]]; then
+    header_freerdp="$FAKE_OLD_FREERDP_VERSION"
+    header_openssl="$FAKE_OLD_OPENSSL_VERSION"
+fi
+printf '#define FREERDP_VERSION_FULL "%s"\n' "$header_freerdp" > "$RDP_OUTPUT_DIR/universal/Headers/freerdp3/freerdp/version.h"
+printf '#define WINPR_VERSION_FULL "%s"\n' "$header_freerdp" > "$RDP_OUTPUT_DIR/universal/Headers/winpr3/winpr/version.h"
+printf '# define OPENSSL_VERSION_STR "%s"\n# define OPENSSL_FULL_VERSION_STR "%s"\n' \
+    "$header_openssl" "$header_openssl" > "$RDP_OUTPUT_DIR/universal/Headers/openssl/opensslv.h"
 EOF
 
 cat > "$FAKE_LIPO" <<'EOF'
 #!/bin/bash
 set -euo pipefail
-[[ "$1" == "-archs" && -s "$2" ]]
-printf '%s\n' "${FAKE_LIPO_ARCHITECTURES:-x86_64 arm64}"
+if [[ "$1" == "-archs" && $# -eq 2 && -s "$2" ]]; then
+    printf '%s\n' "${FAKE_LIPO_ARCHITECTURES:-x86_64 arm64}"
+    exit 0
+fi
+# <archive> -thin <arch> -output <path>
+[[ $# -eq 5 && -s "$1" && "$2" == "-thin" && "$4" == "-output" ]]
+grep "^$3:" "$1" | sed "s/^$3://" > "$5"
+[[ -s "$5" ]]
 EOF
 
 chmod +x "$FAKE_BUILDER" "$FAKE_LIPO"
 : > "$BUILD_COUNTER"
+
+pinned_manifest_version() {
+    awk -v prefix="$1-" 'index($2, prefix) == 1 && $2 ~ /\.tar\.gz$/ {
+        version = substr($2, length(prefix) + 1); sub(/\.tar\.gz$/, "", version); print version
+    }' "$ROOT/Vendor/RDP/dependencies.sha256"
+}
+
+PINNED_FREERDP_VERSION="$(pinned_manifest_version freerdp)"
+PINNED_OPENSSL_VERSION="$(pinned_manifest_version openssl)"
+PINNED_CMAKE_VERSION="$(awk '$2 ~ /^cmake-.*-macos-universal\.tar\.gz$/ {
+    version = $2; sub(/^cmake-/, "", version); sub(/-macos-universal\.tar\.gz$/, "", version); print version
+}' "$ROOT/Vendor/RDP/dependencies.sha256")"
+[[ "$PINNED_FREERDP_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "manifest does not pin one FreeRDP release"
+[[ "$PINNED_OPENSSL_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || fail "manifest does not pin one OpenSSL release"
+[[ -n "$PINNED_CMAKE_VERSION" ]] || fail "manifest does not pin the CMake build tool"
+
+# The source builder must build exactly the releases whose hashes are pinned.
+assert_equal "RDP_FREERDP_VERSION=\"$PINNED_FREERDP_VERSION\"" \
+    "$(grep -E '^RDP_FREERDP_VERSION=' "$BUILDER")" "builder FreeRDP release differs from the manifest"
+assert_equal "RDP_OPENSSL_VERSION=\"$PINNED_OPENSSL_VERSION\"" \
+    "$(grep -E '^RDP_OPENSSL_VERSION=' "$BUILDER")" "builder OpenSSL release differs from the manifest"
+assert_equal "RDP_CMAKE_VERSION=\"$PINNED_CMAKE_VERSION\"" \
+    "$(grep -E '^RDP_CMAKE_VERSION=' "$BUILDER")" "builder CMake release differs from the manifest"
+
+# Superseded releases model stale caches and relabelled libraries.
+export FAKE_FREERDP_VERSION="$PINNED_FREERDP_VERSION"
+export FAKE_OPENSSL_VERSION="$PINNED_OPENSSL_VERSION"
+export FAKE_OLD_FREERDP_VERSION="3.31.0"
+export FAKE_OLD_OPENSSL_VERSION="3.5.8"
+[[ "$FAKE_OLD_FREERDP_VERSION" != "$FAKE_FREERDP_VERSION" ]] || fail "stale FreeRDP fixture must differ from the pinned release"
+[[ "$FAKE_OLD_OPENSSL_VERSION" != "$FAKE_OPENSSL_VERSION" ]] || fail "stale OpenSSL fixture must differ from the pinned release"
+
+# Mirrors ensure-rdp-dependencies.sh tree_sha256 so tests can forge a payload
+# whose manifest hashes are self-consistent but whose libraries are stale.
+fixture_tree_sha256() {
+    (
+        cd "$1"
+        find . -type f -exec shasum -a 256 {} + \
+            | awk '{
+                hash = substr($0, 1, 64)
+                path = substr($0, 67)
+                if (substr(path, 1, 1) == "*") {
+                    path = substr(path, 2)
+                }
+                print path "\t" hash
+            }' \
+            | LC_ALL=C sort
+    ) | shasum -a 256 | awk '{ print $1 }'
+}
+
+rehash_artifact_manifest() {
+    local artifact="$1"
+    local manifest="$artifact/build-manifest.json"
+    local archive="$artifact/ServerDashRDP.xcframework/macos-arm64_x86_64/libServerDashRDP.a"
+    /usr/bin/plutil -replace archiveSHA256 -string "$(shasum -a 256 "$archive" | awk '{ print $1 }')" "$manifest"
+    /usr/bin/plutil -replace xcframeworkSHA256 -string "$(fixture_tree_sha256 "$artifact/ServerDashRDP.xcframework")" "$manifest"
+    /usr/bin/plutil -replace headersSHA256 -string "$(fixture_tree_sha256 "$artifact/Headers")" "$manifest"
+    /usr/bin/plutil -convert json "$manifest"
+}
 
 run_ensure() {
     local cache="$1"
@@ -297,6 +383,8 @@ assert_exists "$WORKTREE/ServerDashRDP.xcframework" "XCFramework link was not ma
 assert_exists "$WORKTREE/universal/Headers" "header link was not materialized"
 assert_exists "$WORKTREE/build-manifest.json" "manifest link was not materialized"
 assert_equal "$KEY_V1" "$(/usr/bin/plutil -extract cacheKey raw -o - "$CACHE/artifacts/$KEY_V1/build-manifest.json")" "manifest cache key is wrong"
+assert_equal "$PINNED_FREERDP_VERSION" "$(/usr/bin/plutil -extract freerdpVersion raw -o - "$CACHE/artifacts/$KEY_V1/build-manifest.json")" "manifest FreeRDP version is wrong"
+assert_equal "$PINNED_OPENSSL_VERSION" "$(/usr/bin/plutil -extract opensslVersion raw -o - "$CACHE/artifacts/$KEY_V1/build-manifest.json")" "manifest OpenSSL version is wrong"
 assert_artifact_payload_only "$CACHE/artifacts/$KEY_V1"
 assert_usage_record "$CACHE" "$KEY_V1"
 assert_no_usage_staging_files "$CACHE"
@@ -426,5 +514,149 @@ KEY_BEFORE="$(env _SERVERDASH_RDP_TEST_TOOLCHAIN_FINGERPRINT=key-test /bin/bash 
 printf '\n# Informational bootstrap-only change.\n' >> "$KEY_TEST_REPO/Scripts/ensure-rdp-dependencies.sh"
 KEY_AFTER="$(env _SERVERDASH_RDP_TEST_TOOLCHAIN_FINGERPRINT=key-test /bin/bash "$KEY_TEST_REPO/Scripts/ensure-rdp-dependencies.sh" --print-key)"
 assert_equal "$KEY_BEFORE" "$KEY_AFTER" "bootstrap implementation hash changed the native cache key"
+
+# Version gate: a payload is only valid for the current key when its headers
+# and every architecture slice contain the pinned FreeRDP/WinPR and OpenSSL
+# releases. Each case starts from a valid entry, forges a stale variant whose
+# manifest hashes are self-consistent, and expects verify-only to reject it and
+# ensure to rebuild it.
+VERSION_CACHE="$TEST_ROOT/version-cache"
+VERSION_WORKTREE="$TEST_ROOT/version-worktree"
+VERSION_KEY="$(cache_key fixture-version)"
+VERSION_ARTIFACT="$VERSION_CACHE/artifacts/$VERSION_KEY"
+VERSION_ARCHIVE="$VERSION_ARTIFACT/ServerDashRDP.xcframework/macos-arm64_x86_64/libServerDashRDP.a"
+run_ensure "$VERSION_CACHE" "$VERSION_WORKTREE" fixture-version --quiet
+run_ensure "$VERSION_CACHE" "$VERSION_WORKTREE" fixture-version --verify-only --quiet
+
+expect_stale_entry_rebuilt() {
+    local message="$1"
+    local builds_before
+
+    if run_ensure "$VERSION_CACHE" "$VERSION_WORKTREE" fixture-version --verify-only --quiet >/dev/null 2>&1; then
+        fail "verify-only accepted $message"
+    fi
+    builds_before="$(build_count)"
+    run_ensure "$VERSION_CACHE" "$VERSION_WORKTREE" fixture-version --quiet
+    assert_equal "$((builds_before + 1))" "$(build_count)" "ensure did not rebuild $message"
+    run_ensure "$VERSION_CACHE" "$VERSION_WORKTREE" fixture-version --verify-only --quiet
+}
+
+# 1. Relabelled: complete old libraries and headers under the new labels.
+for stale_arch in arm64 x86_64; do
+    sed -i '' -e "s/^$stale_arch:$PINNED_FREERDP_VERSION\$/$stale_arch:$FAKE_OLD_FREERDP_VERSION/" \
+        -e "s/^$stale_arch:OpenSSL $PINNED_OPENSSL_VERSION /$stale_arch:OpenSSL $FAKE_OLD_OPENSSL_VERSION /" "$VERSION_ARCHIVE"
+done
+sed -i '' "s/\"$PINNED_FREERDP_VERSION\"/\"$FAKE_OLD_FREERDP_VERSION\"/" \
+    "$VERSION_ARTIFACT/Headers/freerdp3/freerdp/version.h" "$VERSION_ARTIFACT/Headers/winpr3/winpr/version.h"
+sed -i '' "s/\"$PINNED_OPENSSL_VERSION\"/\"$FAKE_OLD_OPENSSL_VERSION\"/" "$VERSION_ARTIFACT/Headers/openssl/opensslv.h"
+rehash_artifact_manifest "$VERSION_ARTIFACT"
+expect_stale_entry_rebuilt "relabelled old FreeRDP/OpenSSL libraries"
+
+# 2. Only the x86_64 slice still carries the old OpenSSL objects.
+sed -i '' "s/^x86_64:OpenSSL $PINNED_OPENSSL_VERSION /x86_64:OpenSSL $FAKE_OLD_OPENSSL_VERSION /" "$VERSION_ARCHIVE"
+rehash_artifact_manifest "$VERSION_ARTIFACT"
+expect_stale_entry_rebuilt "an x86_64 slice with old OpenSSL"
+
+# 3. An arm64 slice with old FreeRDP/WinPR objects.
+sed -i '' "s/^arm64:$PINNED_FREERDP_VERSION\$/arm64:$FAKE_OLD_FREERDP_VERSION/" "$VERSION_ARCHIVE"
+rehash_artifact_manifest "$VERSION_ARTIFACT"
+expect_stale_entry_rebuilt "an arm64 slice with old FreeRDP"
+
+# 4. A slice that mixes the new OpenSSL with additional old OpenSSL objects.
+printf 'arm64:OpenSSL %s 1 Jan 2026\n' "$FAKE_OLD_OPENSSL_VERSION" >> "$VERSION_ARCHIVE"
+rehash_artifact_manifest "$VERSION_ARTIFACT"
+expect_stale_entry_rebuilt "a slice mixing two OpenSSL releases"
+
+# 5. New libraries with headers from the old release.
+sed -i '' "s/\"$PINNED_OPENSSL_VERSION\"/\"$FAKE_OLD_OPENSSL_VERSION\"/" "$VERSION_ARTIFACT/Headers/openssl/opensslv.h"
+rehash_artifact_manifest "$VERSION_ARTIFACT"
+expect_stale_entry_rebuilt "old OpenSSL headers"
+
+sed -i '' "s/\"$PINNED_FREERDP_VERSION\"/\"$FAKE_OLD_FREERDP_VERSION\"/" "$VERSION_ARTIFACT/Headers/winpr3/winpr/version.h"
+rehash_artifact_manifest "$VERSION_ARTIFACT"
+expect_stale_entry_rebuilt "old WinPR headers"
+
+# 6. Correct payload, but the manifest version label disagrees.
+/usr/bin/plutil -replace freerdpVersion -string "$FAKE_OLD_FREERDP_VERSION" "$VERSION_ARTIFACT/build-manifest.json"
+/usr/bin/plutil -convert json "$VERSION_ARTIFACT/build-manifest.json"
+expect_stale_entry_rebuilt "a manifest that names another FreeRDP release"
+assert_artifact_payload_only "$VERSION_ARTIFACT"
+
+# A freshly built payload with stale headers or a stale slice must fail before
+# publish and must not replace the valid current entry.
+STALE_BUILD_KEY="$(cache_key fixture-stale-build)"
+for stale_build in FAKE_STALE_ARCH=x86_64 FAKE_STALE_ARCH=all FAKE_STALE_HEADERS=1; do
+    STALE_BUILD_LOG="$TEST_ROOT/stale-build.log"
+    if (export "$stale_build"; run_ensure "$CACHE" "$TEST_ROOT/stale-build-worktree" fixture-stale-build --quiet) \
+        >"$STALE_BUILD_LOG" 2>&1; then
+        fail "stale build ($stale_build) was published"
+    fi
+    grep -Fq "does not contain FreeRDP/WinPR $PINNED_FREERDP_VERSION and OpenSSL $PINNED_OPENSSL_VERSION" "$STALE_BUILD_LOG" \
+        || fail "stale build ($stale_build) did not report the version mismatch"
+    assert_missing "$CACHE/artifacts/$STALE_BUILD_KEY" "stale build ($stale_build) published a cache entry"
+    if find "$CACHE" -maxdepth 1 -name ".staging.$STALE_BUILD_KEY.*" -print | grep -q .; then
+        fail "stale build ($stale_build) left a staging directory"
+    fi
+done
+VERSION_BUILDS_BEFORE="$(build_count)"
+FAKE_STALE_ARCH=x86_64 run_ensure "$VERSION_CACHE" "$VERSION_WORKTREE" fixture-version --force-source-build --quiet \
+    >/dev/null 2>&1 && fail "forced stale rebuild unexpectedly succeeded"
+assert_equal "$((VERSION_BUILDS_BEFORE + 1))" "$(build_count)" "forced stale rebuild did not run the builder"
+run_ensure "$VERSION_CACHE" "$VERSION_WORKTREE" fixture-version --verify-only --quiet
+
+# The manifest must pin exactly one well-formed FreeRDP and OpenSSL archive.
+for broken_manifest in duplicate-freerdp malformed-openssl missing-openssl; do
+    BROKEN_REPO="$TEST_ROOT/broken-manifest-$broken_manifest"
+    mkdir -p "$BROKEN_REPO/Scripts" "$BROKEN_REPO/Vendor/RDP"
+    cp "$ENSURE" "$BROKEN_REPO/Scripts/ensure-rdp-dependencies.sh"
+    cp "$FAKE_BUILDER" "$BROKEN_REPO/Scripts/build-rdp-dependencies.sh"
+    case "$broken_manifest" in
+        duplicate-freerdp)
+            { cat "$ROOT/Vendor/RDP/dependencies.sha256"
+              printf '%064d  freerdp-%s.tar.gz\n' 0 "$FAKE_OLD_FREERDP_VERSION"; } \
+                > "$BROKEN_REPO/Vendor/RDP/dependencies.sha256"
+            ;;
+        malformed-openssl)
+            sed "s/openssl-$PINNED_OPENSSL_VERSION\\.tar\\.gz/openssl-$PINNED_OPENSSL_VERSION-beta1.tar.gz/" \
+                "$ROOT/Vendor/RDP/dependencies.sha256" > "$BROKEN_REPO/Vendor/RDP/dependencies.sha256"
+            ;;
+        missing-openssl)
+            grep -v ' openssl-' "$ROOT/Vendor/RDP/dependencies.sha256" > "$BROKEN_REPO/Vendor/RDP/dependencies.sha256"
+            ;;
+    esac
+    if env _SERVERDASH_RDP_TEST_TOOLCHAIN_FINGERPRINT=broken \
+        /bin/bash "$BROKEN_REPO/Scripts/ensure-rdp-dependencies.sh" --print-key >/dev/null 2>&1; then
+        fail "ensure accepted a manifest with $broken_manifest"
+    fi
+done
+
+# The lower-level builder discards per-architecture objects from a different
+# manifest or recipe before downloading, and reuses them only for an exact
+# recipe match. Downloads fail offline, so no source is built here.
+REUSE_BUILD="$TEST_ROOT/reuse-builder"
+REUSE_DOWNLOADS="$TEST_ROOT/reuse-downloads"
+mkdir -p "$REUSE_BUILD/install-arm64/lib" "$REUSE_BUILD/install-x86_64/lib" \
+    "$REUSE_BUILD/openssl-arm64" "$REUSE_BUILD/freerdp-x86_64" "$REUSE_BUILD/universal"
+printf 'com.serverdash.app.native-rdp-builder-v1\n' > "$REUSE_BUILD/.serverdash-rdp-builder-v1"
+printf 'dependencies=stale\n' > "$REUSE_BUILD/.serverdash-rdp-recipe"
+printf 'OpenSSL %s\n' "$FAKE_OLD_OPENSSL_VERSION" > "$REUSE_BUILD/install-arm64/lib/libssl.a"
+printf 'OpenSSL %s\n' "$FAKE_OLD_OPENSSL_VERSION" > "$REUSE_BUILD/install-x86_64/lib/libssl.a"
+printf 'stale\n' > "$REUSE_BUILD/libServerDashRDP-arm64.a"
+printf 'stale\n' > "$REUSE_BUILD/universal/libServerDashRDP.a"
+run_offline_builder() {
+    env PATH="$FAKE_CURL_DIRECTORY:$PATH" RDP_BUILD_ROOT="$REUSE_BUILD" RDP_DOWNLOAD_CACHE="$REUSE_DOWNLOADS" \
+        RDP_OUTPUT_DIR="$REUSE_BUILD" /bin/bash "$BUILDER" >/dev/null 2>&1
+}
+run_offline_builder && fail "offline builder unexpectedly succeeded"
+for stale_path in install-arm64 install-x86_64 openssl-arm64 freerdp-x86_64 \
+    libServerDashRDP-arm64.a universal/libServerDashRDP.a; do
+    assert_missing "$REUSE_BUILD/$stale_path" "builder kept objects from another recipe"
+done
+grep -Fq "dependencies=$(shasum -a 256 "$ROOT/Vendor/RDP/dependencies.sha256" | awk '{ print $1 }')" \
+    "$REUSE_BUILD/.serverdash-rdp-recipe" || fail "builder did not record the current recipe"
+mkdir -p "$REUSE_BUILD/install-arm64/lib"
+printf 'current\n' > "$REUSE_BUILD/install-arm64/lib/libssl.a"
+run_offline_builder && fail "offline builder unexpectedly succeeded"
+assert_exists "$REUSE_BUILD/install-arm64/lib/libssl.a" "builder discarded objects from the current recipe"
 
 printf 'RDP cache tests passed.\n'

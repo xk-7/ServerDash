@@ -9,7 +9,7 @@ ServerDash is a native macOS, iPhone, and iPad monitoring, SSH terminal, and SFT
 ### RDP remote desktop (macOS, in development)
 
 - RDP machines live alongside SSH machines, with protocol filtering and dedicated desktop session tabs.
-- Embedded FreeRDP/WinPR 3.31.0 and OpenSSL 3.5.8; NLA/CredSSP and TLS 1.2+ only, certificate fingerprint confirmation and optional local Keychain password storage.
+- Current source embeds FreeRDP/WinPR 3.34.2 and OpenSSL 3.5.10 (released 1.0.6 builds contain 3.31.0 and 3.5.8); NLA/CredSSP and TLS 1.2+ only, certificate fingerprint confirmation and optional local Keychain password storage.
 - Resolution/color requests, fullscreen/multi-display configuration, keyboard modes, opt-in clipboard/directory redirection and audio configuration are implemented for controlled testing.
 - **Windows login, audio, file exchange, real multi-display operation and performance remain unverified.** This is not a completed RDP release. See [usage and current limits](Docs/RDP.md) and [acceptance record](Docs/RDP_QA.md).
 - iPhone/iPad do not gain RDP in this iteration. RDP does not enter SSH monitoring, identity, recording, AI or export flows.
