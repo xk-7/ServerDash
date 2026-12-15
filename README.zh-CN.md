@@ -4,6 +4,22 @@
 
 ServerDash 是一款面向 Linux VPS 的原生 macOS、iPhone 与 iPad 监控、SSH 终端和 SFTP 客户端。应用基于 SwiftUI 构建，最低支持 macOS 14 或 iOS/iPadOS 18，不需要在服务器安装 Agent。
 
+## 下载 [ServerDash 1.0.8](https://github.com/xk-7/ServerDash/releases/tag/v1.0.8)（Build 13）
+
+**[macOS 通用安装包（DMG）](https://github.com/xk-7/ServerDash/releases/download/v1.0.8/ServerDash-1.0.8-macOS.dmg)** · [SHA-256 校验清单](https://github.com/xk-7/ServerDash/releases/download/v1.0.8/ServerDash-1.0.8-SHA256SUMS.txt) · [离线发布说明](https://github.com/xk-7/ServerDash/releases/download/v1.0.8/ServerDash-1.0.8-Release-Notice.md)
+
+支持 macOS 14 及以上版本的 Apple Silicon 和 Intel Mac。应用采用本地临时签名（ad-hoc），未经 Apple 公证。
+
+[iPhone ZIP](https://github.com/xk-7/ServerDash/releases/download/v1.0.8/ServerDash-1.0.8-iPhone-Simulator.zip) 和 [iPad ZIP](https://github.com/xk-7/ServerDash/releases/download/v1.0.8/ServerDash-1.0.8-iPad-Simulator.zip) **仅供 Xcode 模拟器使用**，需要 iOS 或 iPadOS 18 及以上版本，不能安装到实体设备。详见[模拟器安装说明](Docs/SIMULATOR_INSTALL.md)。
+
+将下载的文件和校验清单放在同一目录，保留原文件名。在该目录下运行以下命令，确认下载的 DMG、ZIP 或离线发布说明都出现在输出中并显示 `OK`。
+
+```bash
+shasum -a 256 -c --ignore-missing ServerDash-1.0.8-SHA256SUMS.txt
+```
+
+[GitHub 最新正式版本](https://github.com/xk-7/ServerDash/releases/latest) · [全部发布](https://github.com/xk-7/ServerDash/releases)
+
 ## 核心能力
 
 ### AI 助手（macOS）
@@ -194,7 +210,9 @@ ServerDash 是一款面向 Linux VPS 的原生 macOS、iPhone 与 iPad 监控、
 
 ## 开发与验证状态
 
-1.0.7（Build 12）是 1.0.6 针对 macOS RDP 组件的安全维护更新：内嵌 FreeRDP/WinPR 由 3.31.0 升级至 3.34.2，OpenSSL 由 3.5.8 升级至 3.5.10（3.5 LTS），纳入上游已发布的安全修复。3.31.0 之后上游新增的选项保持关闭，启用的 RDP 构建选项与通道和 1.0.6 相同，其他功能不变。RDP 仍为开发中，尚未在真实 Windows 主机上测试。详见 [1.0.7 发布通知](Docs/RELEASE_NOTES_1.0.7.md)和 [RDP 验收记录](Docs/RDP_QA.md)；安装包与校验清单见 [v1.0.7 发布页](https://github.com/xk-7/ServerDash/releases/tag/v1.0.7)。
+1.0.8（Build 13）改善了 Mac 小窗口中连接路线、SSH 隧道、批量执行命令和导出 GIF 面板的布局，为终端工作区、外观设置和预览添加了独立的辅助功能标签。制作 DMG 和模拟器 ZIP 时，打包脚本统一设置副本的文件权限。移动端功能和 Mac 版 RDP 依赖与 1.0.7 相同。详见 [1.0.8 发布说明](Docs/RELEASE_NOTES_1.0.8.md)。
+
+1.0.7（Build 12）是 Mac 版 RDP 的安全维护更新。内嵌 FreeRDP/WinPR 由 3.31.0 升级至 3.34.2，OpenSSL 由 3.5.8 升级至 3.5.10（3.5 LTS），纳入上游已发布的安全修复。启用的 RDP 构建选项与通道和 1.0.6 相同。v1.0.6 的 DMG 仍包含旧版依赖，使用 RDP 请选用 1.0.7 或更高版本。RDP 仍在开发中，尚未在真实 Windows 主机上测试。详见 [1.0.7 发布通知](Docs/RELEASE_NOTES_1.0.7.md)、[RDP 验收记录](Docs/RDP_QA.md)和 [v1.0.7 发布页](https://github.com/xk-7/ServerDash/releases/tag/v1.0.7)。
 
 1.0.6（Build 11）是 1.0.5 的稳定性更新：删除主机时数据库删除保存成功前不会删除任何凭据，确认后发生变化的目标会被拒绝；编辑器拒绝过期表单；SFTP 逐项核验传输结果，下载不会覆盖传输期间新出现的文件，经确认的部分失败只重试未完成项目。详见 [1.0.6 发布通知](Docs/RELEASE_NOTES_1.0.6.md)。
 
@@ -211,8 +229,6 @@ ServerDash 是一款面向 Linux VPS 的原生 macOS、iPhone 与 iPad 监控、
 `main` 是 Apple 产品主线。独立 Windows 客户端长期保留在 Windows 专用分支，
 不会反向合入 `main`；macOS 连接远端 Windows 主机的 RDP 能力仍属于 Apple
 应用。详见[分支政策](Docs/BRANCH_POLICY.md)。
-
-请从 [GitHub 最新正式版本](https://github.com/xk-7/ServerDash/releases/latest)下载当前版本，历史版本见[全部发布](https://github.com/xk-7/ServerDash/releases)。v1.0.6 的 macOS 安装包仍内嵌 FreeRDP 3.31.0 和 OpenSSL 3.5.8；如需更新后的 RDP 依赖，请使用 1.0.7 或更高版本。macOS 附件继续使用 ad-hoc 签名且未经公证；iPhone 与 iPad 附件是 Xcode Simulator 构建，实体设备分发仍需 Apple 签名与 TestFlight / App Store 流程。
 
 ## 运行
 
@@ -289,10 +305,10 @@ DMG 脚本默认要求工作区干净、用于 Apple 构建且包含本地已知
 构建正式 GitHub Release 的 macOS、iPhone Simulator、iPad Simulator 产物，并验证无签名 iOS Device Release 编译：
 
 ```bash
-./Scripts/build-release-artifacts.sh 1.0.7
+./Scripts/build-release-artifacts.sh 1.0.8
 ```
 
-产物和 SHA-256 校验文件输出到 `dist/v1.0.7/`；移动端 ZIP 的安装方式见[模拟器安装说明](Docs/SIMULATOR_INSTALL.md)，版本变化与验收范围见[1.0.7 发布通知](Docs/RELEASE_NOTES_1.0.7.md)。
+产物和 SHA-256 校验文件输出到 `dist/v1.0.8/`。移动端 ZIP 的安装方式见[模拟器安装说明](Docs/SIMULATOR_INSTALL.md)，版本变化与验收范围见 [1.0.8 发布说明](Docs/RELEASE_NOTES_1.0.8.md)。
 
 ## 项目结构
 

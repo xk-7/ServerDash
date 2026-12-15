@@ -4,12 +4,28 @@
 
 ServerDash is a native macOS, iPhone, and iPad monitoring, SSH terminal, and SFTP client for Linux VPS hosts. It is built with SwiftUI, requires macOS 14 or iOS/iPadOS 18, and does not require a server-side agent.
 
+## Download [ServerDash 1.0.8](https://github.com/xk-7/ServerDash/releases/tag/v1.0.8) (build 13)
+
+**[macOS universal DMG](https://github.com/xk-7/ServerDash/releases/download/v1.0.8/ServerDash-1.0.8-macOS.dmg)** · [SHA-256 checksums](https://github.com/xk-7/ServerDash/releases/download/v1.0.8/ServerDash-1.0.8-SHA256SUMS.txt) · [Offline release notes](https://github.com/xk-7/ServerDash/releases/download/v1.0.8/ServerDash-1.0.8-Release-Notice.md)
+
+The DMG supports Apple Silicon and Intel Macs running macOS 14 or later. The app uses an ad-hoc signature and has not been notarized by Apple.
+
+The [iPhone ZIP](https://github.com/xk-7/ServerDash/releases/download/v1.0.8/ServerDash-1.0.8-iPhone-Simulator.zip) and [iPad ZIP](https://github.com/xk-7/ServerDash/releases/download/v1.0.8/ServerDash-1.0.8-iPad-Simulator.zip) are **only for Xcode Simulator** running iOS or iPadOS 18 or later. They cannot be installed on physical devices. See the [Simulator installation guide](Docs/SIMULATOR_INSTALL.md).
+
+Keep the original filenames and run this command in the folder containing your downloads and the checksum file. Look for `OK` beside each DMG, ZIP or release notice you downloaded.
+
+```bash
+shasum -a 256 -c --ignore-missing ServerDash-1.0.8-SHA256SUMS.txt
+```
+
+[Latest GitHub Release](https://github.com/xk-7/ServerDash/releases/latest) · [All releases](https://github.com/xk-7/ServerDash/releases)
+
 ## Features
 
 ### RDP remote desktop (macOS, in development)
 
 - RDP machines live alongside SSH machines, with protocol filtering and dedicated desktop session tabs.
-- Version 1.0.7 embeds FreeRDP/WinPR 3.34.2 and OpenSSL 3.5.10 (the v1.0.6 macOS build contains 3.31.0 and 3.5.8); NLA/CredSSP and TLS 1.2+ only, certificate fingerprint confirmation and optional local Keychain password storage.
+- Version 1.0.8 uses the same FreeRDP/WinPR 3.34.2 and OpenSSL 3.5.10 as 1.0.7. RDP requires NLA/CredSSP and TLS 1.2 or later, with certificate fingerprint confirmation and optional local Keychain password storage.
 - Resolution/color requests, fullscreen/multi-display configuration, keyboard modes, opt-in clipboard/directory redirection and audio configuration are implemented for controlled testing.
 - **Windows login, audio, file exchange, real multi-display operation and performance remain unverified.** This is not a completed RDP release. See [usage and current limits](Docs/RDP.md) and [acceptance record](Docs/RDP_QA.md).
 - iPhone/iPad do not gain RDP in this iteration. RDP does not enter SSH monitoring, identity, recording, AI or export flows.
@@ -208,7 +224,9 @@ The project uses local `Vendor/SwiftTerm`, `Vendor/Citadel`, `Vendor/swift-nio-s
 
 ## Development Status
 
-Version 1.0.7 (build 12) is a security maintenance update to 1.0.6 for the macOS RDP component: the embedded FreeRDP/WinPR moves from 3.31.0 to 3.34.2 and OpenSSL from 3.5.8 to 3.5.10 (3.5 LTS), incorporating published upstream security fixes. Options added upstream after 3.31.0 stay disabled, so the enabled RDP build options and channels match 1.0.6; other app features are unchanged. RDP remains in development and has not been tested against a real Windows host. See the [1.0.7 release notes](Docs/RELEASE_NOTES_1.0.7.md) and [RDP acceptance record](Docs/RDP_QA.md); installers and checksums are on the [v1.0.7 release page](https://github.com/xk-7/ServerDash/releases/tag/v1.0.7).
+Version 1.0.8 (build 13) improves how the connection route, SSH tunnel, batch command and GIF export sheets fit in smaller Mac windows. It also gives the terminal workspace, appearance settings and preview distinct accessibility labels. The packaging script standardizes file permissions on the copies used for the DMG and Simulator ZIPs. Mobile features and Mac RDP dependencies are unchanged from 1.0.7. See the [1.0.8 release notes](Docs/RELEASE_NOTES_1.0.8.md).
+
+Version 1.0.7 (build 12) was a security maintenance update for macOS RDP. It upgraded FreeRDP/WinPR from 3.31.0 to 3.34.2 and OpenSSL from 3.5.8 to 3.5.10 (3.5 LTS), incorporating published upstream security fixes. The enabled RDP build options and channels matched 1.0.6. The v1.0.6 DMG contains the older libraries, so use 1.0.7 or later for RDP. RDP remains in development and has not been tested against a real Windows host. See the [1.0.7 release notes](Docs/RELEASE_NOTES_1.0.7.md), [RDP acceptance record](Docs/RDP_QA.md) and [v1.0.7 release page](https://github.com/xk-7/ServerDash/releases/tag/v1.0.7).
 
 Version 1.0.6 (build 11) was a stability update to 1.0.5: deleting machines keeps every credential until the database deletion is saved and refuses targets that changed after confirmation; editors reject stale forms; SFTP transfers verify each item, never overwrite files created during a download, and retry only unfinished items after a verified partial result. See the [1.0.6 release notes](Docs/RELEASE_NOTES_1.0.6.md).
 
@@ -226,8 +244,6 @@ The internal-test product and architecture constraints are recorded in the [arch
 on long-lived Windows branches and is never merged back into `main`; macOS RDP
 support for remote Windows hosts remains part of the Apple app. See the
 [branch policy](Docs/BRANCH_POLICY.md).
-
-Download the current version from the [latest GitHub Release](https://github.com/xk-7/ServerDash/releases/latest); earlier versions are listed on the [releases page](https://github.com/xk-7/ServerDash/releases). The v1.0.6 macOS build still embeds FreeRDP 3.31.0 and OpenSSL 3.5.8; use 1.0.7 or later for the updated RDP libraries. The macOS artifact remains ad-hoc signed and not notarized; iPhone and iPad artifacts are Xcode Simulator builds, while physical-device distribution still requires Apple signing and TestFlight/App Store delivery.
 
 ## Build and Run
 
@@ -327,10 +343,10 @@ branch, and legacy-worktree overrides are listed by the
 Build the macOS, iPhone Simulator, and iPad Simulator GitHub Release artifacts, plus an unsigned iOS Device Release compile check:
 
 ```bash
-./Scripts/build-release-artifacts.sh 1.0.7
+./Scripts/build-release-artifacts.sh 1.0.8
 ```
 
-Artifacts and SHA-256 checksums are written to `dist/v1.0.7/`. See the [Simulator installation guide](Docs/SIMULATOR_INSTALL.md) for the mobile ZIP files and the [1.0.7 release notes](Docs/RELEASE_NOTES_1.0.7.md) for the changes and verification scope.
+Artifacts and SHA-256 checksums are written to `dist/v1.0.8/`. See the [Simulator installation guide](Docs/SIMULATOR_INSTALL.md) for the mobile ZIP files and the [1.0.8 release notes](Docs/RELEASE_NOTES_1.0.8.md) for the changes and verification scope.
 
 ## Project Layout
 
