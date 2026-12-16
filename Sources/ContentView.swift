@@ -200,7 +200,7 @@ struct ContentView: View {
         .navigationSplitViewStyle(.balanced)
         .navigationTitle("ServerDash")
         .focusedSceneValue(\.workbenchHostActions, WorkbenchHostActions(
-            canRefresh: !servers.isEmpty,
+            canRefresh: !servers.isEmpty && !appState.attentionClock.isSuspended,
             add: { showingMachineType = true },
             refresh: { Task { await appState.refreshAll(servers) } },
             retryFailed: { Task { await appState.refreshAll(servers, failedOnly: true) } }

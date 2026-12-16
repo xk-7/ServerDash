@@ -1097,7 +1097,9 @@ final class AppState: ObservableObject {
     private var monitoringSuspensionTask: Task<Void, Never>?
     private var nextMonitoringGeneration: UInt64 = 0
     private var monitoringScheduleRevision: UInt64 = 0
-    private var monitoringSuspensionRevision: UInt64 = 0
+    // Invalidate the global refresh commands only at suspension boundaries.
+    // Per-host status and clock changes stay local to the monitoring views.
+    @Published private var monitoringSuspensionRevision: UInt64 = 0
     private var monitoringLowPowerMode = !MacUIFixture.isEnabled && ProcessInfo.processInfo.isLowPowerModeEnabled
 
     #if DEBUG
@@ -1633,8 +1635,8 @@ final class AppState: ObservableObject {
     private func submitMonitoring(_ requested: [UUID], scope: RefreshScope) async -> [UUID: Bool] {
         guard !requested.isEmpty, !didShutdown, !Task.isCancelled, !attentionClock.isSuspended else { return [:] }
         let suspension = monitoringSuspensionRevision
-        await monitoringSuspensionTask?.value
-        guard !didShutdown, !Task.isCancelled, suspension == monitoringSuspensionRevision else { return [:] }
+        // Reserve the exact configurations before the first suspension. A
+        // replacement using the same UUID must never inherit this click.
         let schedule = currentMonitoringSchedule()
         let batch = UUID()
         var generations: [UUID: UInt64] = [:]
@@ -1663,6 +1665,8 @@ final class AppState: ObservableObject {
                 if !collectingMonitors.contains(id) { setRefreshing(false, serverID: id) }
             }
         }
+        await monitoringSuspensionTask?.value
+        guard !didShutdown, !Task.isCancelled, suspension == monitoringSuspensionRevision else { return [:] }
         return await monitoringCoordinator.refresh(
             serverIDs: ids, generations: generations, schedule: schedule
         )

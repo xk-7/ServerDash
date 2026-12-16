@@ -1,3 +1,4 @@
+import Combine
 import SwiftData
 import XCTest
 @testable import ServerDash
@@ -198,6 +199,33 @@ final class MonitoringRetryAppStateTests: XCTestCase {
         await app.reconcileMonitoringMembership()
     }
 
+    func testQueuedRefreshCannotMoveToAnEditedConfiguration() async throws {
+        let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 1_000))
+        let first = server(), queued = server()
+        let probe = RetryAppProbe()
+        let app = await makeApp(probe, servers: [first, queued], clock: clock)
+        defer { probe.close(); _ = app.beginShutdownStateTransition() }
+        probe.results[first.id] = .success(sample(1))
+        await app.refresh(first)
+        // The clock is fixed inside the dispatch limiter's first interval.
+        let request = Task { await app.refresh(queued) }
+        defer { request.cancel() }
+        try await wait { app.isRefreshing(queued) }
+        queued.host = "192.0.2.21"
+        app.cacheConfig(queued.connectionConfig)
+        await app.reconcileMonitoringMembership()
+        clock.advance(by: 1)
+        await app.reconcileMonitoringMembership()
+        await request.value
+        XCTAssertEqual(probe.ids, [first.id])
+        XCTAssertFalse(app.isRefreshing(queued))
+        XCTAssertNil(queued.lastSuccessfulMonitorAt)
+        probe.results[queued.id] = .success(sample(2))
+        await app.refresh(queued)
+        XCTAssertEqual(probe.ids, [first.id, queued.id])
+        XCTAssertEqual(queued.lastSuccessfulMonitorAt, sample(2).capturedAt)
+    }
+
     func testReconfigurationDiscardsLateResultWithoutResettingBusyStateOfReplacement() async throws {
         let host = server()
         let probe = RetryAppProbe()
@@ -317,6 +345,29 @@ final class MonitoringRetryAppStateTests: XCTestCase {
         await app.reconcileMonitoringMembership()
         XCTAssertEqual(app.attentionClock.attention(for: failed.id), .failed(.timeout))
         XCTAssertTrue(app.attentionClock.busyAttentionIDs.isEmpty)
+    }
+
+    func testGlobalRefreshCommandsAreInvalidatedOnlyWhenSuspensionChanges() async {
+        let probe = RetryAppProbe()
+        let host = server()
+        let app = await makeApp(probe, servers: [host])
+        defer { probe.close(); _ = app.beginShutdownStateTransition() }
+        var publications = 0
+        let observation = app.objectWillChange.sink { publications += 1 }
+        defer { observation.cancel() }
+
+        app.applyValidatedSnapshot(sample(1), to: host)
+        XCTAssertEqual(publications, 0)
+        app.setMonitoringNetworkAvailable(false)
+        XCTAssertTrue(app.attentionClock.isSuspended)
+        XCTAssertEqual(publications, 1)
+        app.setMonitoringSleeping(true)
+        app.setMonitoringNetworkAvailable(true)
+        XCTAssertTrue(app.attentionClock.isSuspended)
+        XCTAssertEqual(publications, 1)
+        app.setMonitoringSleeping(false)
+        XCTAssertFalse(app.attentionClock.isSuspended)
+        XCTAssertEqual(publications, 2)
     }
 
     func testRapidReconnectDoesNotLetAnInterruptedSampleClearANewRequest() async throws {

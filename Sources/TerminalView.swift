@@ -761,8 +761,7 @@ struct TerminalInspectorView: View {
                 } label: {
                     Image(systemName: "arrow.clockwise")
                 }
-                .disabled(state.isRefreshing)
-                .modifier(TerminalMonitorAvailability(clock: appState.attentionClock))
+                .disabled(state.isRefreshing || appState.attentionClock.isSuspended)
                 .help("刷新资源快照")
                 .accessibilityLabel("刷新资源快照")
                 .accessibilityIdentifier("terminal.inspector.refresh")
@@ -871,14 +870,6 @@ struct TerminalInspectorView: View {
             Text(title).font(.caption).foregroundStyle(.secondary)
         }
         .monospacedDigit().frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-private struct TerminalMonitorAvailability: ViewModifier {
-    @ObservedObject var clock: MonitoringAttentionClock
-
-    func body(content: Content) -> some View {
-        content.disabled(clock.isSuspended)
     }
 }
 
