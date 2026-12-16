@@ -12,6 +12,49 @@ private final class MonitoringTrustWriteSpy {
 
 @MainActor
 final class MonitoringNoninteractiveTrustTests: XCTestCase {
+    func testLegacyAliasAndHashedEntriesCannotProveAChangedFingerprint() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        let store = TrustedHostFileStore(knownHostsURL: url)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let target = config("legacy.invalid")
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+        // Synthetic, deterministic OpenSSH hash for legacy.invalid.
+        let hashed = "|1|AAECAwQFBgcICQoLDA0ODxAREhM=|XsqBH27miVpqaB1tqlL/8Iw45TQ="
+        for alias in ["[legacy.invalid]:22", hashed] {
+            let contents = "\(alias) \(key)\n"
+            try contents.write(to: url, atomically: true, encoding: .utf8)
+            let stored = try XCTUnwrap(store.existingFingerprint(host: target.host, port: target.port))
+            XCTAssertFalse(store.hasUsableHostName(host: target.host, port: target.port))
+            let writes = MonitoringTrustWriteSpy()
+            let coordinator = backgroundCoordinator(writes: writes) { config, forceScan in
+                try await store.inspect(config, forceScan: forceScan) { _, _, _ in
+                    XCTFail("The fixture already provides a matching key")
+                    throw SSHValidationError.invalidHostKey
+                }
+            }
+            try await coordinator.authorize(target, source: .monitoring, interactive: false)
+            XCTAssertTrue(writes.calls.isEmpty)
+            XCTAssertNil(coordinator.current)
+            XCTAssertEqual(try String(contentsOf: url, encoding: .utf8), contents)
+            func classify(_ text: String) -> ConnectionError {
+                ConnectionError.classify(text, host: target.host, port: target.port, trustedHostStore: store)
+            }
+            XCTAssertEqual(classify("Host key verification failed."), .hostKeyUntrusted)
+            XCTAssertEqual(ConnectionError.classify(
+                "Host key verification failed. \(stored)",
+                host: target.host, port: target.port, trustedHostStore: store, monitoring: true
+            ), .hostKeyUntrusted)
+            XCTAssertEqual(
+                classify("Host key verification failed. SHA256:other"),
+                .hostKeyChanged(oldFingerprint: stored, newFingerprint: "SHA256:other")
+            )
+            XCTAssertEqual(
+                classify("WARNING: REMOTE HOST IDENTIFICATION HAS CHANGED!"),
+                .hostKeyChanged(oldFingerprint: stored, newFingerprint: nil)
+            )
+        }
+    }
+
     func testUnknownHostsCannotQueuePromptsOrBlockTheNextTrustedHost() async throws {
         let writes = MonitoringTrustWriteSpy()
         let trusted = config("trusted.invalid")

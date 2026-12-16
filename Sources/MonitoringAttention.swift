@@ -1,15 +1,26 @@
 import Foundation
+import Security
 
 /// These values may reach the dashboard and its accessibility labels.
 /// Never retain command output, credentials, paths or fingerprints here.
 enum MonitoringFailure: Hashable, Sendable {
     case authentication
+    case keychainUnavailable
+    case keychainCancelled
     case hostKeyChanged
     case hostKeyUntrusted
     case network
     case timeout
     case collection
     case invalidResponse
+
+    static func requireStoredPassword(status: OSStatus) throws {
+        switch status {
+        case errSecSuccess: return
+        case errSecItemNotFound: throw ConnectionError.credentialMissing
+        default: throw KeychainError.unexpectedStatus(status)
+        }
+    }
 
     /// Cancelling a collection does not tell us anything about the remote host.
     static func classify(_ error: Error) -> Self? {
@@ -43,7 +54,18 @@ enum MonitoringFailure: Hashable, Sendable {
             case .commandFailed(let output):
                 return protectedFailure(in: output) ?? .collection
             }
-        case is KeychainError, is SSHKeyInspectionError:
+        case let error as KeychainError:
+            switch error {
+            case .unexpectedStatus(errSecUserCanceled):
+                return .keychainCancelled
+            case .unexpectedStatus(let status) where [
+                errSecInteractionNotAllowed, errSecInteractionRequired, errSecNotAvailable, errSecAuthFailed
+            ].contains(status):
+                return .keychainUnavailable
+            default:
+                return .authentication
+            }
+        case is SSHKeyInspectionError:
             return .authentication
         case let error as SSHValidationError:
             switch error {
@@ -115,9 +137,9 @@ enum MonitoringFailure: Hashable, Sendable {
             return .hostKeyUntrusted
         }
         let authenticationMarkers = [
-            "permission denied", "authentication failed", "authentication required",
+            "permission denied (", "authentication failed", "authentication required",
             "too many authentication failures", "no more authentication methods to try",
-            "passphrase", "unprotected private key", "keyboard-interactive",
+            "incorrect passphrase", "enter passphrase for key", "unprotected private key", "keyboard-interactive",
             "proxy credential unavailable", "socks5 credentials unavailable"
         ]
         if authenticationMarkers.contains(where: { text.contains($0) }) {
@@ -139,7 +161,8 @@ enum MonitoringFailure: Hashable, Sendable {
 
     var action: MonitoringAttentionAction {
         switch self {
-        case .authentication: .checkCredentials
+        // Do not reopen a cancelled or locked local prompt on a timer.
+        case .authentication, .keychainUnavailable, .keychainCancelled: .checkCredentials
         case .hostKeyChanged, .hostKeyUntrusted: .trustedHosts
         case .network, .timeout, .collection, .invalidResponse: .retry
         }
@@ -148,6 +171,8 @@ enum MonitoringFailure: Hashable, Sendable {
     var summary: String {
         switch self {
         case .authentication: "认证失败"
+        case .keychainUnavailable: "钥匙串暂不可用"
+        case .keychainCancelled: "已取消钥匙串访问"
         case .hostKeyChanged: "主机指纹已变化"
         case .hostKeyUntrusted: "主机指纹未受信任"
         case .network: "网络连接失败"

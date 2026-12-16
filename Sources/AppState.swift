@@ -2479,7 +2479,7 @@ final class AppState: ObservableObject {
         interactive: Bool = true
     ) async throws {
         if MacUIFixture.isEnabled { throw URLError(.notConnectedToInternet) }
-        let route = try validateConnectionConfiguration(config)
+        let route = try validateConnectionConfiguration(config, monitoring: source == .monitoring)
         var authorizedPrefix: [ConnectionHop] = []
         for hop in route.hops {
             let hopConfig = ServerConnectionConfig(
@@ -2546,7 +2546,7 @@ final class AppState: ObservableObject {
     }
 
     private func validateConnectionConfiguration(
-        _ config: ServerConnectionConfig
+        _ config: ServerConnectionConfig, monitoring: Bool
     ) throws -> ConnectionRoute {
         guard let persistedRoute = config.route else {
             throw ConnectionRouteError.invalidPersistedRoute
@@ -2565,9 +2565,15 @@ final class AppState: ObservableObject {
         if config.identityReferenceMissing {
             throw ConnectionError.identityReferenceMissing
         }
-        let hasPassword = KeychainService.hasPassword(for: config.credentialID)
-        if config.authentication == .password, !hasPassword {
-            throw ConnectionError.credentialMissing
+        let requiresPassword = config.authentication == .password ||
+            (config.authentication == .keyThenPassword && config.privateKeyPath.isEmpty && !config.usesImportedKey)
+        if requiresPassword {
+            if monitoring {
+                let status = KeychainService.secretLookupStatus(account: config.credentialID.uuidString)
+                try MonitoringFailure.requireStoredPassword(status: status)
+            } else if !KeychainService.hasPassword(for: config.credentialID) {
+                throw ConnectionError.credentialMissing
+            }
         }
         if config.authentication == .privateKey {
             if config.usesImportedKey {
@@ -2588,12 +2594,6 @@ final class AppState: ObservableObject {
                     )
                 }
             }
-        }
-        if config.authentication == .keyThenPassword,
-           config.privateKeyPath.isEmpty,
-           !config.usesImportedKey,
-           !hasPassword {
-            throw ConnectionError.credentialMissing
         }
         return route
     }

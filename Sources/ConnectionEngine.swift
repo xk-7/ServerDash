@@ -155,7 +155,8 @@ enum ConnectionError: LocalizedError, Sendable, Equatable {
         fallback: String = "",
         host: String? = nil,
         port: Int? = nil,
-        trustedHostStore: TrustedHostFileStore = .production
+        trustedHostStore: TrustedHostFileStore? = nil,
+        monitoring: Bool = false
     ) -> ConnectionError {
         let lowered = text.lowercased()
         if lowered.contains("could not resolve hostname") || lowered.contains("nodename nor servname") {
@@ -173,7 +174,7 @@ enum ConnectionError: LocalizedError, Sendable, Equatable {
         if lowered.contains("remote host identification has changed") ||
             (lowered.contains("host key") && lowered.contains("has changed")) {
             let oldFingerprint = host.flatMap {
-                trustedHostStore.existingFingerprint(host: $0, port: port ?? 22)
+                (trustedHostStore ?? .production).existingFingerprint(host: $0, port: port ?? 22)
             }
             return .hostKeyChanged(
                 oldFingerprint: oldFingerprint,
@@ -183,13 +184,18 @@ enum ConnectionError: LocalizedError, Sendable, Equatable {
         if lowered.contains("host key verification failed") {
             if let host {
                 let resolvedPort = port ?? 22
-                let existing = trustedHostStore.existingFingerprint(
+                let existing = (trustedHostStore ?? .production).existingFingerprint(
                     host: host,
                     port: resolvedPort
                 )
                 if let existing {
-                    let newFingerprint = extractedFingerprint(from: text)
+                    // An unreadable alias or a missing key is not evidence of
+                    // a replacement. Verification must still fail closed.
+                    guard let newFingerprint = extractedFingerprint(from: text) else {
+                        return .hostKeyUntrusted
+                    }
                     if newFingerprint == existing {
+                        if monitoring { return .hostKeyUntrusted }
                         return .commandFailed(
                             "主机指纹一致，但 OpenSSH 无法读取应用信任文件。"
                         )
@@ -202,10 +208,21 @@ enum ConnectionError: LocalizedError, Sendable, Equatable {
             }
             return .hostKeyUntrusted
         }
-        if lowered.contains("passphrase") || lowered.contains("unprotected private key") {
+        if monitoring {
+            if lowered.contains("unprotected private key") ||
+                lowered.contains("enter passphrase for key") ||
+                lowered.contains("incorrect passphrase") {
+                return .privateKeyOrPassphraseFailed
+            }
+            if lowered.contains("permission denied (") ||
+                lowered.contains("permission denied, please try again") ||
+                lowered.contains("too many authentication failures") ||
+                lowered.contains("no more authentication methods to try") {
+                return .authenticationFailed
+            }
+        } else if lowered.contains("passphrase") || lowered.contains("unprotected private key") {
             return .privateKeyOrPassphraseFailed
-        }
-        if lowered.contains("permission denied") {
+        } else if lowered.contains("permission denied") {
             return .authenticationFailed
         }
         if lowered.contains("keyboard-interactive") {
@@ -715,6 +732,17 @@ actor ConnectionProcessController {
             throw ConnectionError.commandFailed(readFailure.localizedDescription)
         }
         if process.terminationStatus != 0 {
+            if request.module == .monitoring {
+                // ssh returns the remote command's exit status, or 255 for
+                // its own errors. Never infer login failure from the remote
+                // script's output (for example a denied /proc read).
+                guard process.terminationStatus == 255 else {
+                    throw ConnectionError.commandFailed("远程监控命令执行失败。")
+                }
+                throw ConnectionError.classify(
+                    errorText, host: request.host, port: request.port, monitoring: true
+                )
+            }
             throw ConnectionError.classify(
                 errorText + "\n" + outputText,
                 host: request.host,

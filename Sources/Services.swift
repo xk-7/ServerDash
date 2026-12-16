@@ -107,13 +107,19 @@ enum KeychainService {
     }
 
     static func hasSecret(account: String) -> Bool {
+        secretLookupStatus(account: account) == errSecSuccess
+    }
+
+    /// Preserve the reason for an unavailable credential during monitoring.
+    /// Other callers retain the original Boolean presence check.
+    static func secretLookupStatus(account: String) -> OSStatus {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: serviceName,
             kSecAttrAccount as String: account,
             kSecMatchLimit as String: kSecMatchLimitOne
         ]
-        return SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess
+        return SecItemCopyMatching(query as CFDictionary, nil)
     }
 
     static func deletePassword(for credentialID: UUID) throws {
