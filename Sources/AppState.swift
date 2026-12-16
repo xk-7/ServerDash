@@ -37,7 +37,17 @@ enum MonitoringCollectionOutcome: Sendable, Equatable {
     case success
     case failure
     case requiresAction
+    case skippedProtected
     case discarded
+
+    // Unattempted entries are counted as skipped by DashboardRetryState.
+    var retryResult: Bool? {
+        switch self {
+        case .success: true
+        case .failure, .requiresAction: false
+        case .discarded, .skippedProtected: nil
+        }
+    }
 }
 
 struct MonitoringSchedule: Sendable {
@@ -86,17 +96,17 @@ actor MonitoringCoordinator {
     /// continuation and a single scheduling pass.
     private final class RefreshBatch {
         private var remaining: Set<UUID>
-        private var results: [UUID: Bool] = [:]
-        private let continuation: CheckedContinuation<[UUID: Bool], Never>
+        private var results: [UUID: MonitoringCollectionOutcome] = [:]
+        private let continuation: CheckedContinuation<[UUID: MonitoringCollectionOutcome], Never>
 
-        init(serverIDs: [UUID], continuation: CheckedContinuation<[UUID: Bool], Never>) {
+        init(serverIDs: [UUID], continuation: CheckedContinuation<[UUID: MonitoringCollectionOutcome], Never>) {
             remaining = Set(serverIDs)
             self.continuation = continuation
         }
 
-        func finish(_ serverID: UUID, succeeded: Bool) {
+        func finish(_ serverID: UUID, outcome: MonitoringCollectionOutcome) {
             guard remaining.remove(serverID) != nil else { return }
-            results[serverID] = succeeded
+            results[serverID] = outcome
             if remaining.isEmpty { continuation.resume(returning: results) }
         }
     }
@@ -193,7 +203,7 @@ actor MonitoringCoordinator {
                 if !target.enabled, wasEnabled == true, let active = running[target.serverID],
                    !active.isCancelled {
                     active.cancel()
-                    resumeWaiters(for: target.serverID, succeeded: false)
+                    resumeWaiters(for: target.serverID, outcome: .discarded)
                 }
                 continue
             }
@@ -214,6 +224,20 @@ actor MonitoringCoordinator {
         generations: [UUID: UInt64]? = nil,
         schedule: MonitoringSchedule? = nil
     ) async -> [UUID: Bool] {
+        let outcomes = await refreshOutcomes(
+            serverIDs: serverIDs, priority: priority, generations: generations, schedule: schedule
+        )
+        return outcomes.mapValues { $0 == .success }
+    }
+
+    /// The dashboard needs to distinguish an attempted failure from a
+    /// reservation dropped before dispatch. Keep the existing Bool API intact.
+    func refreshOutcomes(
+        serverIDs: [UUID],
+        priority: MonitoringRequestPriority = .manual,
+        generations: [UUID: UInt64]? = nil,
+        schedule: MonitoringSchedule? = nil
+    ) async -> [UUID: MonitoringCollectionOutcome] {
         guard !serverIDs.isEmpty else { return [:] }
         let batchID = UUID()
         return await withTaskCancellationHandler {
@@ -233,7 +257,7 @@ actor MonitoringCoordinator {
                     guard !Task.isCancelled, !isSuspended, !stopped,
                           let target = targets[serverID]?.target,
                           generations == nil || generations?[serverID] == target.generation else {
-                        batch.finish(serverID, succeeded: false)
+                        batch.finish(serverID, outcome: .discarded)
                         continue
                     }
                     waiters[serverID, default: [:]][batchID] = batch
@@ -284,7 +308,7 @@ actor MonitoringCoordinator {
         targets[serverID] = nil
         queue[serverID] = nil
         running[serverID]?.cancel()
-        resumeWaiters(for: serverID, succeeded: false)
+        resumeWaiters(for: serverID, outcome: .discarded)
     }
 
     func stop() {
@@ -296,7 +320,7 @@ actor MonitoringCoordinator {
             task.cancel()
         }
         for serverID in Array(waiters.keys) {
-            resumeWaiters(for: serverID, succeeded: false)
+            resumeWaiters(for: serverID, outcome: .discarded)
         }
     }
 
@@ -359,7 +383,7 @@ actor MonitoringCoordinator {
     private func cancelBatch(_ batchID: UUID, serverIDs: [UUID]) {
         for serverID in serverIDs {
             guard let batch = waiters[serverID]?.removeValue(forKey: batchID) else { continue }
-            batch.finish(serverID, succeeded: false)
+            batch.finish(serverID, outcome: .discarded)
             guard waiters[serverID]?.isEmpty == true else { continue }
             waiters[serverID] = nil
             if queue[serverID]?.automatic == false {
@@ -481,7 +505,7 @@ actor MonitoringCoordinator {
         // dictionary can belong to a re-added host or to a post-wake request.
         guard !cancelled, !stopped, var state = targets[serverID],
               state.target.generation == generation else { return }
-        resumeWaiters(for: serverID, succeeded: outcome == .success)
+        resumeWaiters(for: serverID, outcome: outcome)
         switch outcome {
         case .success:
             state.failureCount = 0
@@ -489,7 +513,7 @@ actor MonitoringCoordinator {
             state.target.allowsAutomaticRetry = true
         case .failure:
             state.failureCount += 1
-        case .requiresAction:
+        case .requiresAction, .skippedProtected:
             state.target.allowsAutomaticRetry = false
         case .discarded:
             break
@@ -511,10 +535,10 @@ actor MonitoringCoordinator {
         )
     }
 
-    private func resumeWaiters(for serverID: UUID, succeeded: Bool) {
+    private func resumeWaiters(for serverID: UUID, outcome: MonitoringCollectionOutcome) {
         guard let batches = waiters.removeValue(forKey: serverID) else { return }
         for batch in batches.values {
-            batch.finish(serverID, succeeded: succeeded)
+            batch.finish(serverID, outcome: outcome)
         }
     }
 
@@ -547,7 +571,7 @@ actor MonitoringCoordinator {
                 task.cancel()
             }
             for serverID in Array(waiters.keys) {
-                resumeWaiters(for: serverID, succeeded: false)
+                resumeWaiters(for: serverID, outcome: .discarded)
             }
         } else {
             for (serverID, state) in targets where state.canSchedule && configuredInterval > 0 {
@@ -1667,9 +1691,10 @@ final class AppState: ObservableObject {
         }
         await monitoringSuspensionTask?.value
         guard !didShutdown, !Task.isCancelled, suspension == monitoringSuspensionRevision else { return [:] }
-        return await monitoringCoordinator.refresh(
+        let outcomes = await monitoringCoordinator.refreshOutcomes(
             serverIDs: ids, generations: generations, schedule: schedule
         )
+        return outcomes.compactMapValues(\.retryResult)
     }
 
     func testSSH(_ server: ServerRecord) async {
@@ -2334,7 +2359,7 @@ final class AppState: ObservableObject {
         }
         guard allowed else {
             setRefreshing(false, serverID: serverID)
-            return startingState.monitoringFailure?.allowsAutomaticRetry == false ? .requiresAction : .discarded
+            return startingState.monitoringFailure?.allowsAutomaticRetry == false ? .skippedProtected : .discarded
         }
 
         let suspension = monitoringSuspensionRevision

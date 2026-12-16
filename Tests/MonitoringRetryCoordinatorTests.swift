@@ -144,6 +144,14 @@ final class MonitoringRetryCoordinatorTests: XCTestCase {
         XCTAssertEqual(result, [id: true])
     }
 
+    func testOnlyAttemptedOutcomesContributeToDashboardSuccessAndFailureCounts() {
+        XCTAssertNil(MonitoringCollectionOutcome.skippedProtected.retryResult)
+        XCTAssertNil(MonitoringCollectionOutcome.discarded.retryResult)
+        XCTAssertEqual(MonitoringCollectionOutcome.requiresAction.retryResult, false)
+        XCTAssertEqual(MonitoringCollectionOutcome.failure.retryResult, false)
+        XCTAssertEqual(MonitoringCollectionOutcome.success.retryResult, true)
+    }
+
     func testExplicitRetryPreservesFailureCountAndBackoffAcrossNetworkRecovery() async throws {
         let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 1_000))
         let id = UUID()

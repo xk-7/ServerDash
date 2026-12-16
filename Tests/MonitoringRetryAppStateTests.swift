@@ -199,6 +199,32 @@ final class MonitoringRetryAppStateTests: XCTestCase {
         await app.reconcileMonitoringMembership()
     }
 
+    func testRecoveryWhileWaitingForDispatchIsSkippedInTheDashboardSummary() async throws {
+        let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 1_000))
+        let host = server()
+        let probe = RetryAppProbe()
+        let app = await makeApp(probe, servers: [host], clock: clock)
+        defer { probe.close(); _ = app.beginShutdownStateTransition() }
+        probe.results[host.id] = .failure(.timeout)
+        await app.refresh(host)
+        XCTAssertTrue(app.attentionClock.isRetryable(host.id))
+
+        // Hold the limiter inside the last dispatch interval. A separate
+        // successful check in the editor makes the queued retry unnecessary.
+        let request = Task { await app.retryMonitoring(serverIDs: [host.id]) }
+        defer { request.cancel() }
+        try await wait { app.isRefreshing(host) }
+        app.applyValidatedSnapshot(sample(3), to: host)
+        await app.reconcileMonitoringMembership()
+        clock.advance(by: 1)
+        await app.reconcileMonitoringMembership()
+        let results = await request.value
+        XCTAssertTrue(results.isEmpty, "An unattempted retry must count as skipped")
+        XCTAssertEqual(probe.ids, [host.id])
+        XCTAssertEqual(app.attentionClock.attention(for: host.id), .healthy)
+        XCTAssertFalse(app.isRefreshing(host))
+    }
+
     func testQueuedRefreshCannotMoveToAnEditedConfiguration() async throws {
         let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 1_000))
         let first = server(), queued = server()
