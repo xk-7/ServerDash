@@ -114,7 +114,7 @@ public class LocalProcess {
      */
     public func send (data: ArraySlice<UInt8>)
     {
-        guard running else {
+        guard running, childfd >= 0 else {
             return
         }
         let copy = sendCount
@@ -126,15 +126,31 @@ public class LocalProcess {
                 print ("[SEND-\(copy)] Queuing data to client: \(data) ")
             }
 
-            DispatchIO.write(toFileDescriptor: childfd, data: ddata, runningHandlerOn: DispatchQueue.global(qos: .userInitiated), handler:  { dd, errno in
+            let completed = { [weak self] (error: Int32) in
+                guard let self else { return }
                 self.total += copyCount
                 if self.debugIO {
                     print ("[SEND-\(copy)] completed bytes=\(self.total)")
                 }
-                if errno != 0 {
-                    print ("Error writing data to the child, errno=\(errno)")
+                if error != 0 {
+                    print ("Error writing data to the child, errno=\(error)")
                 }
-            })
+            }
+#if os(macOS) && !canImport(Subprocess)
+            // A standalone write can outlive the reader and still own the fd.
+            // Retire reads and writes together before the final nonblocking drain.
+            guard let stream, let io else { return }
+            stream.drained.enter()
+            io.write(offset: 0, data: ddata, queue: dispatchQueue) { [weak self] done, _, error in
+                guard done else { return }
+                defer { stream.drained.leave() }
+                guard self?.stream === stream, error != ECANCELED else { return }
+                completed(error)
+            }
+#else
+            DispatchIO.write(toFileDescriptor: childfd, data: ddata,
+                             runningHandlerOn: .global(qos: .userInitiated)) { _, error in completed(error) }
+#endif
         }
 
     }
@@ -183,11 +199,6 @@ public class LocalProcess {
             }
             return
         }
-        if debugIO {
-            totalRead += data.count
-            print ("[READ] count=\(data.count) received from host total=\(totalRead)")
-        }
-        
         if data.count == 0 {
             childfd = -1
             #if !os(macOS)
@@ -195,6 +206,19 @@ public class LocalProcess {
             #endif
             // macOS process source owns exit notification and waitpid/reaping.
             return
+        }
+        let b = copyOutput(data)
+        dispatchQueue.sync {
+            delegate?.dataReceived(slice: b[...])
+        }
+        io?.read(offset: 0, length: readSize, queue: readQueue, ioHandler: childProcessRead)
+    }
+
+    private func copyOutput(_ data: DispatchData) -> [UInt8] {
+        guard !data.isEmpty else { return [] }
+        if debugIO {
+            totalRead += data.count
+            print ("[READ] count=\(data.count) received from host total=\(totalRead)")
         }
         var b: [UInt8] = Array.init(repeating: 0, count: data.count)
         b.withUnsafeMutableBufferPointer({ ptr in
@@ -211,28 +235,81 @@ public class LocalProcess {
                 }
             }
         })
-        dispatchQueue.sync {
-            delegate?.dataReceived(slice: b[...])
-        }
-        io?.read(offset: 0, length: readSize, queue: readQueue, ioHandler: childProcessRead)
+        return b
     }
 
 #if os(macOS)
-    var childMonitor: DispatchSourceProcess?
-#endif
+    // Each run owns its master until DispatchIO and the final read release it.
+    // On an explicit stop, closeOnDealloc also covers cancelled and replaced runs.
+    private final class PTYStream {
+        let master: FileHandle
+        let drained = DispatchGroup()
+        var reachedEOF = false // readQueue only
 
-    func processTerminated ()
-    {
-        guard running else { return }
-        var n: Int32 = 0
-        waitpid (shellPid, &n, WNOHANG)
-        childStopped()
+        init(fd: Int32) {
+            master = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+            drained.enter() // final read callback, including delivery to the delegate
+            drained.enter() // DispatchIO relinquished the descriptor
+        }
+
+        func takeTail(limit: Int) -> [UInt8] {
+            defer { try? master.close() }
+            guard !reachedEOF else { return [] }
+            return LocalProcess.readPTYTail(from: master.fileDescriptor, limit: limit)
+        }
+    }
+
+    // Requires exclusive ownership after DispatchIO cleanup and final delivery.
+    // FIONREAD can return zero on a readable Darwin PTY. Stop on EOF, EIO or
+    // EAGAIN, with a fixed budget even if a descendant continues to write.
+    static func readPTYTail(from fd: Int32, limit: Int) -> [UInt8] {
+        guard fd >= 0, limit > 0 else { return [] }
+        let flags = fcntl(fd, F_GETFL)
+        guard flags != -1, fcntl(fd, F_SETFL, flags | O_NONBLOCK) != -1 else { return [] }
+        var bytes = [UInt8](repeating: 0, count: limit)
+        let n = bytes.withUnsafeMutableBytes { buffer in
+            var received = 0
+            while received < buffer.count {
+                let n = Darwin.read(fd, buffer.baseAddress?.advanced(by: received), buffer.count - received)
+                if n < 0, errno == EINTR { continue }
+                if n <= 0 { break }
+                received += n
+            }
+            return received
+        }
+        bytes.removeLast(bytes.count - n)
+        return bytes
+    }
+
+    private var stream: PTYStream?
+    var childMonitor: DispatchSourceProcess?
+
+    private func processTerminated(_ stream: PTYStream) {
+        guard self.stream === stream, shellPid > 0 else { return }
+        let pid = shellPid
+        shellPid = 0
+        childfd = -1
+        childMonitor?.cancel()
+        childMonitor = nil
         io?.close(flags: .stop)
         io = nil
-        childfd = -1
-        shellPid = 0
-        delegate?.processTerminated(self, exitCode: n)
+
+        // Never wait on the delivery queue: the last read may be synchronously
+        // delivering there. Reap only this exited child, even if a reconnect wins.
+        stream.drained.notify(queue: readQueue) { [weak self, dispatchQueue, readSize] in
+            let tail = stream.takeTail(limit: readSize)
+            let exitCode = reapExitedPTY(pid)
+            dispatchQueue.sync {
+                guard let self, self.stream === stream else { return }
+                if !tail.isEmpty { self.delegate?.dataReceived(slice: tail[...]) }
+                guard self.stream === stream else { return }
+                self.stream = nil
+                self.childStopped()
+                self.delegate?.processTerminated(self, exitCode: exitCode)
+            }
+        }
     }
+#endif
 
     /// Indicates if the child process is currently running
     public private(set) var running: Bool = false
@@ -373,20 +450,36 @@ public class LocalProcess {
         }
 
         if let (shellPid, childfd) = PseudoTerminalHelpers.fork(andExec: executable, args: shellArgs, env: env, currentDirectory: currentDirectory, desiredWindowSize: &size) {
-#if os(macOS)
-            childMonitor = DispatchSource.makeProcessSource(identifier: shellPid, eventMask: .exit, queue: dispatchQueue)
-            if let cm = childMonitor {
-                if #available(macOS 10.12, *) {
-                    cm.activate()
-                } else {
-                    // Fallback on earlier versions
-                }
-                cm.setEventHandler(handler: { [weak self] in self?.processTerminated () })
-            }
-#endif
             running = true
             self.childfd = childfd
             self.shellPid = shellPid
+#if os(macOS)
+            let stream = PTYStream(fd: childfd)
+            self.stream = stream
+            let channel = DispatchIO(type: .stream, fileDescriptor: childfd, queue: readQueue) { _ in
+                stream.drained.leave()
+            }
+            io = channel
+            channel.setLimit(lowWater: 1)
+            channel.setLimit(highWater: readSize)
+            // One streaming read. Each non-final callback is part of the same request.
+            channel.read(offset: 0, length: .max, queue: readQueue) { [weak self] done, data, error in
+                defer { if done { stream.drained.leave() } }
+                if done { stream.reachedEOF = error == 0 && data?.isEmpty == true }
+                guard let self else { return }
+                let bytes = data.map(self.copyOutput) ?? []
+                self.dispatchQueue.sync {
+                    guard self.stream === stream else { return }
+                    if !bytes.isEmpty { self.delegate?.dataReceived(slice: bytes[...]) }
+                    if done, self.stream === stream { self.childfd = -1 }
+                }
+            }
+
+            let monitor = DispatchSource.makeProcessSource(identifier: shellPid, eventMask: .exit, queue: dispatchQueue)
+            childMonitor = monitor
+            monitor.setEventHandler { [weak self] in self?.processTerminated(stream) }
+            monitor.activate()
+#else
             // Capture FD value for cleanup handler to close it safely after DispatchIO is done
             let fdToClose = childfd
             io = DispatchIO(type: .stream, fileDescriptor: childfd, queue: dispatchQueue, cleanupHandler: { _ in
@@ -400,11 +493,15 @@ public class LocalProcess {
             io.setLimit(lowWater: 1)
             io.setLimit(highWater: readSize)
             io.read(offset: 0, length: readSize, queue: readQueue, ioHandler: childProcessRead)
+#endif
         }
     }
 
     public func terminate()
     {
+        #if os(macOS)
+        stream = nil
+        #endif
         #if canImport(Subprocess)
         if let task = subprocessTask {
             task.cancel()
@@ -416,10 +513,8 @@ public class LocalProcess {
         slaveFd = -1
         #endif
 
-        // Close DispatchIO - this will trigger the cleanup handler which closes file descriptors
-        // The cleanup handler ensures FDs are closed AFTER DispatchIO is done with them,
-        // preventing "BUG IN CLIENT OF LIBDISPATCH: Unexpected EV_VANISHED" crash
-        // This applies to both Subprocess and forkpty paths
+        // Let the channel release its descriptor asynchronously. Closing it here
+        // could race with DispatchIO and trigger EV_VANISHED.
         io?.close(flags: .stop)
         io = nil
         childfd = -1
@@ -448,6 +543,15 @@ public class LocalProcess {
 #endif
 
 #if os(macOS)
+// Called only after a process source reports .exit, off the delivery queue.
+// A single WNOHANG can still return 0 here, leaving a zombie and a false success.
+private func reapExitedPTY(_ pid: pid_t) -> Int32? {
+    var status: Int32 = 0
+    var result: pid_t
+    repeat { result = waitpid(pid, &status, 0) } while result < 0 && errno == EINTR
+    return result == pid ? status : nil
+}
+
 /// Owns a retired child until it has exited AND been reaped. A new shell never
 /// shares this PID, source or escalation timer. Signals are scoped to its PTY group.
 private final class RetiringPTYProcess {
@@ -461,8 +565,7 @@ private final class RetiringPTYProcess {
             let monitor = DispatchSource.makeProcessSource(identifier: pid, eventMask: .exit, queue: queue)
             source = monitor
             monitor.setEventHandler { [self] in
-                var status: Int32 = 0
-                _ = waitpid(pid, &status, WNOHANG)
+                _ = reapExitedPTY(pid)
                 escalation?.cancel()
                 escalation = nil
                 source?.setEventHandler(handler: nil)

@@ -15,6 +15,7 @@ struct ServerMonitorLayoutView: View {
 
     let server: ServerRecord
     @ObservedObject var runtime: ServerRuntimeState
+    @ObservedObject var attentionClock: MonitoringAttentionClock
 
     @State private var showingLayoutEditor = false
     @State private var showingHistory = false
@@ -28,6 +29,7 @@ struct ServerMonitorLayoutView: View {
     }
     private var history: [MetricPoint] { runtime.renderState.history }
     private var status: ServerConnectionStatus { runtime.renderState.status }
+    private var attention: MonitoringAttention { attentionClock.attention(for: server.id) }
     private var cards: [MonitorCardKind] {
         layoutStore.visibleCards(
             for: server.id,
@@ -41,8 +43,10 @@ struct ServerMonitorLayoutView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
                 monitorToolbar
-                if let error = runtime.renderState.error, status == .failed {
-                    errorBanner(error)
+                if let failure = runtime.renderState.monitoringFailure {
+                    errorBanner(failure)
+                } else if status == .failed {
+                    errorBanner(.collection)
                 } else if server.verificationStatus == .monitorUnsupported {
                     Label("SSH 可用，但当前主机不支持完整监控。终端和 SFTP 仍可使用。", systemImage: "info.circle")
                         .font(.caption)
@@ -150,7 +154,7 @@ struct ServerMonitorLayoutView: View {
             Text(monitorStatusText)
                 .font(.caption)
                 .foregroundStyle(
-                    runtime.renderState.isStale(refreshInterval: appState.refreshInterval)
+                    attention == .stale
                         ? Color.appWarning
                         : .secondary
                 )
@@ -166,7 +170,7 @@ struct ServerMonitorLayoutView: View {
             } label: {
                 Label("刷新", systemImage: "arrow.clockwise")
             }
-            .disabled(runtime.renderState.isRefreshing)
+            .disabled(runtime.renderState.isRefreshing || attentionClock.isSuspended)
             .help("刷新此服务器的监控数据")
             .accessibilityLabel("刷新此服务器的监控数据")
             .accessibilityIdentifier("monitor.refresh")
@@ -202,6 +206,9 @@ struct ServerMonitorLayoutView: View {
     }
 
     private var monitorStatusText: String {
+        if attention == .stale && !runtime.renderState.hasSnapshot {
+            return "数据已过期 · 尚无成功采集"
+        }
         if snapshot.capturedAt == .distantPast {
             if server.verificationStatus == .monitorUnsupported {
                 return "SSH 可用，但监控采集不受支持"
@@ -211,7 +218,13 @@ struct ServerMonitorLayoutView: View {
             }
             return "等待首次采集"
         }
-        var parts = ["更新于 \(snapshot.capturedAt.formatted(date: .omitted, time: .standard))"]
+        var parts = [String]()
+        if attention == .stale {
+            parts.append("数据已过期")
+        } else if runtime.renderState.monitoringFailure != nil || attention == .waiting || attentionClock.isSuspended {
+            parts.append("旧数据")
+        }
+        parts.append("更新于 \(snapshot.capturedAt.formatted(date: .omitted, time: .standard))")
         if let last = server.lastSuccessfulMonitorAt {
             parts.append("上次成功 \(last.formatted(date: .omitted, time: .standard))")
         }
@@ -221,15 +234,12 @@ struct ServerMonitorLayoutView: View {
         if let capabilities = runtime.renderState.capabilities {
             parts.append(capabilities.summary)
         }
-        if runtime.renderState.isStale(refreshInterval: appState.refreshInterval) {
-            parts.append("已过期")
-        }
         return parts.joined(separator: " · ")
     }
 
     private var firstSnapshotDescription: String {
         if status == .failed {
-            return "首次采集未完成。请检查上方错误后重试；空快照不会显示为资源读数。"
+            return "首次采集未完成。处理上方提示后，请手动刷新。"
         }
         if server.verificationStatus == .monitorUnsupported {
             return "当前主机不支持完整监控，终端和 SFTP 仍可使用。"
@@ -268,16 +278,33 @@ struct ServerMonitorLayoutView: View {
         }
     }
 
-    private func errorBanner(_ error: String) -> some View {
+    private func failureMessage(_ failure: MonitoringFailure) -> String {
+        if failure == .keychainUnavailable || failure == .keychainCancelled {
+            return "\(failure.summary)。可访问钥匙串后，请手动刷新此服务器。"
+        }
+        if failure == .hostKeyUntrusted {
+            return "\(failure.summary)。请手动刷新以查看待核对的指纹，确认无误后再信任。"
+        }
+        return switch failure.action {
+        case .checkCredentials: "\(failure.summary)。请在“编辑服务器”中检查凭据，然后手动刷新。"
+        case .trustedHosts: "\(failure.summary)。请在“可信主机”中核对指纹，然后手动刷新。"
+        case .retry: failure.summary
+        }
+    }
+
+    private func errorBanner(_ failure: MonitoringFailure) -> some View {
         HStack(spacing: AppleDesign.Spacing.sm) {
             Image(systemName: "exclamationmark.triangle.fill")
                 .foregroundStyle(Color.appError)
-            Text(error)
+            Text(failureMessage(failure))
                 .font(.callout)
-                .lineLimit(2)
+                .fixedSize(horizontal: false, vertical: true)
             Spacer()
-            Button("重试") {
-                Task { await appState.refresh(server) }
+            if failure.allowsAutomaticRetry {
+                Button("重试") {
+                    Task { await appState.refresh(server) }
+                }
+                .disabled(runtime.renderState.isRefreshing || attentionClock.isSuspended)
             }
         }
         .padding(AppleDesign.Spacing.md)

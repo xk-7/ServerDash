@@ -146,30 +146,27 @@ struct MachineBrowserProjection {
     let groupNames: Set<String>
     private let descendantNames: [String: Set<String>]
     private let groupNameByID: [UUID: String]
-    private let indexByID: [String: Int]
-    private let searchableText: [String: String]
-    private let sortedItems: [String: [MachineBrowserItem]]
+    private let searchableText: [String]
+    private let sortedIndices: [String: [Int]]
 
     init(items: [MachineBrowserItem], groups: [MachineBrowserGroup]) {
         self.items = items
         groupNames = Set(groups.map(\.name))
-        var text: [String: String] = [:]
+        var text: [String] = []
+        text.reserveCapacity(items.count)
         var directCounts: [String: Int] = [:]
-        var indices: [String: Int] = [:]
-        for (index, item) in items.enumerated() {
-            text[item.id] = ([
+        for item in items {
+            text.append(([
                 item.name,
                 item.address,
                 item.username,
                 item.group,
                 item.tagSearchText,
                 item.notes
-            ] + item.tags).joined(separator: "\n")
-            indices[item.id] = index
+            ] + item.tags).joined(separator: "\n"))
             directCounts[item.group, default: 0] += 1
         }
         searchableText = text
-        indexByID = indices
 
         let byID = Dictionary(groups.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         groupNameByID = byID.mapValues(\.name)
@@ -205,9 +202,10 @@ struct MachineBrowserProjection {
         for group in groups where !visited.contains(group.id) { append(group, depth: 0) }
         groupRows = rows
 
-        var orderings: [String: [MachineBrowserItem]] = [:]
+        var orderings: [String: [Int]] = [:]
         for sort in ["name", "nameDescending", "newest", "group"] {
-            orderings[sort] = items.sorted { lhs, rhs in
+            orderings[sort] = items.indices.sorted { left, right in
+                let lhs = items[left], rhs = items[right]
                 if sort == "newest", lhs.createdAt != rhs.createdAt { return lhs.createdAt > rhs.createdAt }
                 if sort == "group", lhs.group != rhs.group { return lhs.group.localizedStandardCompare(rhs.group) == .orderedAscending }
                 let order = lhs.name.localizedStandardCompare(rhs.name)
@@ -215,23 +213,32 @@ struct MachineBrowserProjection {
                 return lhs.id < rhs.id
             }
         }
-        sortedItems = orderings
+        sortedIndices = orderings
     }
 
     func filteredIDs(_ query: MachineBrowserQuery) -> [String] {
-        let terms = query.search.split(whereSeparator: \.isWhitespace).map(String.init)
-        let included = descendantNames[query.group] ?? [query.group]
-        return (sortedItems[query.sort] ?? sortedItems["name"] ?? []).compactMap { item in
-            guard query.kind == "all" || item.kind.lowercased() == query.kind,
-                  query.group.isEmpty || included.contains(item.group),
-                  query.tag.isEmpty || item.tags.contains(query.tag),
-                  query.monitoring == "all" || item.monitoringEnabled == (query.monitoring == "enabled"),
-                  terms.allSatisfy({ searchableText[item.id, default: ""].localizedCaseInsensitiveContains($0) }) else { return nil }
-            return item.id
-        }
+        filteredIndices(query).map { items[$0].id }
     }
 
-    func itemIndex(id: String) -> Int? { indexByID[id] }
+    /// Sort and search by the same stable input offsets used by the dashboard.
+    /// This avoids looking each filtered UUID string up a second time.
+    fileprivate func filteredIndices(_ query: MachineBrowserQuery) -> [Int] {
+        let terms = query.search.split(whereSeparator: \.isWhitespace).map(String.init)
+        let included = descendantNames[query.group] ?? [query.group]
+        // Preserve the legacy machine-browser alias. A live dashboard filter
+        // must never imply a paused configuration.
+        let monitoring = query.monitoring == "disabled"
+            ? ServerMonitorFilter.paused
+            : ServerMonitorFilter(rawValue: query.monitoring) ?? .all
+        return (sortedIndices[query.sort] ?? sortedIndices["name"] ?? []).filter { index in
+            let item = items[index]
+            return (query.kind == "all" || item.kind.lowercased() == query.kind)
+                && (query.group.isEmpty || included.contains(item.group))
+                && (query.tag.isEmpty || item.tags.contains(query.tag))
+                && (monitoring == .all || item.monitoringEnabled == (monitoring == .enabled))
+                && terms.allSatisfy { searchableText[index].localizedCaseInsensitiveContains($0) }
+        }
+    }
 
     /// The dashboard uses the same catalog hierarchy as the machine browser.
     func groupNamesIncludingDescendants(of id: UUID) -> Set<String>? {
@@ -244,6 +251,264 @@ struct DashboardProjectionResult {
     let catalog: DashboardFilterCatalog
     let query: MachineBrowserQuery
     let indices: [Int]
+}
+
+/// The quick filter and the existing monitor picker share a single selection.
+/// Only the Mac dashboard offers live attention as a fourth option.
+enum DashboardMonitorFilter: Equatable {
+    case configured(ServerMonitorFilter)
+    case attention
+
+    init(_ rawValue: String) {
+        self = rawValue == Self.attention.rawValue
+            ? .attention
+            : .configured(ServerMonitorFilter(rawValue: rawValue) ?? .all)
+    }
+
+    var rawValue: String {
+        switch self {
+        case .configured(let filter): filter.rawValue
+        case .attention: "attention"
+        }
+    }
+
+    var title: String {
+        switch self {
+        case .configured(let filter): filter.title
+        case .attention: "需要处理"
+        }
+    }
+
+    var togglingAttention: Self {
+        self == .attention ? .configured(.all) : .attention
+    }
+}
+
+/// Keeps the directory's sorted order while resolving live membership from
+/// UUIDs only. No SwiftData reads, tag parsing or string sorting on a clock tick.
+final class DashboardAttentionScope {
+    /// Preserve all 16 UUID bytes in network order for exact identity checks.
+    private struct UUIDWords: Equatable {
+        let first: UInt64
+        let second: UInt64
+
+        init(_ id: borrowing UUID) {
+            let bytes = id.uuid
+            first = Self.word(bytes.0, bytes.1, bytes.2, bytes.3, bytes.4, bytes.5, bytes.6, bytes.7)
+            second = Self.word(bytes.8, bytes.9, bytes.10, bytes.11, bytes.12, bytes.13, bytes.14, bytes.15)
+        }
+
+        private static func word(
+            _ a: UInt8, _ b: UInt8, _ c: UInt8, _ d: UInt8,
+            _ e: UInt8, _ f: UInt8, _ g: UInt8, _ h: UInt8
+        ) -> UInt64 {
+            let high = UInt64(a) << 24 | UInt64(b) << 16 | UInt64(c) << 8 | UInt64(d)
+            let low = UInt64(e) << 24 | UInt64(f) << 16 | UInt64(g) << 8 | UInt64(h)
+            return high << 32 | low
+        }
+
+        /// Fold the eight 16-bit UUID components into a bounded slot hint.
+        /// All 128 bits are compared separately before returning a host.
+        func slot(capacity: Int) -> Int {
+            let halves = first ^ second
+            let quarters = halves ^ (halves >> 32)
+            let hint = UInt16(truncatingIfNeeded: quarters ^ (quarters >> 16))
+            return Int(hint) % capacity
+        }
+    }
+
+    private struct Entry {
+        let index: Int
+        let enabled: Bool
+        let key: UUIDWords
+    }
+
+    private struct Request: Equatable {
+        let monitoring: String
+        // Check smaller, frequently changing sets before the full fleet when
+        // a retry starts or finishes without changing which rows are visible.
+        let busyIDs: Set<UUID>
+        let retryableIDs: Set<UUID>
+        let attentionIDs: Set<UUID>
+    }
+
+    private struct Membership: OptionSet {
+        let rawValue: UInt8
+        static let marked = Membership(rawValue: 1)
+        static let retryable = Membership(rawValue: 2)
+        static let busy = Membership(rawValue: 4)
+    }
+
+    private let entries: [Entry]
+    // Separate storage keeps UUID copies out of rank and eligibility checks.
+    private let orderedIDs: [UUID]
+    private let positions: [Int]
+    private let collisions: [UUID: Int]
+    private var cached: (request: Request, selection: DashboardAttentionSelection)?
+
+    init(inputs: [DashboardServerMetadataInput], indices: [Int]) {
+        // A bounded direct index avoids repeatedly hashing UUIDs in three live
+        // sets. Eight slots per row, capped at all 65,536 possible hints.
+        // The dictionary handles collisions and rejects IDs outside this scope.
+        var positions = Array(repeating: -1, count: max(1, min(indices.count, 8_192) * 8))
+        var collisions: [UUID: Int] = [:]
+        var ordered: [Entry] = []
+        var ids: [UUID] = []
+        ids.reserveCapacity(indices.count)
+        ordered.reserveCapacity(indices.count)
+        for index in indices where inputs.indices.contains(index) {
+            let input = inputs[index]
+            let key = UUIDWords(input.id)
+            let slot = key.slot(capacity: positions.count)
+            let first = positions[slot]
+            if first < 0 {
+                positions[slot] = ordered.count
+            } else {
+                guard ordered[first].key != key, collisions[input.id] == nil else { continue }
+                collisions[input.id] = ordered.count
+            }
+            ids.append(input.id)
+            ordered.append(Entry(index: index, enabled: input.monitoringEnabled, key: key))
+        }
+        orderedIDs = ids
+        entries = ordered
+        self.positions = positions
+        self.collisions = collisions
+    }
+
+    private func position(of id: borrowing UUID) -> Int? {
+        let key = UUIDWords(id)
+        let first = positions[key.slot(capacity: positions.count)]
+        guard first >= 0 else { return nil }
+        return entries[first].key == key ? first : collisions[copy id]
+    }
+
+    func resolve(
+        monitoring: String,
+        attentionIDs: Set<UUID>,
+        retryableIDs: Set<UUID>,
+        busyIDs: Set<UUID>
+    ) -> DashboardAttentionSelection {
+        let request = Request(
+            monitoring: monitoring, busyIDs: busyIDs, retryableIDs: retryableIDs, attentionIDs: attentionIDs
+        )
+        if let cached, request == cached.request { return cached.selection }
+        let selection = select(request)
+        cached = (request, selection)
+        return selection
+    }
+
+    private func select(_ request: Request) -> DashboardAttentionSelection {
+        let filter = DashboardMonitorFilter(request.monitoring)
+        let attentionOnly = filter == .attention
+        let requiredEnabled: Bool? = switch filter {
+        case .configured(.paused): false
+        case .configured(.enabled): true
+        case .configured(.all), .attention: nil
+        }
+        var selection = DashboardAttentionSelection()
+        let alertCapacity = min(entries.count, request.attentionIDs.count)
+        selection.attentionIDs.reserveCapacity(alertCapacity)
+        selection.retryIDs.reserveCapacity(min(alertCapacity, request.retryableIDs.count))
+        selection.indices.reserveCapacity(attentionOnly ? alertCapacity : entries.count)
+        if !attentionOnly { selection.visibleIDs.reserveCapacity(entries.count) }
+
+        // Mark the three live sets by rank and emit results in directory order.
+        // For narrow searches, at most three set lookups per row can cost
+        // less than walking every live ID in the fleet.
+        let useRanks = request.attentionIDs.count + request.retryableIDs.count
+            + request.busyIDs.count <= entries.count * 3
+        var membership = Array(repeating: Membership(), count: useRanks ? entries.count : 0)
+        if useRanks {
+            func mark(_ ids: Set<UUID>, as state: Membership) {
+                for id in ids {
+                    if let rank = position(of: id) { membership[rank].insert(state) }
+                }
+            }
+            mark(request.attentionIDs, as: .marked)
+            mark(request.retryableIDs, as: .retryable)
+            mark(request.busyIDs, as: .busy)
+        }
+        for rank in entries.indices {
+            let state = useRanks ? membership[rank] : nil
+            let entry = entries[rank]
+            // The badge reflects the directory, group, tag and search intersection
+            // even when selecting it would replace the paused-only filter.
+            let needsAttention = entry.enabled && (state?.contains(.marked)
+                ?? request.attentionIDs.contains(orderedIDs[rank]))
+            if needsAttention { selection.attentionIDs.append(orderedIDs[rank]) }
+            if attentionOnly && !needsAttention { continue }
+            if let requiredEnabled, requiredEnabled != entry.enabled { continue }
+
+            selection.indices.append(entry.index)
+            if !attentionOnly { selection.visibleIDs.append(orderedIDs[rank]) }
+            guard needsAttention else { continue }
+            guard state?.contains(.retryable) ?? request.retryableIDs.contains(orderedIDs[rank]) else { continue }
+            if state?.contains(.busy) ?? request.busyIDs.contains(orderedIDs[rank]) {
+                selection.busyRetryCount += 1
+            } else {
+                selection.retryIDs.append(orderedIDs[rank])
+            }
+        }
+        if attentionOnly { selection.visibleIDs = selection.attentionIDs }
+        return selection
+    }
+}
+
+struct DashboardAttentionSelection: Equatable {
+    fileprivate(set) var indices: [Int] = []
+    fileprivate(set) var visibleIDs: [UUID] = []
+    fileprivate(set) var attentionIDs: [UUID] = []
+    fileprivate(set) var retryIDs: [UUID] = []
+    fileprivate(set) var busyRetryCount = 0
+}
+
+/// Keep pending IDs across filter changes. An older batch may still release
+/// its own IDs, but it must not replace the most recent request's summary.
+struct DashboardRetryState {
+    struct Batch {
+        let id = UUID()
+        let serverIDs: [UUID]
+        let attentionCount: Int
+    }
+
+    struct Summary: Equatable {
+        let succeeded: Int
+        let unsuccessful: Int
+        let skipped: Int
+    }
+
+    private var pending = Set<UUID>()
+    private var latestBatch: UUID?
+    private(set) var summary: Summary?
+
+    func availableIDs(in selection: DashboardAttentionSelection) -> [UUID] {
+        pending.isEmpty ? selection.retryIDs : selection.retryIDs.filter { !pending.contains($0) }
+    }
+
+    mutating func begin(_ selection: DashboardAttentionSelection, suspended: Bool) -> Batch? {
+        guard !suspended else { return nil }
+        let ids = availableIDs(in: selection)
+        guard !ids.isEmpty else { return nil }
+        let batch = Batch(serverIDs: ids, attentionCount: selection.attentionIDs.count)
+        pending.formUnion(ids)
+        latestBatch = batch.id
+        summary = nil
+        return batch
+    }
+
+    mutating func finish(_ batch: Batch, results: [UUID: Bool]) {
+        pending.subtract(batch.serverIDs)
+        guard latestBatch == batch.id else { return }
+        let reported = batch.serverIDs.compactMap { results[$0] }
+        let succeeded = reported.filter { $0 }.count
+        summary = Summary(
+            succeeded: succeeded, unsuccessful: reported.count - succeeded,
+            skipped: batch.attentionCount - reported.count
+        )
+    }
+
+    mutating func dismissSummary() { summary = nil }
 }
 
 struct DashboardFilterOption: Identifiable, Equatable {
@@ -287,7 +552,9 @@ struct DashboardFilterCatalog {
         }
         groups = groupOptions
 
-        let tagCounts = items.flatMap(\.tags).reduce(into: [String: Int]()) { $0[$1, default: 0] += 1 }
+        let tagCounts = items.reduce(into: [String: Int]()) { counts, item in
+            for tag in Set(item.tags) { counts[tag, default: 0] += 1 }
+        }
         var tagOptions = catalogTags.map {
             DashboardFilterOption(id: $0.id.uuidString, name: $0.name, depth: 0,
                                   count: tagCounts[$0.name, default: 0])
@@ -380,12 +647,14 @@ final class MachineBrowserProjectionCache {
     private var lastQuery: MachineBrowserQuery?
     private var lastIDs: [String] = []
     private var lastIndices: [Int] = []
+    private var cachedAttentionScope: DashboardAttentionScope?
     private var cachedDashboardCatalog: DashboardFilterCatalog?
     private var dashboardCatalogTags: [DashboardCatalogTag] = []
     private var dashboardCatalogProjectionBuild = -1
     private(set) var buildCount = 0
     private(set) var filterCount = 0
     private(set) var catalogBuildCount = 0
+    private(set) var attentionScopeBuildCount = 0
 
     func resolve(items: [MachineBrowserItem], groups: [MachineBrowserGroup]) -> MachineBrowserProjection {
         dashboardMetadataInputs = nil
@@ -410,8 +679,10 @@ final class MachineBrowserProjectionCache {
 
     func filteredIDs(_ query: MachineBrowserQuery) -> [String] {
         if lastQuery != query {
-            lastIDs = projection?.filteredIDs(query) ?? []
-            lastIndices = lastIDs.compactMap { projection?.itemIndex(id: $0) }
+            cachedAttentionScope = nil
+            let indices = projection?.filteredIndices(query) ?? []
+            lastIndices = indices
+            lastIDs = indices.map { sourceItems[$0].id }
             lastQuery = query
             filterCount += 1
         }
@@ -497,6 +768,20 @@ final class MachineBrowserProjectionCache {
             tags: tags
         )
         return dashboardResult(catalog: catalog, query: query)
+    }
+
+    func resolveDashboardScope(
+        inputs: [DashboardServerMetadataInput],
+        groups: [MachineBrowserGroup],
+        tags: [DashboardCatalogTag],
+        query: (DashboardFilterCatalog) -> MachineBrowserQuery
+    ) -> (projection: DashboardProjectionResult, scope: DashboardAttentionScope) {
+        let projection = resolveDashboard(inputs: inputs, groups: groups, tags: tags, query: query)
+        if let cachedAttentionScope { return (projection, cachedAttentionScope) }
+        let scope = DashboardAttentionScope(inputs: inputs, indices: projection.indices)
+        cachedAttentionScope = scope
+        attentionScopeBuildCount += 1
+        return (projection, scope)
     }
 
     private func dashboardResult(

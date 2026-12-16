@@ -60,6 +60,11 @@ private extension Notification.Name {
 struct MacUIFixtureCommands: Commands {
     var body: some Commands {
         CommandMenu("QA 控制") {
+            #if SERVERDASH_MAC_QA
+            if let monitoring = MacQAMonitoringFixture.active {
+                MacQAMonitoringMenu(fixture: monitoring)
+            }
+            #endif
             Menu("切换页面") {
                 Button("仪表盘") { MacQAControlActions.perform("page.dashboard") }
                 Button("机器") { MacQAControlActions.perform("page.machines") }
@@ -245,9 +250,16 @@ enum MacUIFixture {
         ProcessInfo.processInfo.arguments.contains(key)
     }
     @MainActor static func makeAppState() -> AppState {
-        AppState(trustCoordinator: HostTrustCoordinator(
+        let clock: any MonitoringClock
+        #if SERVERDASH_MAC_QA
+        clock = MacQAMonitoringFixture.active?.clock ?? SystemMonitoringClock()
+        #else
+        clock = SystemMonitoringClock()
+        #endif
+        return AppState(trustCoordinator: HostTrustCoordinator(
             inspector: { _, _ in throw URLError(.notConnectedToInternet) },
             truster: { _, _ in throw URLError(.notConnectedToInternet) }),
+            monitoringClock: clock,
             portForwardSupervisor: PortForwardSupervisor(),
             terminalRegistry: TerminalSessionRegistry(attachProcess: false), fileServicesEnabled: false)
     }
@@ -262,6 +274,12 @@ enum MacUIFixture {
         context.insert(MachineTagRecord(name: "生产", colorName: "red"))
         context.insert(MachineTagRecord(name: "开发", colorName: "blue"))
         context.insert(MachineTagRecord(name: "暂无主机的标签", colorName: "gray"))
+        #if SERVERDASH_MAC_QA
+        if let monitoring = MacQAMonitoringFixture.active {
+            try monitoring.populate(context, app: app)
+            return
+        }
+        #endif
         // Explicit benchmark size is QA-only; ordinary screenshots keep eight SSH hosts.
         let count = (argument("--fixture-machine-count") ?? argument("--fixture-hosts"))
             .flatMap(Int.init).map { min(1_000, max(0, $0)) }
@@ -602,6 +620,14 @@ struct MacUIFixtureRootView: View {
     var body: some View {
         fixtureContent
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+            #if SERVERDASH_MAC_QA
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                if let monitoring = MacQAMonitoringFixture.active,
+                   MacUIFixture.hasArgument("--fixture-monitoring-trace") {
+                    MacQAMonitoringTrace(fixture: monitoring)
+                }
+            }
+            #endif
             .environment(
                 \.macAccessibilityOverrides,
                 MacAccessibilityOverrides(

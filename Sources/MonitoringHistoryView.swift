@@ -250,7 +250,12 @@ struct MonitoringHistoryView: View {
                 }
             }
         }
+        #if os(macOS)
+        // Leave room for sheet and window controls in a 900 × 620 dashboard.
+        .frame(minWidth: 820, minHeight: 480, idealHeight: 540)
+        #else
         .frame(minWidth: 820, minHeight: 620)
+        #endif
         .task(id: queryIdentity) {
             #if os(macOS)
             selectHistory()

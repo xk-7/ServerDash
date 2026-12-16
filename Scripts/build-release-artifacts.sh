@@ -3,7 +3,7 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${1:-1.0.8}"
+VERSION="${1:-1.0.9}"
 BUILD_ROOT="${ROOT_DIR}/.build/release-${VERSION}"
 DIST_DIR="${ROOT_DIR}/dist/v${VERSION}"
 MAC_DERIVED_DATA="${BUILD_ROOT}/macOS"
@@ -24,6 +24,8 @@ DOCTOR_SCRIPT="${ROOT_DIR}/Scripts/dev-doctor.sh"
 RDP_ENSURE_SCRIPT="${ROOT_DIR}/Scripts/ensure-rdp-dependencies.sh"
 RELEASE_VERIFIER="${ROOT_DIR}/Scripts/verify-ci-release.sh"
 NORMALIZE_PERMISSIONS="${ROOT_DIR}/Scripts/normalize-release-permissions.sh"
+DESTINATIONS="${ROOT_DIR}/Scripts/resolve-release-destinations.py"
+MARK_UTF8="${ROOT_DIR}/Scripts/mark-zip-utf8.py"
 EXPECTED_BUILD="$(awk '$1 == "CURRENT_PROJECT_VERSION:" { value = $2; gsub(/\042/, "", value); print value; exit }' "${ROOT_DIR}/project.yml")"
 
 if [[ ! "${VERSION}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -38,7 +40,7 @@ for directory in "${ROOT_DIR}/.build" "${BUILD_ROOT}" "${ROOT_DIR}/dist"; do
     fi
 done
 
-for tool in xcodegen xcodebuild codesign hdiutil ditto shasum lipo otool; do
+for tool in xcodegen xcodebuild xcrun python3 codesign hdiutil ditto shasum lipo otool; do
     if ! command -v "${tool}" >/dev/null 2>&1; then
         echo "Missing required tool: ${tool}" >&2
         exit 1
@@ -52,17 +54,37 @@ fi
 
 cd "${ROOT_DIR}"
 bash "${DOCTOR_SCRIPT}" --release "${VERSION}"
+python3 -IB "${DESTINATIONS}" --check-devices
 
 if [[ "${REUSE_BUILD:-0}" == "1" ]]; then
     rm -rf \
-        "${DIST_DIR}" \
         "${BUILD_ROOT}/macOS-staging" \
         "${BUILD_ROOT}/ServerDash-iPhone-Simulator" \
         "${BUILD_ROOT}/ServerDash-iPad-Simulator"
 else
-    rm -rf "${BUILD_ROOT}" "${DIST_DIR}"
+    rm -rf "${BUILD_ROOT}"
 fi
-mkdir -p "${BUILD_ROOT}" "${DIST_DIR}"
+mkdir -p "${BUILD_ROOT}"
+
+echo "Resolving the versions pinned by Package.resolved..."
+xcodebuild \
+    -resolvePackageDependencies \
+    -project "${ROOT_DIR}/ServerDash.xcodeproj" \
+    -clonedSourcePackagesDirPath "${PACKAGE_CACHE}" \
+    -onlyUsePackageVersionsFromResolvedFile
+
+# Xcode's scheme destinations require the resolved packages. Check them before
+# building FreeRDP or compiling any app, then use the exact validated devices.
+SIMULATOR_UDIDS="$(python3 -IB "${DESTINATIONS}" "${PACKAGE_CACHE}")"
+read -r IPHONE_UDID IPAD_UDID <<< "${SIMULATOR_UDIDS}"
+if [[ -z "${IPHONE_UDID}" || -z "${IPAD_UDID}" || "${IPHONE_UDID}" == "${IPAD_UDID}" ]]; then
+    echo "Expected distinct validated iPhone and iPad Simulator UDIDs." >&2
+    exit 1
+fi
+
+# A missing Xcode destination must leave previous distribution files intact.
+rm -rf "${DIST_DIR}"
+mkdir -p "${DIST_DIR}"
 
 if [[ "${SERVERDASH_RELEASE_USE_SHARED_RDP_CACHE:-0}" == "1" ]]; then
     echo "WARNING: using the shared RDP cache for a diagnostic release build." >&2
@@ -74,13 +96,6 @@ else
     bash "${RDP_ENSURE_SCRIPT}" ensure --force-source-build
 fi
 bash "${RDP_ENSURE_SCRIPT}" --verify-only --quiet
-
-echo "Resolving the versions pinned by Package.resolved..."
-xcodebuild \
-    -resolvePackageDependencies \
-    -project "${ROOT_DIR}/ServerDash.xcodeproj" \
-    -clonedSourcePackagesDirPath "${PACKAGE_CACHE}" \
-    -onlyUsePackageVersionsFromResolvedFile
 
 xcodebuild \
     -project "${ROOT_DIR}/ServerDash.xcodeproj" \
@@ -138,7 +153,7 @@ xcodebuild \
     -project "${ROOT_DIR}/ServerDash.xcodeproj" \
     -scheme ServerDashMobile \
     -configuration Release \
-    -destination "platform=iOS Simulator,name=iPhone 17 Pro" \
+    -destination "platform=iOS Simulator,id=${IPHONE_UDID}" \
     -derivedDataPath "${IPHONE_DERIVED_DATA}" \
     -clonedSourcePackagesDirPath "${PACKAGE_CACHE}" \
     -skipPackagePluginValidation \
@@ -153,7 +168,7 @@ xcodebuild \
     -project "${ROOT_DIR}/ServerDash.xcodeproj" \
     -scheme ServerDashMobile \
     -configuration Release \
-    -destination "platform=iOS Simulator,name=iPad Air 11-inch (M3)" \
+    -destination "platform=iOS Simulator,id=${IPAD_UDID}" \
     -derivedDataPath "${IPAD_DERIVED_DATA}" \
     -clonedSourcePackagesDirPath "${PACKAGE_CACHE}" \
     -skipPackagePluginValidation \
@@ -208,7 +223,9 @@ for staging in "${IPHONE_STAGING}" "${IPAD_STAGING}"; do
     bash "${NORMALIZE_PERMISSIONS}" "${staging}" "ServerDashMobile.app/ServerDashMobile"
 done
 ditto -c -k --sequesterRsrc --keepParent "${IPHONE_STAGING}" "${IPHONE_ZIP}"
+python3 -IB "${MARK_UTF8}" "${IPHONE_ZIP}"
 ditto -c -k --sequesterRsrc --keepParent "${IPAD_STAGING}" "${IPAD_ZIP}"
+python3 -IB "${MARK_UTF8}" "${IPAD_ZIP}"
 cp "${SOURCE_RELEASE_NOTICE}" "${RELEASE_NOTICE}"
 
 (

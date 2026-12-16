@@ -649,6 +649,526 @@ final class ServerDashMacQAUITests: XCTestCase {
         XCTAssertTrue(alert.buttons["取消"].firstMatch.exists)
     }
 
+    func testDashboardAttentionIntersectsDescendantGroupsTagsAndSearchOncePerHost() {
+        let app = launchAttention()
+        defer { app.terminate() }
+        chooseDashboardMenu("dashboard.groups.filter", item: "生产环境（6）", in: app)
+        assertAttentionCount(4, in: app)
+        let production = app.buttons["筛选标签：生产"].firstMatch
+        XCTAssertTrue(production.waitForExistence(timeout: 5))
+        production.click()
+        assertAttentionCount(3, in: app)
+        searchDashboard("alpha", in: app)
+        assertAttentionCount(2, in: app)
+        app.buttons["dashboard.attention.toggle"].firstMatch.click()
+
+        // The primary is in a child group and has the same tag twice.
+        assertVisibleCount(2, in: app)
+        let primary = card("detail", 1, in: app)
+        let replica = card("detail", 2, in: app)
+        XCTAssertTrue(primary.waitForExistence(timeout: 5))
+        XCTAssertTrue(replica.waitForExistence(timeout: 5))
+        XCTAssertEqual(app.descendants(matching: primary.elementType).matching(identifier: primary.identifier).count, 1)
+        XCTAssertTrue(primary.frame.maxX <= replica.frame.minX || primary.frame.maxY <= replica.frame.minY,
+                      "Filtering must preserve name order across rows and columns.")
+        XCTAssertTrue(waitForNonExistence(card("detail", 6, in: app)))
+        XCTAssertFalse(card("detail", 7, in: app).exists)
+        assertRetryCount(2, in: app)
+    }
+
+    func testDashboardAttentionReplacesPausedFilterAndCanBeReplacedByIt() {
+        let app = launchAttention()
+        defer { app.terminate() }
+        chooseDashboardMenu("dashboard.monitoring.filter", item: "已暂停监控", in: app)
+        assertStatus("自动监控已暂停", host: 7, in: app)
+        XCTAssertFalse(card("detail", 1, in: app).exists)
+        assertVisibleCount(1, in: app)
+        assertAttentionCount(5, in: app)
+        assertRetryCount(0, in: app)
+        app.buttons["dashboard.attention.toggle"].firstMatch.click()
+        assertStatus("采集超时", host: 1, in: app)
+        XCTAssertFalse(card("detail", 7, in: app).exists)
+        assertVisibleCount(5, in: app)
+        assertRetryCount(3, in: app)
+        chooseDashboardMenu("dashboard.monitoring.filter", item: "已暂停监控", in: app)
+        assertStatus("自动监控已暂停", host: 7, in: app)
+        XCTAssertFalse(card("detail", 1, in: app).exists)
+        assertVisibleCount(1, in: app)
+    }
+
+    func testDashboardAttentionEmptyResultsClearAtMinimumWidthInBothAppearances() {
+        for theme in ["light", "dark"] {
+            let app = launchAttention(width: 900, theme: theme, trace: false)
+            defer { app.terminate() }
+            assertWindow(in: app, minimumWidth: 895, minimumHeight: 615)
+            guard let toggle = dashboardControl("dashboard.attention.toggle", in: app),
+                  let retry = dashboardControl("dashboard.attention.retry", in: app) else {
+                return XCTFail("Expected one actionable attention button and one retry button in the toolbar.")
+            }
+            XCTAssertTrue(waitForHittable(toggle, timeout: 5))
+            XCTAssertTrue(retry.isHittable)
+            XCTAssertTrue(dashboardControl("dashboard.refresh.all", in: app)?.isHittable == true,
+                          "Refresh All must be enabled and hittable inside the 900×620 window.")
+            XCTAssertTrue(dashboardControl("dashboard.refresh.options", in: app)?.isHittable == true,
+                          "The refresh menu must be enabled and hittable inside the 900×620 window.")
+            toggle.click()
+            searchDashboard("nomatch", in: app)
+            assertAttentionCount(0, in: app, using: toggle)
+            assertRetryCount(0, in: app, using: retry)
+            let empty = app.descendants(matching: .any).matching(identifier: "dashboard.attention.empty").element
+            XCTAssertTrue(empty.waitForExistence(timeout: 5))
+            let clear = app.buttons.matching(identifier: "dashboard.attention.clear").element
+            XCTAssertTrue(clear.waitForExistence(timeout: 5))
+            XCTAssertTrue(waitForHittable(clear, timeout: 5),
+                          "Clear filters is outside the content area at \(app.windows.firstMatch.frame)")
+            clear.click()
+            assertAttentionCount(5, in: app, using: toggle)
+            XCTAssertTrue(waitForNonExistence(empty))
+            let search = app.textFields.matching(identifier: "dashboard.browser.search").element
+            XCTAssertTrue(search.exists)
+            // AppKit may expose an empty text field with no AXValue.
+            if let value = search.value { XCTAssertEqual(value as? String, "") }
+        }
+    }
+
+    func testDashboardAttentionSingleRetryKeepsFailureAndOldDataUntilNewSample() {
+        let app = launchAttention("held")
+        defer { app.terminate() }
+        searchDashboard("primary", in: app)
+        assertAttentionCount(1, in: app)
+        assertStatus("采集超时", host: 1, in: app)
+        let retained = card("retained", 1, in: app)
+        XCTAssertTrue(waitForLabel("旧数据", on: retained, timeout: 5))
+        XCTAssertTrue(waitForLabel("上次成功", on: card("lastSuccess", 1, in: app), timeout: 5))
+        let retry = card("retry", 1, in: app)
+        XCTAssertTrue(waitForHittable(retry, timeout: 5))
+        retry.click()
+        XCTAssertTrue(card("busy", 1, in: app).waitForExistence(timeout: 5))
+        XCTAssertFalse(retry.isEnabled)
+        assertStatus("采集超时", host: 1, in: app)
+        XCTAssertTrue(retained.exists)
+        assertAttentionCount(1, in: app)
+        assertRetryCount(0, in: app)
+        assertTrace("手动：2,1,1,1,1,1,0,0", in: app)
+        monitoringCommand("返回空结果", in: app)
+        assertStatus("采集数据无效", host: 1, in: app)
+        assertAttentionCount(1, in: app)
+        assertRetryCount(1, in: app)
+        XCTAssertTrue(retained.exists)
+        XCTAssertTrue(retry.isEnabled)
+        retry.click()
+        assertStatus("采集正常", host: 1, in: app)
+        assertAttentionCount(0, in: app)
+        XCTAssertFalse(retained.exists)
+        XCTAssertFalse(retry.exists)
+        assertTrace("手动：3,1,1,1,1,1,0,0", in: app)
+    }
+
+    func testDashboardAttentionBatchFreezesEligibleTargetsAcrossSearchChanges() {
+        let app = launchAttention("held")
+        defer { app.terminate() }
+        searchDashboard("alpha", in: app)
+        app.buttons["dashboard.attention.toggle"].firstMatch.click()
+        assertAttentionCount(4, in: app)
+        assertRetryCount(2, in: app)
+        app.buttons["dashboard.attention.retry"].firstMatch.click()
+        assertTrace("手动：2,2,1,1,1,1,0,0", in: app)
+        assertAttentionCount(4, in: app)
+        assertRetryCount(0, in: app)
+        XCTAssertTrue(card("busy", 1, in: app).exists)
+        XCTAssertTrue(card("busy", 2, in: app).exists)
+        searchDashboard("beta", in: app)
+        assertAttentionCount(1, in: app)
+        assertRetryCount(1, in: app)
+        assertStatus("采集失败", host: 5, in: app)
+        XCTAssertFalse(app.windows.firstMatch.debugDescription.contains("qa-private-output"))
+        monitoringCommand("完成采集", in: app)
+        let result = app.descendants(matching: .any)["dashboard.attention.result"].firstMatch
+        XCTAssertTrue(waitForLabel("成功 2 台 · 未成功 0 台 · 跳过 2 台", on: result, timeout: 5))
+        searchDashboard("alpha", in: app)
+        assertAttentionCount(2, in: app)
+        assertRetryCount(0, in: app)
+        assertStatus("认证失败", host: 3, in: app)
+        assertStatus("主机指纹已变化", host: 4, in: app)
+        XCTAssertFalse(card("detail", 1, in: app).exists)
+        XCTAssertFalse(card("detail", 2, in: app).exists)
+        assertTrace("手动：2,2,1,1,1,1,0,0", in: app)
+    }
+
+    func testDashboardAttentionMarksBothMissingAndOldSamplesExactlyAtSixtySeconds() {
+        let app = launchAttention("time")
+        defer { app.terminate() }
+        assertStatus("等待首次采集", host: 8, in: app)
+        XCTAssertTrue(waitForLabel("尚无成功记录", on: card("lastSuccess", 8, in: app), timeout: 5))
+        advanceClock(59, to: 59, mode: "自动", count: 0, in: app)
+        assertAttentionCount(0, in: app)
+        assertStatus("等待首次采集", host: 8, in: app)
+        advanceClock(1, to: 60, mode: "自动", count: 2, in: app)
+        assertAttentionCount(2, in: app)
+        assertRetryCount(2, in: app)
+        assertStatus("数据已过期", host: 1, in: app)
+        assertStatus("数据已过期", host: 8, in: app)
+        XCTAssertTrue(card("retained", 1, in: app).exists)
+        XCTAssertFalse(card("retained", 8, in: app).exists)
+    }
+
+    func testDashboardAttentionManualModeSuppressesAgingAndAutomaticModeGetsFreshGrace() {
+        let app = launchAttention("time")
+        defer { app.terminate() }
+        monitoringCommand("手动刷新模式", in: app)
+        assertEvaluation(at: 0, mode: "手动", count: 0, in: app)
+        advanceClock(60, to: 60, mode: "手动", count: 0, in: app)
+        advanceClock(60, to: 120, mode: "手动", count: 0, in: app)
+        assertAttentionCount(0, in: app)
+        assertStatus("等待首次采集", host: 8, in: app)
+        monitoringCommand("自动刷新模式", in: app)
+        assertEvaluation(at: 120, mode: "自动", count: 0, in: app)
+        advanceClock(59, to: 179, mode: "自动", count: 0, in: app)
+        assertAttentionCount(0, in: app)
+        advanceClock(1, to: 180, mode: "自动", count: 2, in: app)
+        assertAttentionCount(2, in: app)
+    }
+
+    func testDashboardAttentionOfflineAndSleepRestartGraceWithoutCreatingFailures() {
+        let app = launchAttention("time")
+        defer { app.terminate() }
+        advanceClock(59, to: 59, mode: "自动", count: 0, in: app)
+        monitoringCommand("本机离线", in: app)
+        let offline = app.descendants(matching: .any)["dashboard.attention.offline"].firstMatch
+        XCTAssertTrue(offline.waitForExistence(timeout: 5))
+        advanceClock(60, to: 119, mode: "离线", count: 0, in: app)
+        assertAttentionCount(0, in: app)
+        monitoringCommand("恢复联网", in: app)
+        XCTAssertTrue(waitForNonExistence(offline))
+        advanceClock(59, to: 178, mode: "自动", count: 0, in: app)
+        assertAttentionCount(0, in: app)
+        monitoringCommand("模拟睡眠", in: app)
+        let refresh = app.buttons["dashboard.refresh.all"].firstMatch
+        let disabled = XCTNSPredicateExpectation(
+            predicate: NSPredicate(format: "exists == true AND enabled == false"), object: refresh
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [disabled], timeout: 5), .completed)
+        advanceClock(60, to: 238, mode: "睡眠", count: 0, in: app)
+        assertAttentionCount(0, in: app)
+        monitoringCommand("模拟唤醒", in: app)
+        assertEvaluation(at: 238, mode: "自动", count: 0, in: app)
+        advanceClock(59, to: 297, mode: "自动", count: 0, in: app)
+        assertAttentionCount(0, in: app)
+        advanceClock(1, to: 298, mode: "自动", count: 2, in: app)
+        assertAttentionCount(2, in: app)
+    }
+
+    func testDashboardAttentionLocalOutageShowsOneNoticeAndKeepsExistingFailures() {
+        let app = launchAttention()
+        defer { app.terminate() }
+        monitoringCommand("本机离线", in: app)
+        let notices = app.descendants(matching: .any).matching(identifier: "dashboard.attention.offline")
+        XCTAssertTrue(notices.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(notices.count, 1)
+        assertAttentionCount(5, in: app)
+        assertRetryCount(0, in: app)
+        assertStatus("采集超时", host: 1, in: app)
+        let retry = card("retry", 1, in: app)
+        XCTAssertTrue(retry.exists)
+        XCTAssertFalse(retry.isEnabled)
+        XCTAssertFalse(app.buttons["dashboard.refresh.all"].firstMatch.isEnabled)
+        monitoringCommand("恢复联网", in: app)
+        XCTAssertTrue(waitForNonExistence(notices.firstMatch))
+        assertAttentionCount(5, in: app)
+        assertRetryCount(3, in: app)
+        XCTAssertTrue(retry.isEnabled)
+        assertTrace("手动：1,1,1,1,1,1,0,0", in: app)
+    }
+
+    func testDashboardAttentionPausedHostRefreshesOnceWhileProtectedHostsStayParked() {
+        let app = launchAttention()
+        defer { app.terminate() }
+        searchDashboard("paused", in: app)
+        assertStatus("自动监控已暂停", host: 7, in: app)
+        assertAttentionCount(0, in: app)
+        assertRetryCount(0, in: app)
+        card("refresh", 7, in: app).click()
+        assertTrace("手动：1,1,1,1,1,1,1,0", in: app)
+        XCTAssertTrue(waitForLabel("上次成功", on: card("lastSuccess", 7, in: app), timeout: 5))
+        monitoringCommand("自动刷新模式", in: app)
+        // Observe two real scheduled collections on a healthy peer. The
+        // authentication, changed-key and paused hosts must still be untouched.
+        let trace = app.staticTexts["macqa.monitoring.trace"].firstMatch
+        let deadline = ContinuousClock.now.advanced(by: .seconds(12))
+        var counts: [Int] = []
+        repeat {
+            let text = (trace.value as? String).flatMap { $0.isEmpty ? nil : $0 } ?? trace.label
+            counts = fixtureState("自动", from: text)?.split(separator: ",").compactMap { Int($0) } ?? []
+            if counts.count == 8, counts[5] >= 2 { break }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        } while ContinuousClock.now < deadline
+        guard counts.count == 8 else { return XCTFail("Missing transport counts: \(counts)") }
+        XCTAssertGreaterThanOrEqual(counts[5], 2)
+        XCTAssertEqual([counts[2], counts[3], counts[6]], [0, 0, 0])
+        assertStatus("自动监控已暂停", host: 7, in: app)
+        assertTrace("手动：1,1,1,1,1,1,1,0", in: app)
+    }
+
+    func testDashboardAttentionAuthenticationOffersEditorWithoutRetrying() {
+        let app = launchAttention()
+        defer { app.terminate() }
+        searchDashboard("login", in: app)
+        assertAttentionCount(1, in: app)
+        assertStatus("认证失败", host: 3, in: app)
+        assertRetryCount(0, in: app)
+        XCTAssertFalse(card("retry", 3, in: app).exists)
+        card("credentials", 3, in: app).click()
+        let sheet = assertSheet("mac.editor.server", title: "编辑服务器",
+                                actionIdentifier: "mac.editor.server.save", in: app)
+        XCTAssertEqual(sheet.textFields["mac.editor.server.host"].firstMatch.value as? String, "192.0.2.13")
+        sheet.buttons["mac.editor.server.cancel"].firstMatch.click()
+        XCTAssertTrue(waitForNonExistence(sheet))
+        assertStatus("认证失败", host: 3, in: app)
+        assertTrace("手动：1,1,1,1,1,1,0,0", in: app)
+    }
+
+    // The UI covers navigation, prompt visibility and collection counts.
+    // MonitoringNoninteractiveTrustTests checks the actual trust writer.
+    func testDashboardAttentionChangedFingerprintOpensEmptyTrustListWithoutTrusting() {
+        let app = launchAttention()
+        defer { app.terminate() }
+        searchDashboard("keys", in: app)
+        assertAttentionCount(1, in: app)
+        assertStatus("主机指纹已变化", host: 4, in: app)
+        assertRetryCount(0, in: app)
+        XCTAssertFalse(card("retry", 4, in: app).exists)
+        XCTAssertFalse(app.windows.firstMatch.debugDescription.contains("qa-private-"))
+        card("trustedHosts", 4, in: app).click()
+        XCTAssertTrue(app.staticTexts["还没有可信主机"].firstMatch.waitForExistence(timeout: 5))
+        XCTAssertEqual(app.sheets.count, 0)
+        XCTAssertEqual(app.alerts.count, 0)
+        assertTrace("手动：1,1,1,1,1,1,0,0", in: app)
+    }
+
+    func testDashboardAttentionFingerprintReviewOpensDetailsBeforeExplicitSingleRefresh() {
+        let app = launchAttention()
+        defer { app.terminate() }
+        searchDashboard("keys", in: app)
+        assertStatus("主机指纹已变化", host: 4, in: app)
+        let review = card("review", 4, in: app)
+        XCTAssertTrue(waitForLabel("手动刷新并核对指纹", on: review, timeout: 5))
+        review.click()
+        let refresh = app.buttons["monitor.refresh"].firstMatch
+        XCTAssertTrue(refresh.waitForExistence(timeout: 5))
+        XCTAssertTrue(waitForHittable(refresh, timeout: 5))
+        XCTAssertTrue(refresh.isEnabled)
+        assertTrace("手动：1,1,1,1,1,1,0,0", in: app)
+        assertTrace("自动：0,0,0,0,0,0,0,0", in: app)
+        XCTAssertEqual(app.sheets.count, 0)
+        XCTAssertEqual(app.alerts.count, 0)
+        XCTAssertTrue(refresh.isEnabled)
+        refresh.click()
+        assertTrace("手动：1,1,1,2,1,1,0,0", in: app)
+        assertTrace("自动：0,0,0,0,0,0,0,0", in: app)
+        XCTAssertFalse(app.windows.firstMatch.debugDescription.contains("qa-private-"))
+    }
+
+    func testDashboardAttentionLegacyRefreshMenuAndShortcutsRemainGlobalAndSafe() {
+        for keyboard in [false, true] {
+            let app = launchAttention()
+            defer { app.terminate() }
+            searchDashboard("primary", in: app)
+            assertAttentionCount(1, in: app)
+            if keyboard {
+                app.typeKey("r", modifierFlags: [.command, .shift])
+            } else {
+                chooseDashboardMenu("dashboard.refresh.options", item: "仅重试失败的监控", in: app)
+            }
+            assertTrace("手动：2,2,1,1,2,1,0,0", in: app)
+            assertAttentionCount(0, in: app)
+            if keyboard {
+                app.typeKey("r", modifierFlags: .command)
+            } else {
+                app.buttons["dashboard.refresh.all"].firstMatch.click()
+            }
+            assertTrace("手动：3,3,1,1,3,2,1,1", in: app)
+            searchDashboard("alpha", in: app)
+            assertAttentionCount(2, in: app)
+            assertRetryCount(0, in: app)
+            XCTAssertEqual(app.alerts.count, 0)
+        }
+    }
+
+    func testDashboardAttentionOldSampleStillOpensHistoryAfterCollectionFailure() {
+        let app = launchAttention()
+        defer { app.terminate() }
+        searchDashboard("primary", in: app)
+        assertStatus("采集超时", host: 1, in: app)
+        card("history", 1, in: app).click()
+        let sheet = app.sheets.firstMatch
+        XCTAssertTrue(sheet.waitForExistence(timeout: 5))
+        XCTAssertTrue(sheet.descendants(matching: .any)["history.chart"].firstMatch.waitForExistence(timeout: 10))
+        sheet.buttons["完成"].firstMatch.click()
+        XCTAssertTrue(waitForNonExistence(sheet))
+        assertStatus("采集超时", host: 1, in: app)
+        assertTrace("手动：1,1,1,1,1,1,0,0", in: app)
+    }
+
+    private func launchAttention(
+        _ scenario: String = "mixed", width: Int = 1440, theme: String = "light", trace: Bool = true
+    ) -> XCUIApplication {
+        // Each launch has its own script, QA defaults and window scene. A
+        // restored search field would silently change the initial query scope.
+        let arguments = ["--fixture-attention", scenario, "-ApplePersistenceIgnoreState", "YES"]
+            + (trace ? ["--fixture-monitoring-trace"] : [])
+        let app = launch(page: "dashboard", width: width, height: width == 900 ? 620 : 900,
+                         theme: theme, extraArguments: arguments)
+        if trace && scenario != "time" {
+            assertTrace("手动：1,1,1,1,1,1,0,0", in: app)
+        } else if trace {
+            assertEvaluation(at: 0, mode: "自动", count: 0, in: app)
+        }
+        assertAttentionCount(scenario == "time" ? 0 : 5, in: app)
+        return app
+    }
+
+    private func card(_ part: String, _ host: Int, in app: XCUIApplication) -> XCUIElement {
+        let id = "dashboard.card.\(part).00000000-0000-4000-8000-00000000000\(host)"
+        return app.descendants(matching: .any)[id].firstMatch
+    }
+
+    private func assertStatus(_ text: String, host: Int, in app: XCUIApplication,
+                              file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(waitForLabel(text, on: card("status", host, in: app), timeout: 5),
+                      "Expected host \(host) to show \(text).", file: file, line: line)
+    }
+
+    private func assertTrace(_ text: String, in app: XCUIApplication,
+                             file: StaticString = #filePath, line: UInt = #line) {
+        let trace = app.staticTexts["macqa.monitoring.trace"].firstMatch
+        XCTAssertTrue(waitForLabel(text, on: trace, timeout: 10),
+                      "Expected the offline transport trace to include \(text).", file: file, line: line)
+    }
+
+    private func assertVisibleCount(_ count: Int, in app: XCUIApplication,
+                                    file: StaticString = #filePath, line: UInt = #line) {
+        let visible = app.staticTexts["dashboard.visible.count"].firstMatch
+        XCTAssertTrue(waitForLabel("\(count) / 8 台", on: visible, timeout: 5),
+                      "Unexpected full result count for the eight-host fixture.", file: file, line: line)
+    }
+
+    private func assertAttentionCount(_ count: Int, in app: XCUIApplication, using button: XCUIElement? = nil,
+                                      file: StaticString = #filePath, line: UInt = #line) {
+        let toggle = button ?? app.buttons["dashboard.attention.toggle"].firstMatch
+        XCTAssertTrue(waitForLabel("需要处理（\(count)）", on: toggle, timeout: 10),
+                      "Expected \(count) unique hosts needing attention.", file: file, line: line)
+    }
+
+    private func assertRetryCount(_ count: Int, in app: XCUIApplication, using button: XCUIElement? = nil,
+                                  file: StaticString = #filePath, line: UInt = #line) {
+        let retry = button ?? app.buttons["dashboard.attention.retry"].firstMatch
+        XCTAssertTrue(waitForLabel("重试当前范围（\(count)）", on: retry, timeout: 5),
+                      "Expected \(count) eligible retries.", file: file, line: line)
+        XCTAssertEqual(retry.isEnabled, count > 0, file: file, line: line)
+    }
+
+    private func dashboardControl(_ identifier: String, in app: XCUIApplication) -> XCUIElement? {
+        let isButton = ["dashboard.refresh.all", "dashboard.attention.toggle", "dashboard.attention.retry"]
+            .contains(identifier)
+        let roles: [XCUIElement.ElementType] = isButton
+            ? [.button] : [.menuButton, .popUpButton, .toolbarButton, .button]
+        let match = NSPredicate(format: "identifier == %@ AND elementType IN %@", identifier, roles.map(\.rawValue))
+        let window = app.windows.containing(.textField, identifier: "dashboard.browser.search").element
+        guard window.waitForExistence(timeout: 5) else { return nil }
+        let controls = app.descendants(matching: .any).matching(match)
+        let buttons = isButton ? window.toolbars.descendants(matching: .button).matching(match) : nil
+        return dashboardAction(controls, inside: window.frame.intersection(CGDisplayBounds(CGMainDisplayID())),
+                               toolbarButtons: buttons)
+    }
+
+    private func dashboardAction(_ targets: XCUIElementQuery, inside bounds: CGRect,
+                                 toolbarButtons: XCUIElementQuery? = nil,
+                                 via submenu: XCUIElementQuery? = nil) -> XCUIElement? {
+        func actionable(_ query: XCUIElementQuery) -> [XCUIElement] {
+            query.allElementsBoundByIndex.filter { element in
+                guard element.exists, element.isEnabled, element.isHittable else { return false }
+                let frame = element.frame
+                return !frame.isEmpty && bounds.contains(frame)
+            }
+        }
+
+        // Closed Picker submenus and the app's main menu can expose hidden namesakes.
+        // Observe the actual hit targets, opening a visible parent at most once.
+        let deadline = ContinuousClock.now + .seconds(5)
+        var pendingSubmenu = submenu
+        repeat {
+            let hits = actionable(targets)
+            if hits.count == 1 { return hits[0] }
+            if !hits.isEmpty {
+                // AppKit can expose both the toolbar wrapper and its SwiftUI button.
+                // Only a direct same-ID button child accounts for a second hit.
+                guard hits.count == 2, let toolbarButtons else { return nil }
+                let buttons = actionable(toolbarButtons)
+                guard buttons.count == 2 else { return nil }
+                let inner = buttons.flatMap { parent in
+                    actionable(parent.children(matching: .button).matching(
+                        NSPredicate(format: "identifier == %@", parent.identifier)
+                    ))
+                }
+                return inner.count == 1 ? inner[0] : nil
+            }
+            if let parent = pendingSubmenu {
+                let triggers = actionable(parent)
+                guard triggers.count <= 1 else { return nil }
+                if triggers.count == 1 {
+                    pendingSubmenu = nil
+                    triggers[0].click()
+                }
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        } while ContinuousClock.now < deadline
+        return nil
+    }
+
+    private func chooseDashboardMenu(_ identifier: String, item: String, in app: XCUIApplication,
+                                     file: StaticString = #filePath, line: UInt = #line) {
+        guard let menu = dashboardControl(identifier, in: app) else {
+            return XCTFail("Expected one visible menu control for \(identifier).", file: file, line: line)
+        }
+        XCTAssertTrue(menu.exists && menu.isHittable, file: file, line: line)
+        menu.click()
+        let choices = app.menuItems.matching(named(item))
+        let submenus = ["dashboard.groups.filter": "分组", "dashboard.monitoring.filter": "监控范围"]
+        let parent = submenus[identifier].map { app.menuItems.matching(named($0)) }
+        // A native popup can extend beyond the app window, but must be on screen.
+        guard let choice = dashboardAction(choices, inside: CGDisplayBounds(CGMainDisplayID()), via: parent) else {
+            return XCTFail("Expected one active menu item \(item) for \(identifier).", file: file, line: line)
+        }
+        XCTAssertTrue(choice.exists && choice.isHittable, file: file, line: line)
+        choice.click()
+    }
+
+    private func searchDashboard(_ text: String, in app: XCUIApplication) {
+        let search = app.textFields["dashboard.browser.search"].firstMatch
+        XCTAssertTrue(search.waitForExistence(timeout: 5))
+        app.typeKey("f", modifierFlags: .command)
+        app.typeKey("a", modifierFlags: .command)
+        typeKeys(text, in: app)
+        XCTAssertEqual(search.value as? String, text)
+    }
+
+    private func monitoringCommand(_ command: String, in app: XCUIApplication) {
+        app.menuBars.menuBarItems["QA 控制"].click()
+        app.menuItems["监控采集"].click()
+        app.menuItems[command].click()
+    }
+
+    private func assertEvaluation(at elapsed: Int, mode: String, count: Int, in app: XCUIApplication,
+                                  file: StaticString = #filePath, line: UInt = #line) {
+        assertTrace("判定：\(elapsed)/\(mode)/\(count)；网格：\(count)", in: app, file: file, line: line)
+    }
+
+    private func advanceClock(_ seconds: Int, to elapsed: Int, mode: String, count: Int, in app: XCUIApplication) {
+        monitoringCommand("推进 \(seconds) 秒", in: app)
+        assertTrace("时钟：\(elapsed)", in: app)
+        assertEvaluation(at: elapsed, mode: mode, count: count, in: app)
+    }
+
     private func launch(
         page: String,
         width: Int = 900,

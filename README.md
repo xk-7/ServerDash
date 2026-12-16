@@ -81,6 +81,7 @@ Mixed-protocol host configuration files can also be exported/imported locally wi
 - Docker version, container states, images, and runtime details.
 - Reorderable and hideable monitoring cards with automatic capability-based visibility.
 - Shared dashboard/machine search, group/tag/monitoring filters, and name/group/creation-date sorting on all three platforms. Space-separated terms match across names, addresses, usernames, tags, and notes without changing monitoring scope. Retry failed monitoring from the Mac toolbar (`⌘⇧R`).
+- In the 1.0.9 Mac candidate, **Needs attention** counts monitored SSH hosts with failed or overdue samples in the current group, tag and search results. Retry one host or the eligible hosts in those results. Scoped retries and both fleet shortcuts skip busy hosts and hosts awaiting credential, Keychain or host-key review. Only Refresh All (⌘R) includes paused hosts for a one-time refresh. Retry Failed (⇧⌘R) covers enabled monitors with collection failures across the fleet.
 - On Mac, `⌘F` focuses dashboard or machine search, preserving input and focus across window resizing. Multi-selected SSH hosts can enable or pause automatic monitoring together; pausing retains snapshots, history, and sessions, and still allows a single manual refresh.
 - Capability probing, SSH latency, last-success timestamps, data age, and stale-data indicators.
 - The Mac monitoring coordinator provides per-server deduplication, priority scheduling, capped retry backoff, low-power behavior, and configurable 1–60 second refresh intervals or manual mode.
@@ -224,6 +225,8 @@ The project uses local `Vendor/SwiftTerm`, `Vendor/Citadel`, `Vendor/swift-nio-s
 
 ## Development Status
 
+Version **1.0.9 (build 14)** is an unreleased candidate. It adds the Mac dashboard filter and safe retries, checks both named Simulator destinations before compilation and fixes UTF-8 filenames in Simulator ZIPs. The downloads above point to the published version. See the [candidate notes](Docs/RELEASE_NOTES_1.0.9.md).
+
 Version 1.0.8 (build 13) improves how the connection route, SSH tunnel, batch command and GIF export sheets fit in smaller Mac windows. It also gives the terminal workspace, appearance settings and preview distinct accessibility labels. The packaging script standardizes file permissions on the copies used for the DMG and Simulator ZIPs. Mobile features and Mac RDP dependencies are unchanged from 1.0.7. See the [1.0.8 release notes](Docs/RELEASE_NOTES_1.0.8.md).
 
 Version 1.0.7 (build 12) was a security maintenance update for macOS RDP. It upgraded FreeRDP/WinPR from 3.31.0 to 3.34.2 and OpenSSL from 3.5.8 to 3.5.10 (3.5 LTS), incorporating published upstream security fixes. The enabled RDP build options and channels matched 1.0.6. The v1.0.6 DMG contains the older libraries, so use 1.0.7 or later for RDP. RDP remains in development and has not been tested against a real Windows host. See the [1.0.7 release notes](Docs/RELEASE_NOTES_1.0.7.md), [RDP acceptance record](Docs/RDP_QA.md) and [v1.0.7 release page](https://github.com/xk-7/ServerDash/releases/tag/v1.0.7).
@@ -343,10 +346,10 @@ branch, and legacy-worktree overrides are listed by the
 Build the macOS, iPhone Simulator, and iPad Simulator GitHub Release artifacts, plus an unsigned iOS Device Release compile check:
 
 ```bash
-./Scripts/build-release-artifacts.sh 1.0.8
+./Scripts/build-release-artifacts.sh 1.0.9
 ```
 
-Artifacts and SHA-256 checksums are written to `dist/v1.0.8/`. See the [Simulator installation guide](Docs/SIMULATOR_INSTALL.md) for the mobile ZIP files and the [1.0.8 release notes](Docs/RELEASE_NOTES_1.0.8.md) for the changes and verification scope.
+The build requires available **iPhone 17 Pro** and **iPad Air 11-inch (M3)** Simulator destinations on compatible iOS runtimes. The script selects each by UDID and stops if either is missing. It writes artifacts and SHA-256 checksums to `dist/v1.0.9/`. See the [Simulator installation guide](Docs/SIMULATOR_INSTALL.md) and [1.0.9 candidate notes](Docs/RELEASE_NOTES_1.0.9.md).
 
 ## Project Layout
 

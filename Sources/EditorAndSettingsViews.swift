@@ -241,8 +241,9 @@ struct ServerEditorView: View {
         _authentication = State(initialValue: server?.authentication ?? .privateKey)
         _selectedIdentityID = State(initialValue: server?.identityID)
         _privateKeyPath = State(initialValue: server?.privateKeyPath ?? "")
-        _hasStoredPassword = State(initialValue: KeychainService.hasPassword(for: credentialID))
-        _hasStoredPassphrase = State(initialValue: KeychainService.hasSecret(
+        // Opening a synthetic host for inspection must not query the machine's Keychain.
+        _hasStoredPassword = State(initialValue: !MacUIFixture.isEnabled && KeychainService.hasPassword(for: credentialID))
+        _hasStoredPassphrase = State(initialValue: !MacUIFixture.isEnabled && KeychainService.hasSecret(
             account: KeychainService.passphraseAccount(for: credentialID)
         ))
         _groupName = State(initialValue: server?.groupName ?? "默认分组")

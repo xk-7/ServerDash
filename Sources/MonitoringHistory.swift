@@ -2,12 +2,29 @@
 @preconcurrency import SwiftData
 
 protocol MonitoringClock: Sendable {
+    /// Calendar time for recorded samples and history.
     func now() -> Date
+    /// Comparable only within this clock. Never persist scheduler deadlines.
+    func scheduleNow() -> Date
     func sleep(for duration: TimeInterval) async throws
 }
 
+extension MonitoringClock {
+    // A deterministic test clock can advance both timelines together.
+    func scheduleNow() -> Date { now() }
+}
+
 struct SystemMonitoringClock: MonitoringClock {
+    private let origin = (date: Date(), instant: ContinuousClock.now)
+
     func now() -> Date { Date() }
+
+    func scheduleNow() -> Date {
+        // Task.sleep uses the continuous clock too. A calendar correction must
+        // neither stall the dispatch limiter nor expire a fleet immediately.
+        let elapsed = origin.instant.duration(to: .now).components
+        return origin.date.addingTimeInterval(Double(elapsed.seconds) + Double(elapsed.attoseconds) / 1e18)
+    }
 
     func sleep(for duration: TimeInterval) async throws {
         try await Task.sleep(for: .seconds(max(0, duration)))
