@@ -414,4 +414,16 @@ SFTP 重试和监控调度的新增测试主要使用注入执行器与受控 ac
 
 在 GitHub Actions 的 **macOS → Run workflow** 选择待验收分支，勾选 **Run the full signed ServerDashMacQA UI suite**。也可在仓库中执行 `gh workflow run macos.yml --ref '验收分支名' -f 'run_mac_ui=true'`。默认关闭，推送和拉取请求不会运行这一步。
 
-在 **Strict build and tests → Run signed Mac UI tests** 确认该步骤执行成功。它在同一台临时托管 Mac 上配置屏幕，用独立的 DerivedData 构建并验证 ad-hoc 签名，串行执行整个 `ServerDashMacQA` 方案。结果必须与测试源码中的方法一一对应，当前 25 项均须通过，不能重复或跳过。新增方法也会纳入核对。日志只报告阶段、屏幕尺寸、退出码、测试计数和源码内的失败方法名，不上传 UI 原始日志、截图或结果包。
+在 **Strict build and tests → Run signed Mac UI tests** 确认该步骤执行成功。它在同一台临时托管 Mac 上配置屏幕，用独立的 DerivedData 构建并验证 ad-hoc 签名，串行执行整个 `ServerDashMacQA` 方案。结果必须与测试源码中的方法一一对应，1.0.9 候选版的 25 项原有测试和 14 项新增测试均须通过，不能重复或跳过。新增方法也会纳入核对。日志只报告阶段、屏幕尺寸、退出码、测试计数和源码内的失败方法名，不上传 UI 原始日志、截图或结果包。
+
+### 1.0.9 候选版仪表盘验收要点
+
+仅在隔离的 `ServerDashMacQA` 中配合 `--fixture-page dashboard` 使用以下场景。夹具向监控调度器提供样例采集结果或可控时间，筛选、计数、按钮和重试仍由应用代码处理。以下是待核对的行为。
+
+| 参数 | 核对内容 |
+| --- | --- |
+| `--fixture-attention mixed` | 分组含子组、标签和搜索取交集。切换“已暂停”和“需要处理”，核对空结果、离线提示、凭据及指纹入口、旧菜单和历史。 |
+| `--fixture-attention held` | 发起重试后保留旧值和原因。处理中切换筛选，检查请求集合固定，同一台主机只提交一次。 |
+| `--fixture-attention time` | 用可控时钟推进至第 59 和第 60 秒，覆盖尚无样本、已有样本、手动模式、恢复自动监控以及离线与睡眠重叠的情况。 |
+
+检查 900 × 620 和较大窗口的浅色与深色布局。通过控件的辅助功能标识和标签核对重试、凭据检查、可信主机、详情与历史入口。使用 `--fixture-monitoring-trace` 查看各样例主机的实际采集次数，确认受保护的主机未被自动或批量重试。完整 VoiceOver 操作仍需独立人工检查。

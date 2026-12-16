@@ -330,7 +330,7 @@ jobs:
                   if name in expected and node["result"] == "Failed":
                       print("Failed", name)
           n = len(expected)
-          passed = (n >= 25 and n == len(methods) and counts == [n, n, 0, 0, 0]
+          passed = (n >= 39 and n == len(methods) and counts == [n, n, 0, 0, 0]
                     and summary["result"] == "Passed" and summary.get("testFailures") in (None, [])
                     and sorted(cases) == [(name, "Passed") for name in sorted(expected)])
           sys.exit(0 if passed else 1)
