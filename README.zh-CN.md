@@ -4,18 +4,18 @@
 
 ServerDash 是一款面向 Linux VPS 的原生 macOS、iPhone 与 iPad 监控、SSH 终端和 SFTP 客户端。应用基于 SwiftUI 构建，最低支持 macOS 14 或 iOS/iPadOS 18，不需要在服务器安装 Agent。
 
-## 下载 [ServerDash 1.0.8](https://github.com/xk-7/ServerDash/releases/tag/v1.0.8)（Build 13）
+## 下载 [ServerDash 1.0.9](https://github.com/xk-7/ServerDash/releases/tag/v1.0.9)（Build 14）
 
-**[macOS 通用安装包（DMG）](https://github.com/xk-7/ServerDash/releases/download/v1.0.8/ServerDash-1.0.8-macOS.dmg)** · [SHA-256 校验清单](https://github.com/xk-7/ServerDash/releases/download/v1.0.8/ServerDash-1.0.8-SHA256SUMS.txt) · [离线发布说明](https://github.com/xk-7/ServerDash/releases/download/v1.0.8/ServerDash-1.0.8-Release-Notice.md)
+**[macOS 通用安装包（DMG）](https://github.com/xk-7/ServerDash/releases/download/v1.0.9/ServerDash-1.0.9-macOS.dmg)** · [SHA-256 校验清单](https://github.com/xk-7/ServerDash/releases/download/v1.0.9/ServerDash-1.0.9-SHA256SUMS.txt) · [离线发布说明](https://github.com/xk-7/ServerDash/releases/download/v1.0.9/ServerDash-1.0.9-Release-Notice.md)
 
 支持 macOS 14 及以上版本的 Apple Silicon 和 Intel Mac。应用采用本地临时签名（ad-hoc），未经 Apple 公证。
 
-[iPhone ZIP](https://github.com/xk-7/ServerDash/releases/download/v1.0.8/ServerDash-1.0.8-iPhone-Simulator.zip) 和 [iPad ZIP](https://github.com/xk-7/ServerDash/releases/download/v1.0.8/ServerDash-1.0.8-iPad-Simulator.zip) **仅供 Xcode 模拟器使用**，需要 iOS 或 iPadOS 18 及以上版本，不能安装到实体设备。详见[模拟器安装说明](Docs/SIMULATOR_INSTALL.md)。
+[iPhone ZIP](https://github.com/xk-7/ServerDash/releases/download/v1.0.9/ServerDash-1.0.9-iPhone-Simulator.zip) 和 [iPad ZIP](https://github.com/xk-7/ServerDash/releases/download/v1.0.9/ServerDash-1.0.9-iPad-Simulator.zip) **仅供 Xcode 模拟器使用**，需要 iOS 或 iPadOS 18 及以上版本，不能安装到实体设备。详见[模拟器安装说明](Docs/SIMULATOR_INSTALL.md)。
 
 将下载的文件和校验清单放在同一目录，保留原文件名。在该目录下运行以下命令，确认下载的 DMG、ZIP 或离线发布说明都出现在输出中并显示 `OK`。
 
 ```bash
-shasum -a 256 -c --ignore-missing ServerDash-1.0.8-SHA256SUMS.txt
+shasum -a 256 -c --ignore-missing ServerDash-1.0.9-SHA256SUMS.txt
 ```
 
 [GitHub 最新正式版本](https://github.com/xk-7/ServerDash/releases/latest) · [全部发布](https://github.com/xk-7/ServerDash/releases)
@@ -66,7 +66,7 @@ shasum -a 256 -c --ignore-missing ServerDash-1.0.8-SHA256SUMS.txt
 - Docker 版本、容器状态、镜像与运行详情。
 - 可排序、可隐藏的监控卡片；不可用能力自动隐藏。
 - 三端仪表盘和机器页共用搜索、分组、标签与监控开关筛选，支持名称、分组和添加时间排序。空格分隔的关键词可跨名称、地址、用户名、标签与备注组合匹配；筛选不改变监控范围。Mac 工具栏支持仅重试失败监控（`⌘⇧R`）。
-- 1.0.9 候选版在 Mac 仪表盘增加**需要处理**筛选，统计当前分组、子组、标签与搜索结果中采集失败或数据过期的 SSH 主机。可单台重试，也可在筛选范围内批量重试。范围重试与全局快捷键都跳过忙碌、认证或钥匙串异常和需核对指纹的主机。只有全局刷新（⌘R）会一次性刷新暂停主机。全局重试（⇧⌘R）只重试已启用监控且实际采集失败的主机。
+- Mac 仪表盘的**需要处理**筛选统计当前分组、子组、标签与搜索结果中已启用监控且采集失败或数据过期的 SSH 主机。可单台重试，也可在筛选范围内批量重试。范围重试与两个全局快捷键都跳过忙碌、认证或钥匙串异常和需核对指纹的主机。“刷新全部服务器”（⌘R）会一次性刷新暂停的主机。“仅重试失败的监控”（⇧⌘R）只重试已启用监控且实际采集失败的主机。
 - Mac 仪表盘与机器页可用 `⌘F` 聚焦搜索，缩放窗口保留搜索输入与焦点。多选机器后可批量暂停或启用 SSH 自动监控；暂停保留快照、历史和会话，并允许单次手动刷新。
 - 能力探测、SSH 延迟、最后成功时间、数据年龄和过期提示。
 - Mac 中央监控调度器负责每服务器去重、优先级、封顶退避、低电量策略，以及 1–60 秒自动刷新或手动模式。
@@ -211,7 +211,7 @@ shasum -a 256 -c --ignore-missing ServerDash-1.0.8-SHA256SUMS.txt
 
 ## 开发与验证状态
 
-**1.0.9（Build 14）为未发布的候选版。** 本版增加 Mac 仪表盘“需要处理”筛选和重试功能，构建前检查两种模拟器目的地，修复模拟器 ZIP 中文文件名的 UTF-8 标记。上方下载链接仍指向已发布的版本。详见 [1.0.9 候选版说明](Docs/RELEASE_NOTES_1.0.9.md)。
+**1.0.9（Build 14）** 在 Mac 仪表盘增加“需要处理”筛选和范围重试。Mac 终端会先显示本地 Shell 的最后一段输出，再报告退出状态。已停止会话中待发送的输入不会传入新会话。发布脚本在编译前检查两种模拟器目的地，并为 ZIP 中的中文文件名标记 UTF-8 编码。详见 [1.0.9 发布说明](Docs/RELEASE_NOTES_1.0.9.md)。
 
 1.0.8（Build 13）改善了 Mac 小窗口中连接路线、SSH 隧道、批量执行命令和导出 GIF 面板的布局，为终端工作区、外观设置和预览添加了独立的辅助功能标签。制作 DMG 和模拟器 ZIP 时，打包脚本统一设置副本的文件权限。移动端功能和 Mac 版 RDP 依赖与 1.0.7 相同。详见 [1.0.8 发布说明](Docs/RELEASE_NOTES_1.0.8.md)。
 
@@ -311,7 +311,7 @@ DMG 脚本默认要求工作区干净、用于 Apple 构建且包含本地已知
 ./Scripts/build-release-artifacts.sh 1.0.9
 ```
 
-构建需要兼容 iOS 运行时上的 **iPhone 17 Pro** 和 **iPad Air 11-inch (M3)** 模拟器。脚本按 UDID 选择两种可用目的地，缺少任意一种时会停止。产物和 SHA-256 校验文件输出到 `dist/v1.0.9/`。详见[模拟器安装说明](Docs/SIMULATOR_INSTALL.md)和 [1.0.9 候选版说明](Docs/RELEASE_NOTES_1.0.9.md)。
+构建需要兼容 iOS 运行时上的 **iPhone 17 Pro** 和 **iPad Air 11-inch (M3)** 模拟器。脚本按 UDID 选择两种可用目的地，缺少任意一种时会停止。产物和 SHA-256 校验文件输出到 `dist/v1.0.9/`。详见[模拟器安装说明](Docs/SIMULATOR_INSTALL.md)和 [1.0.9 发布说明](Docs/RELEASE_NOTES_1.0.9.md)。
 
 ## 项目结构
 
