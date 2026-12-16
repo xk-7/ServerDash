@@ -545,6 +545,7 @@ final class HostTrustCoordinator {
         _ config: ServerConnectionConfig,
         source: HostTrustSource,
         forceScan: Bool = false,
+        interactive: Bool = true,
         scanProvider: (@Sendable (String, Int, String?) throws -> SSHHostKeyProbe)? = nil
     ) async throws {
         try Task.checkCancellation()
@@ -560,10 +561,13 @@ final class HostTrustCoordinator {
         }
         switch decision {
         case .trusted(let probe):
-            if !TrustedHostStore.hasUsableHostName(host: config.host, port: config.port) {
+            // Background monitoring must never write trust data, including
+            // alias repairs. OpenSSH still enforces the existing known hosts.
+            if interactive, !TrustedHostStore.hasUsableHostName(host: config.host, port: config.port) {
                 try await truster(probe, false)
             }
         case .unknown(let probe):
+            guard interactive else { throw ConnectionError.hostKeyUntrusted }
             try await enqueue(
                 config: config,
                 source: source,
@@ -572,6 +576,12 @@ final class HostTrustCoordinator {
                 oldFingerprint: nil
             )
         case .changed(let oldFingerprint, let probe):
+            guard interactive else {
+                throw ConnectionError.hostKeyChanged(
+                    oldFingerprint: oldFingerprint,
+                    newFingerprint: probe.fingerprint
+                )
+            }
             try await enqueue(
                 config: config,
                 source: source,
