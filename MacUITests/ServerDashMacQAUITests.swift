@@ -701,27 +701,30 @@ final class ServerDashMacQAUITests: XCTestCase {
             let app = launchAttention(width: 900, theme: theme, trace: false)
             defer { app.terminate() }
             assertWindow(in: app, minimumWidth: 895, minimumHeight: 615)
-            let toggle = app.buttons["dashboard.attention.toggle"].firstMatch
+            guard let toggle = dashboardControl("dashboard.attention.toggle", in: app),
+                  let retry = dashboardControl("dashboard.attention.retry", in: app) else {
+                return XCTFail("Expected one actionable attention button and one retry button in the toolbar.")
+            }
             XCTAssertTrue(waitForHittable(toggle, timeout: 5))
-            XCTAssertTrue(app.buttons["dashboard.attention.retry"].firstMatch.isHittable)
+            XCTAssertTrue(retry.isHittable)
             XCTAssertTrue(dashboardControl("dashboard.refresh.all", in: app)?.isHittable == true,
                           "Refresh All must be enabled and hittable inside the 900×620 window.")
             XCTAssertTrue(dashboardControl("dashboard.refresh.options", in: app)?.isHittable == true,
                           "The refresh menu must be enabled and hittable inside the 900×620 window.")
             toggle.click()
             searchDashboard("nomatch", in: app)
-            assertAttentionCount(0, in: app)
-            assertRetryCount(0, in: app)
-            let empty = app.descendants(matching: .any)["dashboard.attention.empty"].firstMatch
+            assertAttentionCount(0, in: app, using: toggle)
+            assertRetryCount(0, in: app, using: retry)
+            let empty = app.descendants(matching: .any).matching(identifier: "dashboard.attention.empty").element
             XCTAssertTrue(empty.waitForExistence(timeout: 5))
-            let clear = app.buttons["dashboard.attention.clear"].firstMatch
+            let clear = app.buttons.matching(identifier: "dashboard.attention.clear").element
             XCTAssertTrue(clear.waitForExistence(timeout: 5))
             XCTAssertTrue(waitForHittable(clear, timeout: 5),
                           "Clear filters is outside the content area at \(app.windows.firstMatch.frame)")
             clear.click()
-            assertAttentionCount(5, in: app)
+            assertAttentionCount(5, in: app, using: toggle)
             XCTAssertTrue(waitForNonExistence(empty))
-            let search = app.textFields["dashboard.browser.search"].firstMatch
+            let search = app.textFields.matching(identifier: "dashboard.browser.search").element
             XCTAssertTrue(search.exists)
             // AppKit may expose an empty text field with no AXValue.
             if let value = search.value { XCTAssertEqual(value as? String, "") }
@@ -1049,34 +1052,37 @@ final class ServerDashMacQAUITests: XCTestCase {
                       "Unexpected full result count for the eight-host fixture.", file: file, line: line)
     }
 
-    private func assertAttentionCount(_ count: Int, in app: XCUIApplication,
+    private func assertAttentionCount(_ count: Int, in app: XCUIApplication, using button: XCUIElement? = nil,
                                       file: StaticString = #filePath, line: UInt = #line) {
-        let toggle = app.buttons["dashboard.attention.toggle"].firstMatch
+        let toggle = button ?? app.buttons["dashboard.attention.toggle"].firstMatch
         XCTAssertTrue(waitForLabel("需要处理（\(count)）", on: toggle, timeout: 10),
                       "Expected \(count) unique hosts needing attention.", file: file, line: line)
     }
 
-    private func assertRetryCount(_ count: Int, in app: XCUIApplication,
+    private func assertRetryCount(_ count: Int, in app: XCUIApplication, using button: XCUIElement? = nil,
                                   file: StaticString = #filePath, line: UInt = #line) {
-        let retry = app.buttons["dashboard.attention.retry"].firstMatch
+        let retry = button ?? app.buttons["dashboard.attention.retry"].firstMatch
         XCTAssertTrue(waitForLabel("重试当前范围（\(count)）", on: retry, timeout: 5),
                       "Expected \(count) eligible retries.", file: file, line: line)
         XCTAssertEqual(retry.isEnabled, count > 0, file: file, line: line)
     }
 
     private func dashboardControl(_ identifier: String, in app: XCUIApplication) -> XCUIElement? {
-        // Refresh All is a Button. A SwiftUI Menu can have a different native role.
-        let roles: [XCUIElement.ElementType] = identifier == "dashboard.refresh.all"
+        let isButton = ["dashboard.refresh.all", "dashboard.attention.toggle", "dashboard.attention.retry"]
+            .contains(identifier)
+        let roles: [XCUIElement.ElementType] = isButton
             ? [.button] : [.menuButton, .popUpButton, .toolbarButton, .button]
-        let controls = app.descendants(matching: .any).matching(NSPredicate(
-            format: "identifier == %@ AND elementType IN %@", identifier, roles.map(\.rawValue)
-        ))
+        let match = NSPredicate(format: "identifier == %@ AND elementType IN %@", identifier, roles.map(\.rawValue))
         let window = app.windows.containing(.textField, identifier: "dashboard.browser.search").element
         guard window.waitForExistence(timeout: 5) else { return nil }
-        return dashboardAction(controls, inside: window.frame.intersection(CGDisplayBounds(CGMainDisplayID())))
+        let controls = app.descendants(matching: .any).matching(match)
+        let buttons = isButton ? window.toolbars.descendants(matching: .button).matching(match) : nil
+        return dashboardAction(controls, inside: window.frame.intersection(CGDisplayBounds(CGMainDisplayID())),
+                               toolbarButtons: buttons)
     }
 
     private func dashboardAction(_ targets: XCUIElementQuery, inside bounds: CGRect,
+                                 toolbarButtons: XCUIElementQuery? = nil,
                                  via submenu: XCUIElementQuery? = nil) -> XCUIElement? {
         func actionable(_ query: XCUIElementQuery) -> [XCUIElement] {
             query.allElementsBoundByIndex.filter { element in
@@ -1092,7 +1098,20 @@ final class ServerDashMacQAUITests: XCTestCase {
         var pendingSubmenu = submenu
         repeat {
             let hits = actionable(targets)
-            if !hits.isEmpty { return hits.count == 1 ? hits[0] : nil }
+            if hits.count == 1 { return hits[0] }
+            if !hits.isEmpty {
+                // AppKit can expose both the toolbar wrapper and its SwiftUI button.
+                // Only a direct same-ID button child accounts for a second hit.
+                guard hits.count == 2, let toolbarButtons else { return nil }
+                let buttons = actionable(toolbarButtons)
+                guard buttons.count == 2 else { return nil }
+                let inner = buttons.flatMap { parent in
+                    actionable(parent.children(matching: .button).matching(
+                        NSPredicate(format: "identifier == %@", parent.identifier)
+                    ))
+                }
+                return inner.count == 1 ? inner[0] : nil
+            }
             if let parent = pendingSubmenu {
                 let triggers = actionable(parent)
                 guard triggers.count <= 1 else { return nil }
