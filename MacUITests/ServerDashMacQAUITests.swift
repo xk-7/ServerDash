@@ -704,10 +704,10 @@ final class ServerDashMacQAUITests: XCTestCase {
             let toggle = app.buttons["dashboard.attention.toggle"].firstMatch
             XCTAssertTrue(waitForHittable(toggle, timeout: 5))
             XCTAssertTrue(app.buttons["dashboard.attention.retry"].firstMatch.isHittable)
-            for identifier in ["dashboard.refresh.all", "dashboard.refresh.options"] {
-                XCTAssertTrue(waitForHittable(app.buttons[identifier].firstMatch, timeout: 5),
-                              "Toolbar action \(identifier) overflowed at \(app.windows.firstMatch.frame)")
-            }
+            XCTAssertTrue(dashboardControl("dashboard.refresh.all", in: app)?.isHittable == true,
+                          "Refresh All must be enabled and hittable inside the 900×620 window.")
+            XCTAssertTrue(dashboardControl("dashboard.refresh.options", in: app)?.isHittable == true,
+                          "The refresh menu must be enabled and hittable inside the 900×620 window.")
             toggle.click()
             searchDashboard("nomatch", in: app)
             assertAttentionCount(0, in: app)
@@ -1064,21 +1064,63 @@ final class ServerDashMacQAUITests: XCTestCase {
         XCTAssertEqual(retry.isEnabled, count > 0, file: file, line: line)
     }
 
-    private func chooseDashboardMenu(_ identifier: String, item: String, in app: XCUIApplication) {
-        let menu = app.descendants(matching: .any)[identifier].firstMatch
-        XCTAssertTrue(menu.waitForExistence(timeout: 5))
+    private func dashboardControl(_ identifier: String, in app: XCUIApplication) -> XCUIElement? {
+        // Refresh All is a Button. A SwiftUI Menu can have a different native role.
+        let roles: [XCUIElement.ElementType] = identifier == "dashboard.refresh.all"
+            ? [.button] : [.menuButton, .popUpButton, .toolbarButton, .button]
+        let controls = app.descendants(matching: .any).matching(NSPredicate(
+            format: "identifier == %@ AND elementType IN %@", identifier, roles.map(\.rawValue)
+        ))
+        let window = app.windows.containing(.textField, identifier: "dashboard.browser.search").element
+        guard window.waitForExistence(timeout: 5) else { return nil }
+        return dashboardAction(controls, inside: window.frame.intersection(CGDisplayBounds(CGMainDisplayID())))
+    }
+
+    private func dashboardAction(_ targets: XCUIElementQuery, inside bounds: CGRect,
+                                 via submenu: XCUIElementQuery? = nil) -> XCUIElement? {
+        func actionable(_ query: XCUIElementQuery) -> [XCUIElement] {
+            query.allElementsBoundByIndex.filter { element in
+                guard element.exists, element.isEnabled, element.isHittable else { return false }
+                let frame = element.frame
+                return !frame.isEmpty && bounds.contains(frame)
+            }
+        }
+
+        // Closed Picker submenus and the app's main menu can expose hidden namesakes.
+        // Observe the actual hit targets, opening a visible parent at most once.
+        let deadline = ContinuousClock.now + .seconds(5)
+        var pendingSubmenu = submenu
+        repeat {
+            let hits = actionable(targets)
+            if !hits.isEmpty { return hits.count == 1 ? hits[0] : nil }
+            if let parent = pendingSubmenu {
+                let triggers = actionable(parent)
+                guard triggers.count <= 1 else { return nil }
+                if triggers.count == 1 {
+                    pendingSubmenu = nil
+                    triggers[0].click()
+                }
+            }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        } while ContinuousClock.now < deadline
+        return nil
+    }
+
+    private func chooseDashboardMenu(_ identifier: String, item: String, in app: XCUIApplication,
+                                     file: StaticString = #filePath, line: UInt = #line) {
+        guard let menu = dashboardControl(identifier, in: app) else {
+            return XCTFail("Expected one visible menu control for \(identifier).", file: file, line: line)
+        }
+        XCTAssertTrue(menu.exists && menu.isHittable, file: file, line: line)
         menu.click()
         let choices = app.menuItems.matching(named(item))
-        // SwiftUI can render the Picker inline or as a native submenu.
-        if !choices.firstMatch.waitForExistence(timeout: 1) {
-            let submenus = ["dashboard.groups.filter": "分组", "dashboard.monitoring.filter": "监控范围"]
-            if let submenu = submenus[identifier] { app.menuItems[submenu].click() }
+        let submenus = ["dashboard.groups.filter": "分组", "dashboard.monitoring.filter": "监控范围"]
+        let parent = submenus[identifier].map { app.menuItems.matching(named($0)) }
+        // A native popup can extend beyond the app window, but must be on screen.
+        guard let choice = dashboardAction(choices, inside: CGDisplayBounds(CGMainDisplayID()), via: parent) else {
+            return XCTFail("Expected one active menu item \(item) for \(identifier).", file: file, line: line)
         }
-        XCTAssertTrue(choices.firstMatch.waitForExistence(timeout: 5))
-        // The same failed-only action is also in the app's main menu.
-        guard let choice = choices.allElementsBoundByIndex.first(where: { $0.isHittable }) else {
-            return XCTFail("The opened dashboard menu must expose the active item \(item).")
-        }
+        XCTAssertTrue(choice.exists && choice.isHittable, file: file, line: line)
         choice.click()
     }
 
