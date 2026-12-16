@@ -24,6 +24,26 @@ struct MonitoringScheduleTarget: Sendable, Equatable {
     let serverID: UUID
     /// Controls periodic scheduling; an explicit manual refresh remains available.
     let enabled: Bool
+    /// A new connection configuration is a different owner, even for the same UUID.
+    var generation: UInt64 = 0
+    var allowsAutomaticRetry = true
+
+    static func effectiveInterval(_ interval: TimeInterval, lowPowerMode: Bool) -> TimeInterval {
+        max(0, interval) * (lowPowerMode ? 2 : 1)
+    }
+}
+
+enum MonitoringCollectionOutcome: Sendable, Equatable {
+    case success
+    case failure
+    case requiresAction
+    case discarded
+}
+
+struct MonitoringSchedule: Sendable {
+    let targets: [MonitoringScheduleTarget]
+    let interval: TimeInterval
+    let revision: UInt64
 }
 
 enum MonitoringBackoff {
@@ -44,11 +64,14 @@ actor MonitoringCoordinator {
     static let maximumDispatchesPerSecond: Double = 24
 
     typealias Operation = @Sendable (UUID, MonitoringRequestOrigin) async -> Bool
+    typealias Collection = @Sendable (UUID, MonitoringRequestOrigin, UInt64) async -> MonitoringCollectionOutcome
     typealias Jitter = @Sendable (ClosedRange<TimeInterval>) -> TimeInterval
 
     private struct TargetState {
-        var enabled: Bool
+        var target: MonitoringScheduleTarget
         var failureCount = 0
+        var retryNotBefore: Date?
+        var canSchedule: Bool { target.enabled && target.allowsAutomaticRetry }
     }
 
     private struct QueueEntry {
@@ -59,19 +82,33 @@ actor MonitoringCoordinator {
         var automatic: Bool
     }
 
-    private struct Waiter {
-        let id: UUID
-        let continuation: CheckedContinuation<Bool, Never>
+    /// Owned only by this actor. All rows in a dashboard selection share a
+    /// continuation and a single scheduling pass.
+    private final class RefreshBatch {
+        private var remaining: Set<UUID>
+        private var results: [UUID: Bool] = [:]
+        private let continuation: CheckedContinuation<[UUID: Bool], Never>
+
+        init(serverIDs: [UUID], continuation: CheckedContinuation<[UUID: Bool], Never>) {
+            remaining = Set(serverIDs)
+            self.continuation = continuation
+        }
+
+        func finish(_ serverID: UUID, succeeded: Bool) {
+            guard remaining.remove(serverID) != nil else { return }
+            results[serverID] = succeeded
+            if remaining.isEmpty { continuation.resume(returning: results) }
+        }
     }
 
     private let baseMaximumConcurrency: Int
-    private let operation: Operation
+    private let collection: Collection
     private let jitter: Jitter
     private let clock: any MonitoringClock
     private var targets: [UUID: TargetState] = [:]
     private var queue: [UUID: QueueEntry] = [:]
     private var running: [UUID: Task<Void, Never>] = [:]
-    private var waiters: [UUID: [Waiter]] = [:]
+    private var waiters: [UUID: [UUID: RefreshBatch]] = [:]
     private var visibleServerIDs: Set<UUID> = []
     private var selectedServerID: UUID?
     private var wakeTask: Task<Void, Never>?
@@ -81,6 +118,8 @@ actor MonitoringCoordinator {
     private var sequence: UInt64 = 0
     private var stopped = false
     private var nextDispatchDate = Date.distantPast
+    private var lastScheduleDate: Date?
+    private var scheduleRevision: UInt64 = 0
 
     init(
         maximumConcurrency: Int = 5,
@@ -88,10 +127,21 @@ actor MonitoringCoordinator {
         jitter: @escaping Jitter = { range in Double.random(in: range) },
         operation: @escaping Operation
     ) {
+        self.init(maximumConcurrency: maximumConcurrency, clock: clock, jitter: jitter) { id, origin, _ in
+            await operation(id, origin) ? .success : .failure
+        }
+    }
+
+    init(
+        maximumConcurrency: Int = 5,
+        clock: any MonitoringClock = SystemMonitoringClock(),
+        jitter: @escaping Jitter = { range in Double.random(in: range) },
+        collection: @escaping Collection
+    ) {
         baseMaximumConcurrency = max(1, maximumConcurrency)
         self.clock = clock
         self.jitter = jitter
-        self.operation = operation
+        self.collection = collection
     }
 
     var activeCount: Int { running.count }
@@ -105,34 +155,49 @@ actor MonitoringCoordinator {
 
     func configure(
         targets newTargets: [MonitoringScheduleTarget],
-        interval: TimeInterval
+        interval: TimeInterval,
+        revision: UInt64? = nil,
+        dispatchImmediately: Bool = true
     ) {
+        if let revision {
+            guard revision > scheduleRevision, !stopped else { return }
+            scheduleRevision = revision
+        }
         stopped = false
         configuredInterval = max(0, interval)
         let newIDs = Set(newTargets.map(\.serverID))
         let removedIDs = Set(targets.keys).subtracting(newIDs)
         for serverID in removedIDs {
-            remove(serverID: serverID)
+            discardTarget(serverID)
         }
 
         for target in newTargets {
-            let wasEnabled = targets[target.serverID]?.enabled
-            var state = targets[target.serverID] ?? TargetState(enabled: target.enabled)
-            state.enabled = target.enabled
+            if let old = targets[target.serverID], old.target.generation != target.generation {
+                discardTarget(target.serverID)
+            }
+            let wasEnabled = targets[target.serverID]?.target.enabled
+            var state = targets[target.serverID] ?? TargetState(target: target)
+            let wasProtected = !state.target.allowsAutomaticRetry
+            state.target = target
+            // Unrelated reconfiguration can carry a snapshot taken before a
+            // credential or key failure. Only a fresh sample may lift its hold.
+            if wasProtected { state.target.allowsAutomaticRetry = false }
             targets[target.serverID] = state
-            if !target.enabled || configuredInterval == 0 {
+            if !state.canSchedule || configuredInterval == 0 {
                 if queue[target.serverID]?.automatic == true {
                     queue[target.serverID] = nil
                 }
                 // Pausing stops the host's in-flight collection. A host that was
                 // already paused keeps its explicit manual refresh when an
                 // unrelated host's setting triggers a full reconfiguration.
-                if !target.enabled, wasEnabled == true {
-                    running[target.serverID]?.cancel()
+                if !target.enabled, wasEnabled == true, let active = running[target.serverID],
+                   !active.isCancelled {
+                    active.cancel()
+                    resumeWaiters(for: target.serverID, succeeded: false)
                 }
                 continue
             }
-            if queue[target.serverID] == nil, running[target.serverID] == nil {
+            if !isSuspended, queue[target.serverID] == nil, running[target.serverID]?.isCancelled != false {
                 enqueueAutomatic(
                     target.serverID,
                     priority: basePriority(for: target.serverID),
@@ -140,24 +205,44 @@ actor MonitoringCoordinator {
                 )
             }
         }
-        pump()
+        if dispatchImmediately { pump() }
     }
 
     func refresh(
         serverIDs: [UUID],
-        priority: MonitoringRequestPriority = .manual
+        priority: MonitoringRequestPriority = .manual,
+        generations: [UUID: UInt64]? = nil,
+        schedule: MonitoringSchedule? = nil
     ) async -> [UUID: Bool] {
-        await withTaskGroup(of: (UUID, Bool).self, returning: [UUID: Bool].self) { group in
-            for serverID in serverIDs {
-                group.addTask {
-                    (serverID, await self.enqueueAndWait(serverID: serverID, priority: priority))
+        guard !serverIDs.isEmpty else { return [:] }
+        let batchID = UUID()
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                // Reconcile and promote in the same actor turn. No automatic
+                // collection can slip in between a user's click and this batch.
+                if let schedule {
+                    configure(
+                        targets: schedule.targets, interval: schedule.interval,
+                        revision: schedule.revision, dispatchImmediately: false
+                    )
                 }
+                let batch = RefreshBatch(serverIDs: serverIDs, continuation: continuation)
+                let now = scheduleNow()
+                var seen = Set<UUID>()
+                for serverID in serverIDs where seen.insert(serverID).inserted {
+                    guard !Task.isCancelled, !isSuspended, !stopped,
+                          let target = targets[serverID]?.target,
+                          generations == nil || generations?[serverID] == target.generation else {
+                        batch.finish(serverID, succeeded: false)
+                        continue
+                    }
+                    waiters[serverID, default: [:]][batchID] = batch
+                    enqueue(serverID, priority: priority, notBefore: now, automatic: false)
+                }
+                pump()
             }
-            var results: [UUID: Bool] = [:]
-            for await (serverID, succeeded) in group {
-                results[serverID] = succeeded
-            }
-            return results
+        } onCancel: {
+            Task { await self.cancelBatch(batchID, serverIDs: serverIDs) }
         }
     }
 
@@ -191,11 +276,15 @@ actor MonitoringCoordinator {
     }
 
     func remove(serverID: UUID) {
+        discardTarget(serverID)
+        scheduleWake()
+    }
+
+    private func discardTarget(_ serverID: UUID) {
         targets[serverID] = nil
         queue[serverID] = nil
         running[serverID]?.cancel()
         resumeWaiters(for: serverID, succeeded: false)
-        scheduleWake()
     }
 
     func stop() {
@@ -246,52 +335,39 @@ actor MonitoringCoordinator {
     }
 
     private var effectiveRefreshInterval: TimeInterval {
-        configuredInterval * (lowPowerMode ? 2 : 1)
+        MonitoringScheduleTarget.effectiveInterval(configuredInterval, lowPowerMode: lowPowerMode)
+    }
+
+    private func scheduleNow() -> Date {
+        let now = clock.scheduleNow()
+        // The system clock is monotonic. Keep relative deadlines valid for an
+        // injected clock that instead follows a corrected wall time.
+        if let previous = lastScheduleDate, now < previous {
+            let correction = now.timeIntervalSince(previous)
+            for id in queue.keys { queue[id]?.notBefore.addTimeInterval(correction) }
+            for id in targets.keys { targets[id]?.retryNotBefore?.addTimeInterval(correction) }
+            nextDispatchDate = now
+        }
+        lastScheduleDate = now
+        return now
     }
 
     private var isSuspended: Bool {
         !suspensionReasons.isEmpty
     }
 
-    private func enqueueAndWait(
-        serverID: UUID,
-        priority: MonitoringRequestPriority
-    ) async -> Bool {
-        let waiterID = UUID()
-        return await withTaskCancellationHandler {
-            await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
-                guard !Task.isCancelled,
-                      targets[serverID] != nil,
-                      !stopped else {
-                    continuation.resume(returning: false)
-                    return
-                }
-                waiters[serverID, default: []].append(
-                    Waiter(id: waiterID, continuation: continuation)
-                )
-                enqueue(
-                    serverID,
-                    priority: priority,
-                    notBefore: clock.now(),
-                    automatic: false
-                )
-                pump()
-            }
-        } onCancel: {
-            Task {
-                await self.cancelWaiter(waiterID, serverID: serverID)
+    private func cancelBatch(_ batchID: UUID, serverIDs: [UUID]) {
+        for serverID in serverIDs {
+            guard let batch = waiters[serverID]?.removeValue(forKey: batchID) else { continue }
+            batch.finish(serverID, succeeded: false)
+            guard waiters[serverID]?.isEmpty == true else { continue }
+            waiters[serverID] = nil
+            if queue[serverID]?.automatic == false {
+                queue[serverID] = nil
+                enqueueAutomatic(serverID, priority: basePriority(for: serverID), delay: initialStagger())
             }
         }
-    }
-
-    private func cancelWaiter(_ waiterID: UUID, serverID: UUID) {
-        guard var serverWaiters = waiters[serverID],
-              let index = serverWaiters.firstIndex(where: { $0.id == waiterID }) else {
-            return
-        }
-        let waiter = serverWaiters.remove(at: index)
-        waiters[serverID] = serverWaiters.isEmpty ? nil : serverWaiters
-        waiter.continuation.resume(returning: false)
+        pump()
     }
 
     private func enqueue(
@@ -301,9 +377,11 @@ actor MonitoringCoordinator {
         automatic: Bool
     ) {
         guard let target = targets[serverID],
-              (!automatic || target.enabled),
+              (!automatic || target.canSchedule),
               !stopped else { return }
-        if running[serverID] != nil {
+        // A cancelled collector still occupies a concurrency slot until it exits.
+        // A replacement may queue behind it, but must never join its old result.
+        if running[serverID]?.isCancelled == false {
             return
         }
         if var existing = queue[serverID] {
@@ -328,11 +406,12 @@ actor MonitoringCoordinator {
         priority: MonitoringRequestPriority,
         delay: TimeInterval
     ) {
-        guard configuredInterval > 0 else { return }
+        guard configuredInterval > 0, !isSuspended else { return }
+        let deadline = scheduleNow().addingTimeInterval(max(0, delay))
         enqueue(
             serverID,
             priority: priority,
-            notBefore: clock.now().addingTimeInterval(max(0, delay)),
+            notBefore: max(deadline, targets[serverID]?.retryNotBefore ?? .distantPast),
             automatic: true
         )
     }
@@ -350,21 +429,23 @@ actor MonitoringCoordinator {
             return
         }
         while running.count < maximumConcurrency,
-              clock.now() >= nextDispatchDate,
-              let entry = nextReadyEntry(now: clock.now()) {
+              scheduleNow() >= nextDispatchDate,
+              let entry = nextReadyEntry(now: scheduleNow()) {
             queue[entry.serverID] = nil
             let serverID = entry.serverID
-            let operation = self.operation
+            guard let generation = targets[serverID]?.target.generation else { continue }
+            let collection = self.collection
             let origin: MonitoringRequestOrigin = entry.automatic ? .automatic : .manual
             PerformanceTrace.event(.monitorSchedulerDispatch)
-            nextDispatchDate = clock.now().addingTimeInterval(
+            nextDispatchDate = scheduleNow().addingTimeInterval(
                 1 / Self.maximumDispatchesPerSecond
             )
             running[serverID] = Task {
-                let succeeded = await operation(serverID, origin)
+                let outcome = await collection(serverID, origin, generation)
                 self.finished(
                     serverID: serverID,
-                    succeeded: succeeded,
+                    generation: generation,
+                    outcome: outcome,
                     cancelled: Task.isCancelled
                 )
             }
@@ -391,40 +472,49 @@ actor MonitoringCoordinator {
         return best
     }
 
-    private func finished(serverID: UUID, succeeded: Bool, cancelled: Bool) {
+    private func finished(
+        serverID: UUID, generation: UInt64, outcome: MonitoringCollectionOutcome, cancelled: Bool
+    ) {
         running[serverID] = nil
-        resumeWaiters(for: serverID, succeeded: succeeded)
-        guard !stopped, targets[serverID]?.enabled == true else {
-            pump()
-            return
+        defer { pump() }
+        // Cancellation already settled the old waiters. A waiter now in the
+        // dictionary can belong to a re-added host or to a post-wake request.
+        guard !cancelled, !stopped, var state = targets[serverID],
+              state.target.generation == generation else { return }
+        resumeWaiters(for: serverID, succeeded: outcome == .success)
+        switch outcome {
+        case .success:
+            state.failureCount = 0
+            state.retryNotBefore = nil
+            state.target.allowsAutomaticRetry = true
+        case .failure:
+            state.failureCount += 1
+        case .requiresAction:
+            state.target.allowsAutomaticRetry = false
+        case .discarded:
+            break
         }
-
-        if cancelled {
-            // Sleep, network loss, and shutdown are lifecycle events, not failures.
-        } else if succeeded {
-            targets[serverID]?.failureCount = 0
-        } else {
-            targets[serverID]?.failureCount += 1
+        targets[serverID] = state
+        guard state.canSchedule, configuredInterval > 0, !isSuspended else { return }
+        let baseDelay = outcome == .failure
+            ? MonitoringBackoff.delay(after: state.failureCount)
+            : effectiveRefreshInterval
+        let delay = baseDelay + jitter(0...max(0, baseDelay * 0.2))
+        if outcome == .failure {
+            let deadline = scheduleNow().addingTimeInterval(delay)
+            targets[serverID]?.retryNotBefore = deadline
         }
-        if configuredInterval > 0, !isSuspended {
-            let failures = targets[serverID]?.failureCount ?? 0
-            let baseDelay = succeeded
-                ? effectiveRefreshInterval
-                : MonitoringBackoff.delay(after: failures)
-            let jitterAmount = jitter(0...max(0, baseDelay * 0.2))
-            enqueueAutomatic(
-                serverID,
-                priority: succeeded ? basePriority(for: serverID) : .retry,
-                delay: baseDelay + jitterAmount
-            )
-        }
-        pump()
+        enqueueAutomatic(
+            serverID,
+            priority: outcome == .failure ? .retry : basePriority(for: serverID),
+            delay: delay
+        )
     }
 
     private func resumeWaiters(for serverID: UUID, succeeded: Bool) {
-        let serverWaiters = waiters.removeValue(forKey: serverID) ?? []
-        for waiter in serverWaiters {
-            waiter.continuation.resume(returning: succeeded)
+        guard let batches = waiters.removeValue(forKey: serverID) else { return }
+        for batch in batches.values {
+            batch.finish(serverID, succeeded: succeeded)
         }
     }
 
@@ -460,8 +550,8 @@ actor MonitoringCoordinator {
                 resumeWaiters(for: serverID, succeeded: false)
             }
         } else {
-            for (serverID, state) in targets where state.enabled && configuredInterval > 0 {
-                if running[serverID] == nil {
+            for (serverID, state) in targets where state.canSchedule && configuredInterval > 0 {
+                if running[serverID]?.isCancelled != false {
                     enqueueAutomatic(
                         serverID,
                         priority: basePriority(for: serverID),
@@ -476,12 +566,15 @@ actor MonitoringCoordinator {
     private func scheduleWake() {
         wakeTask?.cancel()
         wakeTask = nil
-        guard !stopped, !isSuspended, running.count < maximumConcurrency,
-              let nextDate = queue.values.map(\.notBefore).min() else {
-            return
+        guard !stopped, !isSuspended, running.count < maximumConcurrency else { return }
+        let now = scheduleNow()
+        var nextDate: Date?
+        for entry in queue.values where running[entry.serverID] == nil {
+            nextDate = min(nextDate ?? entry.notBefore, entry.notBefore)
         }
+        guard let nextDate else { return }
         let rateLimitedDate = max(nextDate, nextDispatchDate)
-        let delay = max(0, rateLimitedDate.timeIntervalSince(clock.now()))
+        let delay = max(0, rateLimitedDate.timeIntervalSince(now))
         let clock = self.clock
         wakeTask = Task {
             do {
@@ -489,6 +582,7 @@ actor MonitoringCoordinator {
             } catch {
                 return
             }
+            guard !Task.isCancelled else { return }
             self.wake()
         }
     }
@@ -524,6 +618,8 @@ struct ServerRenderState: Hashable, Sendable {
     var capabilities: ServerCapabilities?
     var isRefreshing = false
     var lastSuccessfulMonitorAt: Date?
+    /// SSH tests, terminal failures and history hydration are not monitor samples.
+    var monitoringFailure: MonitoringFailure?
 
     var hasSnapshot: Bool {
         snapshot.capturedAt != .distantPast
@@ -533,8 +629,7 @@ struct ServerRenderState: Hashable, Sendable {
         let last = lastSuccessfulMonitorAt ?? (
             snapshot.capturedAt == .distantPast ? nil : snapshot.capturedAt
         )
-        guard let last else { return false }
-        return now.timeIntervalSince(last) > max(15, refreshInterval * 3)
+        return MonitoringAttentionClock.isStale(lastSuccessfulAt: last, interval: refreshInterval, now: now)
     }
 }
 
@@ -949,6 +1044,7 @@ final class AppState: ObservableObject {
     let terminalRegistry: TerminalSessionRegistry
     let eventLog = EventLogStore.shared
     let fleetSummaryState = FleetMonitoringSummaryState()
+    let attentionClock: MonitoringAttentionClock
 
     var fleetSummary: FleetMonitoringSummary {
         fleetSummaryState.value
@@ -961,6 +1057,9 @@ final class AppState: ObservableObject {
     private var selectedConfig: ServerConnectionConfig?
     private var serverRecords: [UUID: ServerRecord] = [:]
     private var runtimeStates: [UUID: ServerRuntimeState] = [:]
+    /// A retained card or sheet can outlive its SwiftData row. Only explicit
+    /// registration can make a removed ID a monitoring target again.
+    private var removedServerIDs: Set<UUID> = []
     private var historyBootstrappedServerIDs: Set<UUID> = []
     private var historyHydrationQueue = HistoryHydrationQueue()
     private var historyHydrationTask: Task<Void, Never>?
@@ -975,10 +1074,36 @@ final class AppState: ObservableObject {
     private let connectivityMonitor = NWPathMonitor()
     private lazy var monitoringCoordinator = MonitoringCoordinator(
         clock: monitoringClock
-    ) { [weak self] serverID, origin in
-        guard let self else { return false }
-        return await self.collectMonitoringRequest(serverID: serverID, origin: origin)
+    ) { [weak self] serverID, origin, generation in
+        guard let self else { return .discarded }
+        return await self.collectMonitoringRequest(serverID: serverID, origin: origin, generation: generation)
     }
+
+    private enum RefreshScope {
+        case single, all, failed, attention
+    }
+
+    private struct MonitoringReservation {
+        let batch: UUID
+        let scope: RefreshScope
+    }
+
+    private var monitoringReservations: [UUID: MonitoringReservation] = [:]
+    private var collectingMonitors: Set<UUID> = []
+    private var authorizingMonitors: [UUID: ServerConnectionConfig] = [:]
+    private var monitoringGenerations: [UUID: UInt64] = [:]
+    private var monitoringMembership: [UUID: Bool] = [:]
+    private var monitoringConfigurationTask: Task<Void, Never>?
+    private var monitoringSuspensionTask: Task<Void, Never>?
+    private var nextMonitoringGeneration: UInt64 = 0
+    private var monitoringScheduleRevision: UInt64 = 0
+    private var monitoringSuspensionRevision: UInt64 = 0
+    private var monitoringLowPowerMode = !MacUIFixture.isEnabled && ProcessInfo.processInfo.isLowPowerModeEnabled
+
+    #if DEBUG
+    /// Only for isolated unit-test hosts. No runtime flag selects this transport.
+    var testMonitoringCollector: (@MainActor (UUID, MonitoringRequestOrigin, Bool) async throws -> ServerSnapshot)?
+    #endif
 
     private let fileServicesEnabled: Bool
     private var didShutdown = false
@@ -1002,37 +1127,41 @@ final class AppState: ObservableObject {
         portForwardSupervisor: PortForwardSupervisor = .shared,
         terminalRegistry: TerminalSessionRegistry? = nil,
         fileServicesEnabled: Bool = true,
-        monitoringHistoryService: MacMonitoringHistoryService? = nil
+        monitoringHistoryService: MacMonitoringHistoryService? = nil,
+        initialRefreshInterval: TimeInterval? = nil,
+        observeNetwork: Bool = true
     ) {
         self.terminalRegistry = terminalRegistry ?? TerminalSessionRegistry()
         self.fileServicesEnabled = fileServicesEnabled
         self.trustCoordinator = trustCoordinator
         self.monitoringClock = monitoringClock
+        self.attentionClock = MonitoringAttentionClock(clock: monitoringClock)
         self.portForwardSupervisor = portForwardSupervisor
         self.monitoringHistoryService = monitoringHistoryService
         let savedInterval = UserDefaults.standard.double(forKey: "refreshInterval")
-        refreshInterval = savedInterval == 0 && !UserDefaults.standard.bool(forKey: "refreshIntervalConfigured")
+        refreshInterval = initialRefreshInterval ?? (savedInterval == 0 && !UserDefaults.standard.bool(forKey: "refreshIntervalConfigured")
             ? 5
-            : savedInterval
+            : savedInterval)
         trustCoordinator.currentDidChange = { [weak self] request in
             self?.pendingTrust = request
+            if let request { self?.noteMonitoringTrustChallenge(request) }
         }
-        connectivityMonitor.pathUpdateHandler = { [weak self] path in
-            Task { @MainActor in
-                self?.setMonitoringNetworkAvailable(path.status == .satisfied)
+        if observeNetwork, !MacUIFixture.isEnabled {
+            connectivityMonitor.pathUpdateHandler = { [weak self] path in
+                Task { @MainActor in
+                    self?.setMonitoringNetworkAvailable(path.status == .satisfied)
+                }
             }
+            connectivityMonitor.start(
+                queue: DispatchQueue(label: "com.serverdash.monitoring.connectivity")
+            )
         }
-        connectivityMonitor.start(
-            queue: DispatchQueue(label: "com.serverdash.monitoring.connectivity")
-        )
         monitoringHistoryService?.onError = { [weak self] _ in
             self?.reportHistoryFailure()
         }
         Task { [weak self] in
             guard let self else { return }
-            await self.monitoringCoordinator.setLowPowerMode(
-                ProcessInfo.processInfo.isLowPowerModeEnabled
-            )
+            await self.monitoringCoordinator.setLowPowerMode(self.monitoringLowPowerMode)
         }
     }
 
@@ -1058,10 +1187,12 @@ final class AppState: ObservableObject {
         var startupGaps: [MonitoringStartupGapRequest] = []
         var startupGapServerIDs: Set<UUID> = []
         for server in servers {
-            serverRecords[server.id] = server
+            guard !server.isDeleted else { continue }
+            removedServerIDs.remove(server.id)
+            let replaced = serverRecords[server.id].map { $0 !== server } ?? false
             let config = connectionCatalog.config(
                 for: server,
-                cached: configs[server.id]
+                cached: replaced ? nil : configs[server.id]
             )
             if runtimeStates[server.id] == nil {
                 initializeRuntime(
@@ -1070,6 +1201,10 @@ final class AppState: ObservableObject {
                     synchronizeMonitoring: false
                 )
             } else {
+                if replaced || configs[server.id] != config {
+                    invalidateMonitoring(for: server.id)
+                }
+                serverRecords[server.id] = server
                 configs[server.id] = config
             }
             if !historyBootstrappedServerIDs.contains(server.id),
@@ -1127,10 +1262,16 @@ final class AppState: ObservableObject {
         resolvedConfig: ServerConnectionConfig,
         synchronizeMonitoring: Bool
     ) {
+        guard !server.isDeleted else { return }
+        removedServerIDs.remove(server.id)
         if fileServicesEnabled {
             let fileAccess = DesktopFileAccess(server: server, appState: self)
             DirectorySyncStore.shared.register(fileAccess)
             RemoteEditorStore.shared.register(fileAccess)
+        }
+        if let previous = serverRecords[server.id],
+           previous !== server || configs[server.id] != resolvedConfig {
+            invalidateMonitoring(for: server.id)
         }
         serverRecords[server.id] = server
         configs[server.id] = resolvedConfig
@@ -1276,17 +1417,46 @@ final class AppState: ObservableObject {
             config.route = existing.route
         }
         configs[value.id] = config
+        // A saved credential can have changed without changing its reference.
+        if serverRecords[value.id] != nil {
+            invalidateMonitoring(for: value.id)
+            synchronizeMonitoringSchedule()
+        }
     }
 
-    func applyResolvedConfigs(_ resolved: [UUID: ServerConnectionConfig]) {
-        configs.merge(resolved) { old, new in
+    func applyResolvedConfigs(
+        _ resolved: [UUID: ServerConnectionConfig],
+        changedIdentityIDs: Set<UUID> = [],
+        changedKeyIDs: Set<UUID> = []
+    ) {
+        var updated = configs
+        var scheduleChanged = false
+        for (id, new) in resolved {
             var config = new
-            if config.advancedSettings == nil, let advanced = old.advancedSettings {
+            if config.advancedSettings == nil, let advanced = configs[id]?.advancedSettings {
                 config.advancedSettings = advanced
                 config.connectTimeout = TimeInterval(advanced.connectTimeout)
             }
-            return config
+            // Replacing a password or key can leave all resolved fields equal.
+            // Invalidate only the hosts that reference the changed material.
+            let identityChanged = serverRecords[id]?.identityID == config.credentialID
+                && changedIdentityIDs.contains(config.credentialID)
+            let keyChanged = config.sshKeyID.map(changedKeyIDs.contains) == true
+            let hopChanged = config.route?.hops.contains { hop in
+                switch hop.credential {
+                case .password(let accountID): changedIdentityIDs.contains(accountID)
+                case .importedPrivateKey(let keyID, _): changedKeyIDs.contains(keyID)
+                case .externalPrivateKey, .sshAgent: false
+                }
+            } == true
+            if serverRecords[id] != nil, configs[id] != config || identityChanged || keyChanged || hopChanged {
+                invalidateMonitoring(for: id)
+                scheduleChanged = true
+            }
+            updated[id] = config
         }
+        configs = updated
+        if scheduleChanged { synchronizeMonitoringSchedule() }
         if let selectedServerID, let config = configs[selectedServerID] {
             selectedConfig = config
         }
@@ -1329,6 +1499,10 @@ final class AppState: ObservableObject {
     }
 
     func runtime(for server: ServerRecord) -> ServerRuntimeState {
+        guard !removedServerIDs.contains(server.id), !server.isDeleted,
+              serverRecords[server.id].map({ $0 === server }) ?? true else {
+            return ServerRuntimeState(serverID: server.id)
+        }
         if let runtime = runtimeStates[server.id] { return runtime }
         serverRecords[server.id] = server
         let runtime = ServerRuntimeState(
@@ -1360,40 +1534,41 @@ final class AppState: ObservableObject {
     }
 
     func isStale(_ server: ServerRecord) -> Bool {
-        runtime(for: server).renderState.isStale(refreshInterval: refreshInterval)
+        attentionClock.attention(for: server.id) == .stale
     }
 
-    private func runtimeState(for serverID: UUID) -> ServerRuntimeState {
-        if let runtime = runtimeStates[serverID] { return runtime }
-        let runtime = ServerRuntimeState(serverID: serverID)
-        runtimeStates[serverID] = runtime
-        return runtime
-    }
-
-    private func publish(_ state: ServerRenderState, for serverID: UUID) {
-        let runtime = runtimeState(for: serverID)
+    private func publish(_ state: ServerRenderState, for serverID: UUID, sampleArrived: Bool = false) {
+        guard let runtime = runtimeStates[serverID] else { return }
         let old = runtime.renderState
-        guard old != state else { return }
+        guard old != state || sampleArrived else { return }
         runtime.publish(state)
+        attentionClock.update(serverID: serverID, state: state, sampleArrived: sampleArrived)
         fleetSummaryState.replace(old: old, with: state)
     }
 
     private func setRefreshing(_ refreshing: Bool, serverID: UUID) {
-        var state = runtimeState(for: serverID).renderState
-        guard state.isRefreshing != refreshing else { return }
+        guard var state = runtimeStates[serverID]?.renderState,
+              state.isRefreshing != refreshing else { return }
         state.isRefreshing = refreshing
+        if !refreshing, state.status == .connecting { state.status = .unknown }
         publish(state, for: serverID)
     }
 
     func applyValidatedSnapshot(_ snapshot: ServerSnapshot, to server: ServerRecord) {
-        guard !didShutdown, !Task.isCancelled else { return }
+        guard !didShutdown, !Task.isCancelled, !server.isDeleted,
+              snapshot.capturedAt != .distantPast,
+              !machinesBeingDeleted.contains(server.id), !removedServerIDs.contains(server.id),
+              serverRecords[server.id].map({ $0 === server }) ?? true else { return }
         let interval = PerformanceTrace.begin(.monitorPublish)
         defer { PerformanceTrace.end(interval) }
         var state = runtime(for: server).renderState
+        let replacesRequest = state.isRefreshing || state.monitoringFailure != nil
         state.snapshot = snapshot
         state.history = [metricPoint(from: snapshot)]
         state.status = .online
         state.error = nil
+        state.diagnostics = nil
+        state.monitoringFailure = nil
         state.isRefreshing = false
         state.lastSuccessfulMonitorAt = snapshot.capturedAt
         do {
@@ -1404,7 +1579,11 @@ final class AppState: ObservableObject {
         } catch {
             reportHistoryFailure()
         }
-        publish(state, for: server.id)
+        publish(state, for: server.id, sampleArrived: true)
+        if replacesRequest {
+            invalidateMonitoring(for: server.id)
+            synchronizeMonitoringSchedule()
+        }
         server.lastConnectedAt = snapshot.capturedAt
         server.lastSuccessfulMonitorAt = snapshot.capturedAt
         server.verificationStatus = .monitorReady
@@ -1414,26 +1593,79 @@ final class AppState: ObservableObject {
     }
 
     func refresh(_ server: ServerRecord) async {
-        serverRecords[server.id] = server
-        await configureMonitoringSchedule()
-        setRefreshing(true, serverID: server.id)
-        defer { setRefreshing(false, serverID: server.id) }
-        _ = await monitoringCoordinator.refresh(serverIDs: [server.id])
+        guard serverRecords[server.id] === server else { return }
+        _ = await submitMonitoring([server.id], scope: .single)
     }
 
     func refreshAll(_ servers: [ServerRecord], failedOnly: Bool = false) async {
-        for server in servers {
-            serverRecords[server.id] = server
+        let ids = servers.compactMap { server in
+            serverRecords[server.id] === server ? server.id : nil
         }
-        await configureMonitoringSchedule()
-        let targets = servers.filter { server in
-            !failedOnly || runtime(for: server).renderState.status == .failed
+        _ = await submitMonitoring(ids, scope: failedOnly ? .failed : .all)
+    }
+
+    /// The caller freezes the ordered intersection of the current filters at click time.
+    /// A later filter or selection change cannot expand this request.
+    @discardableResult
+    func retryMonitoring(serverIDs: [UUID]) async -> [UUID: Bool] {
+        await submitMonitoring(serverIDs, scope: .attention)
+    }
+
+    private func canRefresh(_ server: ServerRecord, state: ServerRenderState, scope: RefreshScope) -> Bool {
+        guard !server.isDeleted, !machinesBeingDeleted.contains(server.id),
+              !removedServerIDs.contains(server.id) else { return false }
+        switch scope {
+        case .single:
+            // An explicit single-host refresh can confirm trust or test a repair.
+            return true
+        case .all:
+            // Keep the global refresh command's one-shot behavior for paused hosts.
+            return state.monitoringFailure?.allowsAutomaticRetry != false
+        case .failed:
+            // The existing menu command targets failures, not an otherwise stale sample.
+            return server.enableDashboardMonitor && state.monitoringFailure?.allowsAutomaticRetry == true
+        case .attention:
+            return server.enableDashboardMonitor && attentionClock.isRetryable(server.id)
+                && state.monitoringFailure?.allowsAutomaticRetry != false
         }
-        guard !targets.isEmpty else { return }
-        let serverIDs = targets.map(\.id)
-        serverIDs.forEach { setRefreshing(true, serverID: $0) }
-        defer { serverIDs.forEach { setRefreshing(false, serverID: $0) } }
-        _ = await monitoringCoordinator.refresh(serverIDs: serverIDs)
+    }
+
+    private func submitMonitoring(_ requested: [UUID], scope: RefreshScope) async -> [UUID: Bool] {
+        guard !requested.isEmpty, !didShutdown, !Task.isCancelled, !attentionClock.isSuspended else { return [:] }
+        let suspension = monitoringSuspensionRevision
+        await monitoringSuspensionTask?.value
+        guard !didShutdown, !Task.isCancelled, suspension == monitoringSuspensionRevision else { return [:] }
+        let schedule = currentMonitoringSchedule()
+        let batch = UUID()
+        var generations: [UUID: UInt64] = [:]
+        var ids: [UUID] = []
+        for id in requested {
+            guard generations[id] == nil, let generation = monitoringGenerations[id],
+                  let server = serverRecords[id], let state = runtimeStates[id]?.renderState,
+                  !state.isRefreshing, canRefresh(server, state: state, scope: scope) else { continue }
+            generations[id] = generation
+            ids.append(id)
+            monitoringReservations[id] = MonitoringReservation(batch: batch, scope: scope)
+            setRefreshing(true, serverID: id)
+        }
+        guard !ids.isEmpty else {
+            // Reconciliation may have invalidated a disabled/deleted target.
+            await monitoringCoordinator.configure(
+                targets: schedule.targets, interval: schedule.interval, revision: schedule.revision
+            )
+            return [:]
+        }
+        defer {
+            // A collector takes ownership of its own busy flag on dispatch. Only
+            // release cancelled/rejected reservations still belonging to us.
+            for id in ids where monitoringReservations[id]?.batch == batch {
+                monitoringReservations[id] = nil
+                if !collectingMonitors.contains(id) { setRefreshing(false, serverID: id) }
+            }
+        }
+        return await monitoringCoordinator.refresh(
+            serverIDs: ids, generations: generations, schedule: schedule
+        )
     }
 
     func testSSH(_ server: ServerRecord) async {
@@ -1451,16 +1683,14 @@ final class AppState: ObservableObject {
                 server.verificationStatus = .sshReady
             }
             var state = runtime(for: server).renderState
-            state.status = state.status == .online ? .online : .unknown
-            state.error = nil
+            if state.monitoringFailure == nil {
+                state.status = state.status == .online ? .online : .unknown
+                state.error = nil
+            }
             publish(state, for: server.id)
             eventLog.append(serverID: server.id, module: .ssh, message: "SSH 测试成功")
         } catch {
-            applyFailure(
-                error,
-                to: server.id,
-                remoteOS: runtime(for: server).renderState.snapshot.distribution
-            )
+            applyFailure(error, to: server.id)
         }
     }
 
@@ -1488,11 +1718,7 @@ final class AppState: ObservableObject {
             if server.verificationStatus == .sshReady {
                 server.verificationStatus = .monitorUnsupported
             }
-            applyFailure(
-                error,
-                to: server.id,
-                remoteOS: runtime(for: server).renderState.snapshot.distribution
-            )
+            applyFailure(error, to: server.id)
         }
     }
 
@@ -1643,22 +1869,30 @@ final class AppState: ObservableObject {
     }
 
     func removeRuntimeData(for serverID: UUID) {
-        RemoteEditorStore.shared.unregister(serverID: serverID)
-        DirectorySyncStore.shared.unregister(serverID: serverID)
+        removedServerIDs.insert(serverID)
+        if fileServicesEnabled {
+            RemoteEditorStore.shared.unregister(serverID: serverID)
+            DirectorySyncStore.shared.unregister(serverID: serverID)
+        }
         inspectorFileControllers.removeValue(forKey: serverID)?.close()
         if let old = runtimeStates.removeValue(forKey: serverID)?.renderState {
             fleetSummaryState.replace(old: old, with: nil)
         }
         configs[serverID] = nil
         serverRecords[serverID] = nil
+        invalidateMonitoring(for: serverID)
+        monitoringMembership[serverID] = nil
+        attentionClock.remove(serverID: serverID)
         historyBootstrappedServerIDs.remove(serverID)
         historyHydrationQueue.remove(serverID)
         for (id, controller) in fileControllers where controller.server.id == serverID {
             controller.close(); fileControllers[id] = nil
         }
         terminalRegistry.closeAll(for: serverID)
+        // Reconcile from live membership. A delayed remove must not cancel a
+        // replacement which has been inserted with the same UUID.
+        synchronizeMonitoringSchedule()
         Task {
-            await monitoringCoordinator.remove(serverID: serverID)
             await ConnectionProcessController.shared.terminateAll(for: serverID)
         }
         if selectedServerID == serverID {
@@ -1672,6 +1906,14 @@ final class AppState: ObservableObject {
     func beginShutdownStateTransition() -> Bool {
         guard !didShutdown else { return false }
         didShutdown = true
+        attentionClock.stop()
+        monitoringConfigurationTask?.cancel()
+        monitoringConfigurationTask = nil
+        monitoringSuspensionTask?.cancel()
+        monitoringSuspensionTask = nil
+        monitoringReservations.removeAll()
+        collectingMonitors.removeAll()
+        authorizingMonitors.removeAll()
         historyHydrationTask?.cancel()
         historyHydrationTask = nil
         historyHydrationQueue.cancel()
@@ -1854,8 +2096,7 @@ final class AppState: ObservableObject {
 
     func clearCachedServerLocations() {
         for serverID in Array(runtimeStates.keys) {
-            var state = runtimeState(for: serverID).renderState
-            guard state.snapshot.geoLocation != nil else { continue }
+            guard var state = runtimeStates[serverID]?.renderState, state.snapshot.geoLocation != nil else { continue }
             state.snapshot.geoLocation = nil
             publish(state, for: serverID)
         }
@@ -1864,6 +2105,9 @@ final class AppState: ObservableObject {
 
     func setMonitoringSleeping(_ sleeping: Bool) {
         guard !didShutdown else { return }
+        let suspended = attentionClock.isSuspended
+        attentionClock.setSleeping(sleeping)
+        synchronizeSuspension(.sleep, active: sleeping, wasSuspended: suspended)
         do {
             if sleeping {
                 try monitoringHistory?.beginLifecycleGap(
@@ -1881,14 +2125,13 @@ final class AppState: ObservableObject {
         } catch {
             reportHistoryFailure()
         }
-        Task { [weak self] in
-            guard let self, !self.didShutdown else { return }
-            await self.monitoringCoordinator.setSleeping(sleeping)
-        }
     }
 
     func setMonitoringNetworkAvailable(_ available: Bool) {
         guard !didShutdown else { return }
+        let suspended = attentionClock.isSuspended
+        attentionClock.setNetworkAvailable(available)
+        synchronizeSuspension(.network, active: !available, wasSuspended: suspended)
         do {
             if available {
                 try monitoringHistory?.endLifecycleGap(
@@ -1906,17 +2149,41 @@ final class AppState: ObservableObject {
         } catch {
             reportHistoryFailure()
         }
-        Task { [weak self] in
+    }
+
+    private func synchronizeSuspension(
+        _ reason: MonitoringSuspensionReason, active: Bool, wasSuspended: Bool
+    ) {
+        if attentionClock.isSuspended != wasSuspended {
+            monitoringSuspensionRevision &+= 1
+            if attentionClock.isSuspended {
+                let interrupted = collectingMonitors.union(monitoringReservations.keys)
+                monitoringReservations.removeAll()
+                collectingMonitors.removeAll()
+                authorizingMonitors.removeAll()
+                for id in interrupted { setRefreshing(false, serverID: id) }
+            }
+        }
+        // Serialize rapid offline/online and sleep/wake transitions. A click
+        // after recovery must not join a collector from before the interruption.
+        let previous = monitoringSuspensionTask
+        monitoringSuspensionTask = Task { [weak self] in
+            await previous?.value
             guard let self, !self.didShutdown else { return }
-            await self.monitoringCoordinator.setNetworkAvailable(available)
+            switch reason {
+            case .sleep: await self.monitoringCoordinator.setSleeping(active)
+            case .network: await self.monitoringCoordinator.setNetworkAvailable(!active)
+            }
         }
     }
 
     func refreshMonitoringPowerMode() {
-        Task {
-            await monitoringCoordinator.setLowPowerMode(
-                ProcessInfo.processInfo.isLowPowerModeEnabled
-            )
+        guard !didShutdown, !MacUIFixture.isEnabled else { return }
+        monitoringLowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+        Task { [weak self] in
+            guard let self, !self.didShutdown else { return }
+            await self.monitoringCoordinator.setLowPowerMode(self.monitoringLowPowerMode)
+            await self.configureMonitoringSchedule()
         }
     }
 
@@ -1936,10 +2203,11 @@ final class AppState: ObservableObject {
         let request = pendingTrust.flatMap { $0.id == requestID ? $0 : nil }
         do {
             if let probe = try await trustCoordinator.accept(requestID) {
-                if let request {
-                    var state = runtimeState(for: request.serverID).renderState
-                    state.error = nil
-                    publish(state, for: request.serverID)
+                if let request, var state = runtimeStates[request.serverID]?.renderState {
+                    if state.monitoringFailure == nil {
+                        state.error = nil
+                        publish(state, for: request.serverID)
+                    }
                     eventLog.append(
                         serverID: request.serverID,
                         module: .ssh,
@@ -1949,8 +2217,8 @@ final class AppState: ObservableObject {
                 return probe
             }
         } catch {
-            if let request {
-                applyFailure(error, to: request.serverID, remoteOS: nil)
+            if let request, runtimeStates[request.serverID] != nil {
+                applyFailure(error, to: request.serverID)
             }
         }
         return nil
@@ -1961,8 +2229,11 @@ final class AppState: ObservableObject {
     }
 
     private func synchronizeMonitoringSchedule() {
-        Task { [weak self] in
-            await self?.configureMonitoringSchedule()
+        guard !didShutdown, monitoringConfigurationTask == nil else { return }
+        monitoringConfigurationTask = Task { [weak self] in
+            guard let self else { return }
+            self.monitoringConfigurationTask = nil
+            await self.configureMonitoringSchedule()
         }
     }
 
@@ -1972,64 +2243,147 @@ final class AppState: ObservableObject {
         await configureMonitoringSchedule()
     }
 
-    private func configureMonitoringSchedule() async {
-        let targets = serverRecords.values.map {
-            MonitoringScheduleTarget(
-                serverID: $0.id,
-                enabled: $0.enableDashboardMonitor
+    private func invalidateMonitoring(for serverID: UUID) {
+        monitoringGenerations[serverID] = nil
+        monitoringReservations[serverID] = nil
+        collectingMonitors.remove(serverID)
+        authorizingMonitors[serverID] = nil
+        setRefreshing(false, serverID: serverID)
+    }
+
+    private func currentMonitoringSchedule() -> MonitoringSchedule {
+        let targets: [MonitoringScheduleTarget] = serverRecords.compactMap { id, server in
+            guard !machinesBeingDeleted.contains(id), !removedServerIDs.contains(id), !server.isDeleted else { return nil }
+            let enabled = server.enableDashboardMonitor
+            if let wasEnabled = monitoringMembership[id], wasEnabled != enabled {
+                invalidateMonitoring(for: id)
+            }
+            monitoringMembership[id] = enabled
+            if monitoringGenerations[id] == nil {
+                nextMonitoringGeneration &+= 1
+                monitoringGenerations[id] = nextMonitoringGeneration
+            }
+            return MonitoringScheduleTarget(
+                serverID: id, enabled: enabled,
+                generation: monitoringGenerations[id] ?? nextMonitoringGeneration,
+                allowsAutomaticRetry: runtimeStates[id]?.renderState.monitoringFailure?.allowsAutomaticRetry != false
             )
         }
-        await monitoringCoordinator.configure(
+        attentionClock.configure(
             targets: targets,
-            interval: refreshInterval
+            interval: MonitoringScheduleTarget.effectiveInterval(refreshInterval, lowPowerMode: monitoringLowPowerMode),
+            states: runtimeStates
         )
+        monitoringScheduleRevision &+= 1
+        return MonitoringSchedule(targets: targets, interval: refreshInterval, revision: monitoringScheduleRevision)
+    }
+
+    private func configureMonitoringSchedule() async {
+        await monitoringSuspensionTask?.value
+        guard !didShutdown else { return }
+        let schedule = currentMonitoringSchedule()
+        await monitoringCoordinator.configure(
+            targets: schedule.targets, interval: schedule.interval, revision: schedule.revision
+        )
+    }
+
+    /// Only an explicitly requested, single-host refresh may bring up the existing
+    /// trust dialog. Remember the reason even if that dialog is dismissed.
+    private func noteMonitoringTrustChallenge(_ request: HostTrustRequest) {
+        let id = request.serverID
+        guard let config = authorizingMonitors[id], !attentionClock.isSuspended,
+              var state = runtimeStates[id]?.renderState else { return }
+        let isEndpoint = request.source == .monitoring && request.config == config
+        let isHop = request.source == .connectionRoute && config.route?.hops.contains(where: {
+            $0.endpoint.host == request.config.host && $0.endpoint.port == request.config.port
+                && $0.endpoint.username == request.config.username
+        }) == true
+        guard isEndpoint || isHop else { return }
+        let failure: MonitoringFailure = request.replacing ? .hostKeyChanged : .hostKeyUntrusted
+        state.monitoringFailure = failure
+        state.status = .failed
+        state.error = failure.summary
+        state.diagnostics = nil
+        publish(state, for: id)
     }
 
     private func collectMonitoringRequest(
         serverID: UUID,
-        origin: MonitoringRequestOrigin
-    ) async -> Bool {
-        guard !didShutdown, !Task.isCancelled,
+        origin: MonitoringRequestOrigin,
+        generation: UInt64
+    ) async -> MonitoringCollectionOutcome {
+        guard !didShutdown, !Task.isCancelled, !attentionClock.isSuspended,
+              monitoringGenerations[serverID] == generation,
               let server = serverRecords[serverID],
-              origin == .manual || server.enableDashboardMonitor else {
-            return false
-        }
-        return await collect(server)
-    }
+              let runtime = runtimeStates[serverID], !server.isDeleted,
+              !machinesBeingDeleted.contains(serverID) else { return .discarded }
 
-    private func collect(_ server: ServerRecord) async -> Bool {
-        guard !didShutdown, !Task.isCancelled else { return false }
-        var startingState = runtime(for: server).renderState
+        let scope = origin == .manual ? monitoringReservations.removeValue(forKey: serverID)?.scope : nil
+        var startingState = runtime.renderState
+        let allowed: Bool
+        switch origin {
+        case .automatic:
+            allowed = refreshInterval > 0 && server.enableDashboardMonitor
+                && startingState.monitoringFailure?.allowsAutomaticRetry != false
+        case .manual:
+            allowed = scope.map { canRefresh(server, state: startingState, scope: $0) } ?? false
+        }
+        guard allowed else {
+            setRefreshing(false, serverID: serverID)
+            return startingState.monitoringFailure?.allowsAutomaticRetry == false ? .requiresAction : .discarded
+        }
+
+        let suspension = monitoringSuspensionRevision
+        let wasPersisted = server.modelContext != nil
+        let recordConfig = server.connectionConfig
+        let config = connectionConfig(for: server)
+        let enabled = server.enableDashboardMonitor
+        let interactive = origin == .manual && scope == .single
+        collectingMonitors.insert(serverID)
+        func isCurrent() -> Bool {
+            !didShutdown && !Task.isCancelled && !attentionClock.isSuspended
+                && suspension == monitoringSuspensionRevision
+                && monitoringGenerations[serverID] == generation
+                && runtimeStates[serverID] === runtime && serverRecords[serverID] === server
+                && !machinesBeingDeleted.contains(serverID)
+                && (!wasPersisted || server.modelContext != nil) && !server.isDeleted
+                && server.enableDashboardMonitor == enabled && server.connectionConfig == recordConfig
+        }
+        defer {
+            if !didShutdown, suspension == monitoringSuspensionRevision,
+               monitoringGenerations[serverID] == generation,
+               runtimeStates[serverID] === runtime {
+                collectingMonitors.remove(serverID)
+                authorizingMonitors[serverID] = nil
+                setRefreshing(false, serverID: serverID)
+            }
+        }
+
         startingState.isRefreshing = true
         if startingState.status == .unknown {
             startingState.status = .connecting
         }
-        publish(startingState, for: server.id)
+        publish(startingState, for: serverID)
         do {
-            let config = connectionConfig(for: server)
-            let started = Date()
-            var snapshot = try await performTrustedConnection(
-                config,
-                source: .monitoring
-            ) {
-                try await SSHMonitoringService.collect(config)
-            }
-            guard !didShutdown else { return false }
-            guard !Task.isCancelled else {
-                setRefreshing(false, serverID: server.id)
-                return false
-            }
+            let started = monitoringClock.scheduleNow()
+            var snapshot = try await monitoringSnapshot(
+                config: config, origin: origin, interactive: interactive,
+                forceScan: startingState.monitoringFailure?.action == .trustedHosts,
+                isCurrent: isCurrent
+            )
+            guard isCurrent() else { return .discarded }
+            guard snapshot.capturedAt != .distantPast else { throw MonitoringError.invalidResponse("") }
             if PrivacySettings.disableLocationLookup {
                 snapshot.geoLocation = nil
             }
-            let elapsed = Date().timeIntervalSince(started)
+            let elapsed = max(0, monitoringClock.scheduleNow().timeIntervalSince(started))
             applyDerivedMetrics(
                 to: &snapshot,
                 previous: startingState.snapshot,
-                serverID: server.id
+                serverID: serverID
             )
             let publishInterval = PerformanceTrace.begin(.monitorPublish)
-            var completedState = runtime(for: server).renderState
+            var completedState = runtime.renderState
             completedState.snapshot = snapshot
             completedState.history = appendingHistory(
                 snapshot,
@@ -2038,51 +2392,87 @@ final class AppState: ObservableObject {
             completedState.status = .online
             completedState.error = nil
             completedState.diagnostics = nil
+            completedState.monitoringFailure = nil
             completedState.isRefreshing = false
             completedState.lastSuccessfulMonitorAt = snapshot.capturedAt
             do {
-                try monitoringHistory?.recordSnapshot(snapshot, serverID: server.id)
+                try monitoringHistory?.recordSnapshot(snapshot, serverID: serverID)
                 if monitoringHistoryError != nil {
                     monitoringHistoryError = nil
                 }
             } catch {
                 reportHistoryFailure()
             }
-            publish(completedState, for: server.id)
+            publish(completedState, for: serverID, sampleArrived: true)
             server.lastConnectedAt = .now
             server.lastSuccessfulMonitorAt = snapshot.capturedAt
             server.lastLatencyMS = elapsed * 1000
             PerformanceTrace.end(publishInterval)
-            eventLog.append(serverID: server.id, module: .monitoring, message: "监控采集成功")
-            return true
+            eventLog.append(serverID: serverID, module: .monitoring, message: "监控采集成功")
+            return .success
         } catch {
-            guard !didShutdown else { return false }
-            if Task.isCancelled || (error as? ConnectionError) == .cancelled {
-                setRefreshing(false, serverID: server.id)
-                return false
+            guard isCurrent() else { return .discarded }
+            var state = runtime.renderState
+            guard let classified = MonitoringFailure.classify(error) else {
+                return state.monitoringFailure?.allowsAutomaticRetry == false ? .requiresAction : .discarded
             }
+            let failure = classified.preservingProtection(over: state.monitoringFailure)
             do {
                 try monitoringHistory?.recordFailure(
                     error,
-                    serverID: server.id,
+                    serverID: serverID,
                     at: monitoringClock.now()
                 )
             } catch {
                 reportHistoryFailure()
             }
-            applyFailure(
-                error,
-                to: server.id,
-                remoteOS: runtime(for: server).renderState.snapshot.distribution
+            state.monitoringFailure = failure
+            state.status = .failed
+            state.error = failure.summary
+            state.isRefreshing = false
+            state.diagnostics = SSHDiagnostics.report(config: config, error: error)
+            publish(state, for: serverID)
+            eventLog.append(
+                serverID: serverID, module: .monitoring, level: "error",
+                message: "监控采集失败（\((error as? ConnectionError)?.code ?? "MON_FAILED")）"
             )
-            return false
+            return failure.allowsAutomaticRetry ? .failure : .requiresAction
         }
+    }
+
+    private func monitoringSnapshot(
+        config: ServerConnectionConfig,
+        origin: MonitoringRequestOrigin,
+        interactive: Bool,
+        forceScan: Bool,
+        isCurrent: () -> Bool
+    ) async throws -> ServerSnapshot {
+        if interactive { authorizingMonitors[config.id] = config }
+        #if SERVERDASH_MAC_QA
+        if MacUIFixture.isEnabled {
+            return try await MacUIFixture.monitoringSnapshot(serverID: config.id, origin: origin)
+        }
+        #endif
+        #if DEBUG
+        if !fileServicesEnabled, let testMonitoringCollector {
+            return try await testMonitoringCollector(config.id, origin, interactive)
+        }
+        #endif
+        // Check every hop and the endpoint before running the command. Do not
+        // re-run a collector that reports a changed host key.
+        try await authorizeConnection(
+            config, source: .monitoring, forceScan: forceScan, interactive: interactive
+        )
+        authorizingMonitors[config.id] = nil
+        guard isCurrent() else { throw CancellationError() }
+        return try await SSHMonitoringService.collect(config)
     }
 
     func authorizeConnection(
         _ config: ServerConnectionConfig,
         source: HostTrustSource,
-        forceScan: Bool = false
+        forceScan: Bool = false,
+        interactive: Bool = true
     ) async throws {
         if MacUIFixture.isEnabled { throw URLError(.notConnectedToInternet) }
         let route = try validateConnectionConfiguration(config)
@@ -2103,7 +2493,8 @@ final class AppState: ObservableObject {
                 try await trustCoordinator.authorize(
                     hopConfig,
                     source: .connectionRoute,
-                    forceScan: forceScan
+                    forceScan: forceScan,
+                    interactive: interactive
                 )
             } else {
                 let prefix = authorizedPrefix
@@ -2111,6 +2502,7 @@ final class AppState: ObservableObject {
                     hopConfig,
                     source: .connectionRoute,
                     forceScan: forceScan,
+                    interactive: interactive,
                     scanProvider: { host, port, preferred in
                         try HopHostKeyScanner.scan(
                             host: host,
@@ -2127,7 +2519,8 @@ final class AppState: ObservableObject {
             try await trustCoordinator.authorize(
                 config,
                 source: source,
-                forceScan: forceScan
+                forceScan: forceScan,
+                interactive: interactive
             )
         } else {
             let prefix = authorizedPrefix
@@ -2135,6 +2528,7 @@ final class AppState: ObservableObject {
                 config,
                 source: source,
                 forceScan: forceScan,
+                interactive: interactive,
                 scanProvider: { host, port, preferred in
                     try HopHostKeyScanner.scan(
                         host: host,
@@ -2210,11 +2604,14 @@ final class AppState: ObservableObject {
         for id in ids {
             machinesBeingDeleted.insert(id)
             machineDeletionGenerations[id, default: 0] &+= 1
+            invalidateMonitoring(for: id)
         }
+        synchronizeMonitoringSchedule()
     }
 
     func endMachineDeletion(_ ids: [UUID]) {
         machinesBeingDeleted.subtract(ids)
+        synchronizeMonitoringSchedule()
     }
 
     /// Re-reads the supervisor right before a deletion commits.
@@ -2333,39 +2730,15 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func applyFailure(_ error: Error, to serverID: UUID, remoteOS: String?) {
-        let waitingForTrust: Bool = {
-            switch error as? ConnectionError {
-            case .hostKeyUntrusted, .hostKeyChanged:
-                return true
-            default:
-                return false
-            }
-        }()
-        var state = runtimeState(for: serverID).renderState
-        state.status = waitingForTrust ? .unknown : .failed
-        state.error = waitingForTrust
-            ? (error as? ConnectionError == .hostKeyUntrusted
-                ? "请先确认主机指纹。"
-                : error.localizedDescription)
-            : error.localizedDescription
-        state.isRefreshing = false
-        let config = configs[serverID] ?? ServerConnectionConfig(
-            id: serverID,
-            credentialID: serverID,
-            name: "",
-            host: "",
-            port: 22,
-            username: "",
-            authentication: .privateKey,
-            privateKeyPath: ""
-        )
-        state.diagnostics = SSHDiagnostics.report(
-            config: config,
-            error: error,
-            remoteOS: remoteOS
-        )
-        publish(state, for: serverID)
+    private func applyFailure(_ error: Error, to serverID: UUID) {
+        guard var state = runtimeStates[serverID]?.renderState,
+              let failure = MonitoringFailure.classify(error) else { return }
+        if state.monitoringFailure == nil {
+            state.status = failure.action == .trustedHosts ? .unknown : .failed
+            state.error = failure.summary
+            state.diagnostics = configs[serverID].map { SSHDiagnostics.report(config: $0, error: error) }
+            publish(state, for: serverID)
+        }
         eventLog.append(
             serverID: serverID,
             module: .ssh,

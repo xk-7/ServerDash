@@ -87,6 +87,25 @@ enum MainContentRoute: Equatable {
     }
 }
 
+/// Invalidate just the affected monitoring requests, including a password
+/// replacement that leaves the account reference unchanged.
+struct MonitoringCredentialVersions: Equatable {
+    private let identities: [UUID: ServerEditorIdentityVersion]
+    private let keys: [UUID: ServerEditorSSHKeyVersion]
+
+    init(identities: [IdentityRecord], keys: [SSHKeyRecord]) {
+        self.identities = identities.reduce(into: [:]) { $0[$1.id] = ServerEditorIdentityVersion($1) }
+        self.keys = keys.reduce(into: [:]) { $0[$1.id] = ServerEditorSSHKeyVersion($1) }
+    }
+
+    func changes(since previous: Self) -> (identities: Set<UUID>, keys: Set<UUID>) {
+        func changed<Value: Equatable>(_ old: [UUID: Value], _ new: [UUID: Value]) -> Set<UUID> {
+            Set(old.keys).union(new.keys).filter { old[$0] != new[$0] }
+        }
+        return (changed(previous.identities, identities), changed(previous.keys, keys))
+    }
+}
+
 struct ContentView: View {
     @Environment(\.modelContext) private var modelContext
     @Environment(\.openSettings) private var openSettings
@@ -128,22 +147,8 @@ struct ContentView: View {
         return servers.first { $0.id == serverID }
     }
 
-    /// Values that can change the configuration of a future connection.
-    /// Existing terminal/RDP session owners are intentionally not touched.
-    private var identityConnectionSignature: [String] {
-        identities.map {
-            [$0.id.uuidString, $0.username, $0.authenticationRawValue,
-             $0.sshKeyID?.uuidString ?? "", String($0.updatedAt.timeIntervalSinceReferenceDate)]
-                .joined(separator: "|")
-        }
-    }
-
-    private var keyConnectionSignature: [String] {
-        sshKeys.map {
-            [$0.id.uuidString, $0.filePath, $0.storageModeRawValue,
-             String($0.hasPassphrase), $0.fingerprint]
-                .joined(separator: "|")
-        }
+    private var credentialVersions: MonitoringCredentialVersions {
+        MonitoringCredentialVersions(identities: identities, keys: sshKeys)
     }
 
     private var detailModeBinding: Binding<DetailMode> {
@@ -278,11 +283,9 @@ struct ContentView: View {
             .onChange(of: servers.count) {
                 appState.bootstrap(servers: servers, context: modelContext)
             }
-            .onChange(of: identityConnectionSignature) {
-                synchronizeIdentityConnections()
-            }
-            .onChange(of: keyConnectionSignature) {
-                synchronizeIdentityConnections()
+            .onChange(of: credentialVersions) { old, new in
+                let changes = new.changes(since: old)
+                synchronizeIdentityConnections(changedIdentityIDs: changes.identities, changedKeyIDs: changes.keys)
             }
             .onChange(of: connectionRoutes.map(\.revision)) {
                 synchronizeIdentityConnections()
@@ -429,7 +432,9 @@ struct ContentView: View {
         appState.select(nil)
     }
 
-    private func synchronizeIdentityConnections() {
+    private func synchronizeIdentityConnections(
+        changedIdentityIDs: Set<UUID> = [], changedKeyIDs: Set<UUID> = []
+    ) {
         ConnectionConfigResolver.synchronize(
             servers: servers,
             identities: identities,
@@ -444,7 +449,7 @@ struct ContentView: View {
                 routes: connectionRoutes
             )
         }
-        appState.applyResolvedConfigs(resolved)
+        appState.applyResolvedConfigs(resolved, changedIdentityIDs: changedIdentityIDs, changedKeyIDs: changedKeyIDs)
         try? modelContext.save()
     }
 
