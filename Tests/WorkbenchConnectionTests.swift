@@ -1,7 +1,7 @@
 import AppKit
 import Darwin
 import SwiftData
-import SwiftTerm
+@testable import SwiftTerm
 import XCTest
 @testable import ServerDash
 
@@ -254,6 +254,68 @@ final class WorkbenchConnectionTests: XCTestCase {
         XCTAssertTrue(LocalPortAvailability.isAvailable(address: "127.0.0.1", port: port, reuseAddress: true))
     }
 
+    func testLocalShellDeliversQueuedOutputBeforeExit() throws {
+        let shell = ShellProbe()
+        let reader = shell.process.readQueue
+        reader.suspend()
+        defer { shell.stop() }
+        let pid = shell.start("printf local-shell-fixture")
+        // Keep the final read queued until the real process source observed the child's exit.
+        let observed = shell.waitForProcessEvent()
+        let premature = shell.exitCount
+        reader.resume()
+        XCTAssertTrue(observed)
+        XCTAssertEqual(premature, 0, "Disconnect was published while the output was still queued")
+        try shell.verifyExit(of: pid, output: "local-shell-fixture", status: 0)
+    }
+
+    func testLocalShellDeliversEntireTailAndNonzeroStatus() throws {
+        let shell = ShellProbe()
+        defer { shell.stop() }
+        let pid = shell.start("printf '%065536d' 0; printf end; exit 7")
+        try shell.verifyExit(of: pid, output: String(repeating: "0", count: 65_536) + "end", status: 7 << 8)
+    }
+
+    func testLocalShellExitDoesNotWaitForInheritedSlave() throws {
+        var gate = [Int32](repeating: -1, count: 2)
+        guard pipe(&gate) == 0 else { return XCTFail("Could not create the child gate") }
+        defer { close(gate[0]); close(gate[1]) }
+        var ack = [Int32](repeating: -1, count: 2)
+        guard pipe(&ack) == 0 else { return XCTFail("Could not create the child acknowledgement") }
+        defer { close(ack[0]); close(ack[1]) }
+        let shell = ShellProbe()
+        defer { shell.stop() }
+        // The child inherits stdout and cannot finish until after we observe its parent's exit.
+        let pid = shell.start("""
+            trap '' HUP
+            (IFS= read -r -t 6 token <&\(gate[0]) && [ "$token" = go ] && printf H >&\(ack[1])) &
+            printf held
+            """)
+        try shell.verifyExit(of: pid, output: "held", status: 0)
+        XCTAssertEqual(write(gate[1], "go\n", 3), 3)
+        var poller = pollfd(fd: ack[0], events: Int16(POLLIN), revents: 0)
+        guard poll(&poller, 1, 2000) == 1 else { return XCTFail("The child did not acknowledge release") }
+        var token: UInt8 = 0
+        XCTAssertEqual(read(ack[0], &token, 1), 1)
+        XCTAssertEqual(token, UInt8(ascii: "H"))
+    }
+
+    func testLocalShellStopDiscardsRetiredOutputOnRestart() throws {
+        let shell = ShellProbe()
+        defer { shell.stop() }
+        let reader = shell.process.readQueue
+        reader.suspend()
+        let first = shell.start("printf retired")
+        let observed = shell.waitForProcessEvent()
+        shell.stop()
+        let next = shell.start("printf current")
+        reader.resume()
+        XCTAssertTrue(observed)
+        XCTAssertGreaterThan(first, 0)
+        XCTAssertNotEqual(next, first)
+        try shell.verifyExit(of: next, output: "current", status: 0)
+    }
+
     private func fixtureConfig() -> ServerConnectionConfig {
         .init(id: UUID(), credentialID: UUID(), name: "Fixture", host: "example.invalid", port: 22, username: "fixture", authentication: .password, privateKeyPath: "")
     }
@@ -333,5 +395,59 @@ private final class SOCKSLoopbackFixture: @unchecked Sendable {
         _ = setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         _ = setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, socklen_t(MemoryLayout<Int32>.size))
+    }
+}
+
+private final class ShellProbe: LocalProcessDelegate {
+    private let delivery = DispatchQueue(label: "ServerDashTests.local-shell")
+    private(set) lazy var process = LocalProcess(delegate: self, dispatchQueue: delivery)
+    private let observed = DispatchSemaphore(value: 0)
+    private let ended = DispatchSemaphore(value: 0)
+    private var exits: [(status: Int32?, bytes: [UInt8])] = []
+    private var output: [UInt8] = []
+
+    var exitCount: Int { delivery.sync { exits.count } }
+    func getWindowSize() -> winsize { winsize(ws_row: 24, ws_col: 80, ws_xpixel: 0, ws_ypixel: 0) }
+    func dataReceived(slice: ArraySlice<UInt8>) { output.append(contentsOf: slice) }
+    func processTerminated(_ source: LocalProcess, exitCode: Int32?) {
+        exits.append((exitCode, output))
+        ended.signal()
+    }
+    func start(_ script: String) -> pid_t {
+        delivery.sync {
+            process.startProcess(executable: "/bin/sh", args: ["-c", script],
+                                 environment: ["PATH=/usr/bin:/bin", "TERM=xterm-256color"],
+                                 execName: "sh", currentDirectory: NSTemporaryDirectory())
+            XCTAssertTrue(process.running)
+            // Observe the existing source. Never replace its event handler or synthesize an exit.
+            process.childMonitor?.setCancelHandler { [observed] in observed.signal() }
+            return process.shellPid
+        }
+    }
+    func waitForProcessEvent() -> Bool {
+        observed.wait(timeout: .now() + 3) == .success
+    }
+    func stop() { delivery.sync { process.terminate() } }
+    func verifyExit(of pid: pid_t, output expected: String, status: Int32) throws {
+        guard pid > 0 else { return XCTFail("Shell did not start") }
+        guard ended.wait(timeout: .now() + 3) == .success else { return XCTFail("Missing shell exit") }
+        // The snapshot at termination is immutable, even if an erroneous late read arrives.
+        process.readQueue.sync {}
+        try delivery.sync {
+            let event = try XCTUnwrap(exits.first)
+            XCTAssertEqual(exits.count, 1)
+            XCTAssertEqual(event.status, status)
+            XCTAssertEqual(event.bytes.count, expected.utf8.count)
+            XCTAssertTrue(event.bytes.elementsEqual(expected.utf8))
+            XCTAssertEqual(output.count, event.bytes.count)
+            XCTAssertFalse(process.running)
+            XCTAssertEqual(process.childfd, -1)
+            XCTAssertEqual(process.shellPid, 0)
+            var info = siginfo_t()
+            let result = waitid(P_PID, id_t(pid), &info, WNOHANG | WEXITED | WNOWAIT)
+            let error = errno
+            XCTAssertEqual(result, -1)
+            XCTAssertEqual(error, ECHILD)
+        }
     }
 }
