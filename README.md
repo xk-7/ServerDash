@@ -4,18 +4,18 @@
 
 ServerDash is a native macOS, iPhone, and iPad monitoring, SSH terminal, and SFTP client for Linux VPS hosts. It is built with SwiftUI, requires macOS 14 or iOS/iPadOS 18, and does not require a server-side agent.
 
-## Download [ServerDash 1.0.8](https://github.com/xk-7/ServerDash/releases/tag/v1.0.8) (build 13)
+## Download [ServerDash 1.0.9](https://github.com/xk-7/ServerDash/releases/tag/v1.0.9) (build 14)
 
-**[macOS universal DMG](https://github.com/xk-7/ServerDash/releases/download/v1.0.8/ServerDash-1.0.8-macOS.dmg)** · [SHA-256 checksums](https://github.com/xk-7/ServerDash/releases/download/v1.0.8/ServerDash-1.0.8-SHA256SUMS.txt) · [Offline release notes](https://github.com/xk-7/ServerDash/releases/download/v1.0.8/ServerDash-1.0.8-Release-Notice.md)
+**[macOS universal DMG](https://github.com/xk-7/ServerDash/releases/download/v1.0.9/ServerDash-1.0.9-macOS.dmg)** · [SHA-256 checksums](https://github.com/xk-7/ServerDash/releases/download/v1.0.9/ServerDash-1.0.9-SHA256SUMS.txt) · [Offline release notes](https://github.com/xk-7/ServerDash/releases/download/v1.0.9/ServerDash-1.0.9-Release-Notice.md)
 
 The DMG supports Apple Silicon and Intel Macs running macOS 14 or later. The app uses an ad-hoc signature and has not been notarized by Apple.
 
-The [iPhone ZIP](https://github.com/xk-7/ServerDash/releases/download/v1.0.8/ServerDash-1.0.8-iPhone-Simulator.zip) and [iPad ZIP](https://github.com/xk-7/ServerDash/releases/download/v1.0.8/ServerDash-1.0.8-iPad-Simulator.zip) are **only for Xcode Simulator** running iOS or iPadOS 18 or later. They cannot be installed on physical devices. See the [Simulator installation guide](Docs/SIMULATOR_INSTALL.md).
+The [iPhone ZIP](https://github.com/xk-7/ServerDash/releases/download/v1.0.9/ServerDash-1.0.9-iPhone-Simulator.zip) and [iPad ZIP](https://github.com/xk-7/ServerDash/releases/download/v1.0.9/ServerDash-1.0.9-iPad-Simulator.zip) are **only for Xcode Simulator** running iOS or iPadOS 18 or later. They cannot be installed on physical devices. See the [Simulator installation guide](Docs/SIMULATOR_INSTALL.md).
 
 Keep the original filenames and run this command in the folder containing your downloads and the checksum file. Look for `OK` beside each DMG, ZIP or release notice you downloaded.
 
 ```bash
-shasum -a 256 -c --ignore-missing ServerDash-1.0.8-SHA256SUMS.txt
+shasum -a 256 -c --ignore-missing ServerDash-1.0.9-SHA256SUMS.txt
 ```
 
 [Latest GitHub Release](https://github.com/xk-7/ServerDash/releases/latest) · [All releases](https://github.com/xk-7/ServerDash/releases)
@@ -25,7 +25,7 @@ shasum -a 256 -c --ignore-missing ServerDash-1.0.8-SHA256SUMS.txt
 ### RDP remote desktop (macOS, in development)
 
 - RDP machines live alongside SSH machines, with protocol filtering and dedicated desktop session tabs.
-- Version 1.0.8 uses the same FreeRDP/WinPR 3.34.2 and OpenSSL 3.5.10 as 1.0.7. RDP requires NLA/CredSSP and TLS 1.2 or later, with certificate fingerprint confirmation and optional local Keychain password storage.
+- Version 1.0.9 uses the same FreeRDP/WinPR 3.34.2 and OpenSSL 3.5.10 as 1.0.8. RDP requires NLA/CredSSP and TLS 1.2 or later, with certificate fingerprint confirmation and optional local Keychain password storage.
 - Resolution/color requests, fullscreen/multi-display configuration, keyboard modes, opt-in clipboard/directory redirection and audio configuration are implemented for controlled testing.
 - **Windows login, audio, file exchange, real multi-display operation and performance remain unverified.** This is not a completed RDP release. See [usage and current limits](Docs/RDP.md) and [acceptance record](Docs/RDP_QA.md).
 - iPhone/iPad do not gain RDP in this iteration. RDP does not enter SSH monitoring, identity, recording, AI or export flows.
@@ -81,7 +81,7 @@ Mixed-protocol host configuration files can also be exported/imported locally wi
 - Docker version, container states, images, and runtime details.
 - Reorderable and hideable monitoring cards with automatic capability-based visibility.
 - Shared dashboard/machine search, group/tag/monitoring filters, and name/group/creation-date sorting on all three platforms. Space-separated terms match across names, addresses, usernames, tags, and notes without changing monitoring scope. Retry failed monitoring from the Mac toolbar (`⌘⇧R`).
-- In the 1.0.9 Mac candidate, **Needs attention** counts monitored SSH hosts with failed or overdue samples in the current group, tag and search results. Retry one host or the eligible hosts in those results. Scoped retries and both fleet shortcuts skip busy hosts and hosts awaiting credential, Keychain or host-key review. Only Refresh All (⌘R) includes paused hosts for a one-time refresh. Retry Failed (⇧⌘R) covers enabled monitors with collection failures across the fleet.
+- On the Mac dashboard, **Needs attention** counts monitored SSH hosts with failed or overdue samples in the selected group and its subgroups, filtered by tag and search text. Retry one host or all eligible hosts in the current results. Scoped retries and both global shortcuts skip busy hosts and those awaiting credential, Keychain or host-key review. Refresh All (⌘R) includes paused hosts for a one-time refresh. Retry Failed (⇧⌘R) only retries enabled monitors with collection failures.
 - On Mac, `⌘F` focuses dashboard or machine search, preserving input and focus across window resizing. Multi-selected SSH hosts can enable or pause automatic monitoring together; pausing retains snapshots, history, and sessions, and still allows a single manual refresh.
 - Capability probing, SSH latency, last-success timestamps, data age, and stale-data indicators.
 - The Mac monitoring coordinator provides per-server deduplication, priority scheduling, capped retry backoff, low-power behavior, and configurable 1–60 second refresh intervals or manual mode.
@@ -225,7 +225,7 @@ The project uses local `Vendor/SwiftTerm`, `Vendor/Citadel`, `Vendor/swift-nio-s
 
 ## Development Status
 
-Version **1.0.9 (build 14)** is an unreleased candidate. It adds the Mac dashboard filter and safe retries, checks both named Simulator destinations before compilation and fixes UTF-8 filenames in Simulator ZIPs. The downloads above point to the published version. See the [candidate notes](Docs/RELEASE_NOTES_1.0.9.md).
+Version **1.0.9 (build 14)** adds the **Needs attention** filter and scoped retries to the Mac dashboard. The Mac terminal now displays a local shell’s final output before reporting its exit. Pending input from a stopped session can no longer reach a new session. The release script checks both Simulator destinations before compilation and marks Chinese filenames as UTF-8 in the ZIPs. See the [1.0.9 release notes](Docs/RELEASE_NOTES_1.0.9.md).
 
 Version 1.0.8 (build 13) improves how the connection route, SSH tunnel, batch command and GIF export sheets fit in smaller Mac windows. It also gives the terminal workspace, appearance settings and preview distinct accessibility labels. The packaging script standardizes file permissions on the copies used for the DMG and Simulator ZIPs. Mobile features and Mac RDP dependencies are unchanged from 1.0.7. See the [1.0.8 release notes](Docs/RELEASE_NOTES_1.0.8.md).
 
@@ -349,7 +349,7 @@ Build the macOS, iPhone Simulator, and iPad Simulator GitHub Release artifacts, 
 ./Scripts/build-release-artifacts.sh 1.0.9
 ```
 
-The build requires available **iPhone 17 Pro** and **iPad Air 11-inch (M3)** Simulator destinations on compatible iOS runtimes. The script selects each by UDID and stops if either is missing. It writes artifacts and SHA-256 checksums to `dist/v1.0.9/`. See the [Simulator installation guide](Docs/SIMULATOR_INSTALL.md) and [1.0.9 candidate notes](Docs/RELEASE_NOTES_1.0.9.md).
+The build requires available **iPhone 17 Pro** and **iPad Air 11-inch (M3)** Simulator destinations on compatible iOS runtimes. The script selects each by UDID and stops if either is missing. It writes artifacts and SHA-256 checksums to `dist/v1.0.9/`. See the [Simulator installation guide](Docs/SIMULATOR_INSTALL.md) and [1.0.9 release notes](Docs/RELEASE_NOTES_1.0.9.md).
 
 ## Project Layout
 
