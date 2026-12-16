@@ -73,6 +73,14 @@ struct DashboardMonitoringPresentation: Equatable {
         return "上次采集失败 · \(failureSummary)"
     }
 
+    var reviewTitle: String? {
+        switch action {
+        case .trustedHosts: "打开详情，手动刷新并核对指纹"
+        case .checkCredentials: "核实凭据后，打开详情手动刷新"
+        case .retry, nil: nil
+        }
+    }
+
     func lastSuccessText(now: Date = .now) -> String {
         guard let lastSuccess else { return "尚无成功记录" }
         guard lastSuccess > .distantPast, lastSuccess <= now else { return "上次成功 · 时间未知" }
@@ -173,6 +181,18 @@ struct VPSSummaryCard: View {
                 .accessibilityHint("打开服务器监控详情")
                 .accessibilityIdentifier(identifier("detail"))
                 sampleInfo(presentation, lastSuccess: lastSuccess)
+                if let title = presentation.reviewTitle {
+                    Button(action: onSelect) {
+                        Text(title)
+                            .multilineTextAlignment(.leading)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    .font(.caption)
+                    .buttonStyle(.link)
+                    .help("仅打开这台服务器的监控详情。请在详情中手动刷新。")
+                    .accessibilityHint("只打开详情，不会发起连接。")
+                    .accessibilityIdentifier(identifier("review"))
+                }
             }
             .padding(metrics.cardPadding)
 
@@ -199,7 +219,8 @@ struct VPSSummaryCard: View {
         case .waiting: ("clock", .secondary)
         case .paused: ("pause.circle", .secondary)
         case .stale: ("clock.badge.exclamationmark", .appWarning)
-        case .failed(.authentication): ("key.fill", .appError)
+        case .failed(.authentication), .failed(.keychainCancelled), .failed(.keychainUnavailable):
+            ("key.fill", .appError)
         case .failed(.hostKeyChanged), .failed(.hostKeyUntrusted): ("exclamationmark.shield.fill", .appError)
         case .failed: ("exclamationmark.circle.fill", .appError)
         }

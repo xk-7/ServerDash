@@ -279,6 +279,9 @@ struct ServerMonitorLayoutView: View {
     }
 
     private func failureMessage(_ failure: MonitoringFailure) -> String {
+        if failure == .keychainUnavailable || failure == .keychainCancelled {
+            return "\(failure.summary)。可访问钥匙串后，请手动刷新此服务器。"
+        }
         if failure == .hostKeyUntrusted {
             return "\(failure.summary)。请手动刷新以查看待核对的指纹，确认无误后再信任。"
         }

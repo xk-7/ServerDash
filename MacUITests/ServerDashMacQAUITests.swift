@@ -924,6 +924,23 @@ final class ServerDashMacQAUITests: XCTestCase {
         assertTrace("手动：1,1,1,1,1,1,0,0", in: app)
     }
 
+    func testDashboardAttentionFingerprintReviewOpensDetailsBeforeExplicitSingleRefresh() {
+        let app = launchAttention()
+        defer { app.terminate() }
+        searchDashboard("keys", in: app)
+        assertStatus("主机指纹已变化", host: 4, in: app)
+        let review = card("review", 4, in: app)
+        XCTAssertTrue(waitForLabel("手动刷新并核对指纹", on: review, timeout: 5))
+        review.click()
+        let refresh = app.buttons["monitor.refresh"].firstMatch
+        XCTAssertTrue(refresh.waitForExistence(timeout: 5))
+        assertTrace("手动：1,1,1,1,1,1,0,0", in: app)
+        XCTAssertEqual(app.alerts.count, 0)
+        refresh.click()
+        assertTrace("手动：1,1,1,2,1,1,0,0", in: app)
+        XCTAssertFalse(app.windows.firstMatch.debugDescription.contains("qa-private-"))
+    }
+
     func testDashboardAttentionLegacyRefreshMenuAndShortcutsRemainGlobalAndSafe() {
         for keyboard in [false, true] {
             let app = launchAttention()

@@ -117,6 +117,8 @@ final class DashboardAttentionCardTests: XCTestCase {
     func testProtectedFailuresOfferReviewAndNeverNetworkRetry() {
         let failures: [(MonitoringFailure, MonitoringAttentionAction, String)] = [
             (.authentication, .checkCredentials, "认证失败"),
+            (.keychainCancelled, .checkCredentials, "已取消钥匙串访问"),
+            (.keychainUnavailable, .checkCredentials, "钥匙串暂不可用"),
             (.hostKeyChanged, .trustedHosts, "主机指纹已变化"),
             (.hostKeyUntrusted, .trustedHosts, "主机指纹未受信任")
         ]
@@ -131,6 +133,10 @@ final class DashboardAttentionCardTests: XCTestCase {
                 XCTAssertEqual(card.action, expectedAction)
                 XCTAssertFalse(card.showsManualRefresh)
                 XCTAssertFalse(card.canRequestSample)
+                XCTAssertTrue(card.reviewTitle?.contains("打开详情") == true)
+                XCTAssertTrue(card.reviewTitle?.contains("手动刷新") == true)
+                XCTAssertEqual(card.reviewTitle?.contains("核对指纹"), expectedAction == .trustedHosts)
+                XCTAssertFalse(card.reviewTitle?.contains("private-error-marker") ?? false)
                 XCTAssertEqual(card.statusText, attention == .paused ? "自动监控已暂停" : reason)
                 XCTAssertEqual(card.pausedFailureText, attention == .paused ? "上次采集失败 · \(reason)" : nil)
                 XCTAssertFalse(card.footerText?.contains("private-error-marker") ?? false)
