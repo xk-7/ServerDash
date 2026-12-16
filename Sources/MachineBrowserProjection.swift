@@ -287,40 +287,100 @@ enum DashboardMonitorFilter: Equatable {
 /// Keeps the directory's sorted order while resolving live membership from
 /// UUIDs only. No SwiftData reads, tag parsing or string sorting on a clock tick.
 final class DashboardAttentionScope {
+    /// Preserve all 16 UUID bytes in network order for exact identity checks.
+    private struct UUIDWords: Equatable {
+        let first: UInt64
+        let second: UInt64
+
+        init(_ id: borrowing UUID) {
+            let bytes = id.uuid
+            first = Self.word(bytes.0, bytes.1, bytes.2, bytes.3, bytes.4, bytes.5, bytes.6, bytes.7)
+            second = Self.word(bytes.8, bytes.9, bytes.10, bytes.11, bytes.12, bytes.13, bytes.14, bytes.15)
+        }
+
+        private static func word(
+            _ a: UInt8, _ b: UInt8, _ c: UInt8, _ d: UInt8,
+            _ e: UInt8, _ f: UInt8, _ g: UInt8, _ h: UInt8
+        ) -> UInt64 {
+            let high = UInt64(a) << 24 | UInt64(b) << 16 | UInt64(c) << 8 | UInt64(d)
+            let low = UInt64(e) << 24 | UInt64(f) << 16 | UInt64(g) << 8 | UInt64(h)
+            return high << 32 | low
+        }
+
+        /// Fold the eight 16-bit UUID components into a bounded slot hint.
+        /// All 128 bits are compared separately before returning a host.
+        func slot(capacity: Int) -> Int {
+            let halves = first ^ second
+            let quarters = halves ^ (halves >> 32)
+            let hint = UInt16(truncatingIfNeeded: quarters ^ (quarters >> 16))
+            return Int(hint) % capacity
+        }
+    }
+
     private struct Entry {
         let index: Int
-        let id: UUID
         let enabled: Bool
+        let key: UUIDWords
     }
 
     private struct Request: Equatable {
         let monitoring: String
-        let attentionIDs: Set<UUID>
-        let retryableIDs: Set<UUID>
+        // Check smaller, frequently changing sets before the full fleet when
+        // a retry starts or finishes without changing which rows are visible.
         let busyIDs: Set<UUID>
+        let retryableIDs: Set<UUID>
+        let attentionIDs: Set<UUID>
     }
-    private struct Membership {
-        var marked = false
-        var busy = false
+
+    private struct Membership: OptionSet {
+        let rawValue: UInt8
+        static let marked = Membership(rawValue: 1)
+        static let retryable = Membership(rawValue: 2)
+        static let busy = Membership(rawValue: 4)
     }
 
     private let entries: [Entry]
-    private let positionByID: [UUID: Int]
+    // Separate storage keeps UUID copies out of rank and eligibility checks.
+    private let orderedIDs: [UUID]
+    private let positions: [Int]
+    private let collisions: [UUID: Int]
     private var cached: (request: Request, selection: DashboardAttentionSelection)?
 
     init(inputs: [DashboardServerMetadataInput], indices: [Int]) {
-        var positions: [UUID: Int] = [:]
+        // A bounded direct index avoids repeatedly hashing UUIDs in three live
+        // sets. Eight slots per row, capped at all 65,536 possible hints.
+        // The dictionary handles collisions and rejects IDs outside this scope.
+        var positions = Array(repeating: -1, count: max(1, min(indices.count, 8_192) * 8))
+        var collisions: [UUID: Int] = [:]
         var ordered: [Entry] = []
-        positions.reserveCapacity(indices.count)
+        var ids: [UUID] = []
+        ids.reserveCapacity(indices.count)
         ordered.reserveCapacity(indices.count)
         for index in indices where inputs.indices.contains(index) {
             let input = inputs[index]
-            guard positions[input.id] == nil else { continue }
-            positions[input.id] = ordered.count
-            ordered.append(Entry(index: index, id: input.id, enabled: input.monitoringEnabled))
+            let key = UUIDWords(input.id)
+            let slot = key.slot(capacity: positions.count)
+            let first = positions[slot]
+            if first < 0 {
+                positions[slot] = ordered.count
+            } else {
+                guard ordered[first].key != key, collisions[input.id] == nil else { continue }
+                collisions[input.id] = ordered.count
+            }
+            ids.append(input.id)
+            ordered.append(Entry(index: index, enabled: input.monitoringEnabled, key: key))
         }
+        orderedIDs = ids
         entries = ordered
-        positionByID = positions
+        self.positions = positions
+        self.collisions = collisions
+    }
+
+    private func position(of id: borrowing UUID) -> Int? {
+        let key = UUIDWords(id)
+        let first = positions[key.slot(capacity: positions.count)]
+        guard first >= 0 else { return nil }
+        return entries[first].key == key ? first : collisions[copy id]
     }
 
     func resolve(
@@ -330,7 +390,7 @@ final class DashboardAttentionScope {
         busyIDs: Set<UUID>
     ) -> DashboardAttentionSelection {
         let request = Request(
-            monitoring: monitoring, attentionIDs: attentionIDs, retryableIDs: retryableIDs, busyIDs: busyIDs
+            monitoring: monitoring, busyIDs: busyIDs, retryableIDs: retryableIDs, attentionIDs: attentionIDs
         )
         if let cached, request == cached.request { return cached.selection }
         let selection = select(request)
@@ -353,38 +413,41 @@ final class DashboardAttentionScope {
         selection.indices.reserveCapacity(attentionOnly ? alertCapacity : entries.count)
         if !attentionOnly { selection.visibleIDs.reserveCapacity(entries.count) }
 
-        // Mark small alert sets by rank. For narrow searches the directory
-        // already contains fewer rows than the alert set, so probe it directly.
-        let sparse = request.attentionIDs.count < entries.count
-        var membership: [Membership] = []
-        if sparse {
-            membership = Array(repeating: Membership(), count: entries.count)
-            for id in request.attentionIDs {
-                if let rank = positionByID[id] { membership[rank].marked = true }
+        // Mark the three live sets by rank and emit results in directory order.
+        // For narrow searches, at most three set lookups per row can cost
+        // less than walking every live ID in the fleet.
+        let useRanks = request.attentionIDs.count + request.retryableIDs.count
+            + request.busyIDs.count <= entries.count * 3
+        var membership = Array(repeating: Membership(), count: useRanks ? entries.count : 0)
+        if useRanks {
+            func mark(_ ids: Set<UUID>, as state: Membership) {
+                for id in ids {
+                    if let rank = position(of: id) { membership[rank].insert(state) }
+                }
             }
-            for id in request.busyIDs {
-                if let rank = positionByID[id] { membership[rank].busy = true }
-            }
+            mark(request.attentionIDs, as: .marked)
+            mark(request.retryableIDs, as: .retryable)
+            mark(request.busyIDs, as: .busy)
         }
         for rank in entries.indices {
-            if attentionOnly && sparse && !membership[rank].marked { continue }
+            let state = useRanks ? membership[rank] : nil
             let entry = entries[rank]
             // The badge reflects the directory, group, tag and search intersection
             // even when selecting it would replace the paused-only filter.
-            let needsAttention = entry.enabled && (sparse
-                ? membership[rank].marked : request.attentionIDs.contains(entry.id))
-            if needsAttention { selection.attentionIDs.append(entry.id) }
+            let needsAttention = entry.enabled && (state?.contains(.marked)
+                ?? request.attentionIDs.contains(orderedIDs[rank]))
+            if needsAttention { selection.attentionIDs.append(orderedIDs[rank]) }
             if attentionOnly && !needsAttention { continue }
             if let requiredEnabled, requiredEnabled != entry.enabled { continue }
 
             selection.indices.append(entry.index)
-            if !attentionOnly { selection.visibleIDs.append(entry.id) }
-            guard needsAttention, request.retryableIDs.contains(entry.id) else { continue }
-            let busy = sparse ? membership[rank].busy : request.busyIDs.contains(entry.id)
-            if busy {
+            if !attentionOnly { selection.visibleIDs.append(orderedIDs[rank]) }
+            guard needsAttention else { continue }
+            guard state?.contains(.retryable) ?? request.retryableIDs.contains(orderedIDs[rank]) else { continue }
+            if state?.contains(.busy) ?? request.busyIDs.contains(orderedIDs[rank]) {
                 selection.busyRetryCount += 1
             } else {
-                selection.retryIDs.append(entry.id)
+                selection.retryIDs.append(orderedIDs[rank])
             }
         }
         if attentionOnly { selection.visibleIDs = selection.attentionIDs }

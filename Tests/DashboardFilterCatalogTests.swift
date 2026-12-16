@@ -300,6 +300,76 @@ final class DashboardFilterCatalogTests: XCTestCase {
         XCTAssertTrue(busy.retryIDs.isEmpty)
     }
 
+    func testAttentionRankCollisionsCheckTheWholeUUIDForVisibilityAndRetries() {
+        // Repeated components cancel in the slot hint. Distinct complete IDs
+        // must never inherit another host's retry eligibility or busy state.
+        func colliding(_ byte: UInt8, tail: UInt8 = 0) -> UUID {
+            UUID(uuid: (byte, 0, byte, 0, 0, 0, 64, 0, 128, 0, 0, 0, tail, 0, tail, 0))
+        }
+        let paused = colliding(1), retry = colliding(2), busy = colliding(1, tail: 3)
+        let protected = colliding(4), absent = colliding(1, tail: 5)
+        let inputs = [paused, retry, busy, protected, retry].map { id in
+            DashboardServerMetadataInput(
+                id: id, name: "DB", address: "192.0.2.20", username: "test",
+                group: "", tagsText: "", notes: "", createdAt: .distantPast, monitoringEnabled: id != paused
+            )
+        }
+        let scope = DashboardAttentionScope(inputs: inputs, indices: [0, 3, 2, 4, 1, 0])
+        let alerts = scope.resolve(
+            monitoring: "attention", attentionIDs: [paused, retry, busy, protected, absent],
+            retryableIDs: [retry, busy, paused, absent], busyIDs: [busy, absent]
+        )
+        XCTAssertEqual(alerts.indices, [3, 2, 4])
+        XCTAssertEqual(alerts.visibleIDs, [protected, busy, retry])
+        XCTAssertEqual(alerts.retryIDs, [retry])
+        XCTAssertEqual(alerts.busyRetryCount, 1)
+        let missing = scope.resolve(
+            monitoring: "attention", attentionIDs: [absent], retryableIDs: [absent], busyIDs: []
+        )
+        XCTAssertTrue(missing.indices.isEmpty)
+        XCTAssertTrue(missing.retryIDs.isEmpty)
+    }
+
+    func testThousandHostAttentionMatchesReferenceAcrossSparseDenseAndNarrowScopes() {
+        let ids = (0..<1_000).map { _ in UUID() }
+        let inputs = ids.map { id in
+            DashboardServerMetadataInput(
+                id: id, name: "Node", address: "192.0.2.20", username: "test",
+                group: "", tagsText: "", notes: "", createdAt: .distantPast, monitoringEnabled: true
+            )
+        }
+        // Interleave hosts across each scope so even narrow searches have
+        // both affected and healthy rows at intermediate densities.
+        let ordered = inputs.indices.map { ($0 * 911 + 97) % ids.count }
+        let scopes = [1_000, 333, 72, 334, 0].map { Array(ordered.prefix($0)) }
+        for indices in scopes {
+            let scope = DashboardAttentionScope(inputs: inputs, indices: indices)
+            for count in [0, 200, 400, 500, 970, 1_000, 400, 0] {
+                for shift in [0, 1, 17] {
+                    let ranks = (0..<count).map { ($0 + shift) % ids.count }
+                    let marked = Set(ranks.map { ids[$0] })
+                    let retryable = Set(ranks.filter { $0.isMultiple(of: 2) }.map { ids[$0] })
+                    let busy = Set(ranks.filter { $0.isMultiple(of: 7) }.map { ids[$0] })
+                    let selected = scope.resolve(
+                        monitoring: "attention", attentionIDs: marked, retryableIDs: retryable, busyIDs: busy
+                    )
+                    let expected = indices.filter { marked.contains(ids[$0]) }
+                    let expectedIDs = expected.map { ids[$0] }
+                    let retryableHere = expectedIDs.filter { retryable.contains($0) }
+                    XCTAssertEqual(selected.indices, expected)
+                    XCTAssertEqual(selected.visibleIDs, expectedIDs)
+                    XCTAssertEqual(selected.attentionIDs, expectedIDs)
+                    XCTAssertEqual(selected.retryIDs, retryableHere.filter { !busy.contains($0) })
+                    XCTAssertEqual(selected.busyRetryCount, retryableHere.filter { busy.contains($0) }.count)
+                    if count == 400 && indices.count == ids.count {
+                        XCTAssertEqual(retryableHere.count, 200)
+                        XCTAssertTrue((171...172).contains(selected.retryIDs.count))
+                    }
+                }
+            }
+        }
+    }
+
     func testAttentionCacheReevaluatesBusyAndProtectedHostsWithoutMembershipChanges() {
         let visible = UUID(), paused = UUID(), protected = UUID(), unrelated = UUID()
         let inputs = [visible, paused, protected, UUID(), UUID()].map { id in
@@ -325,6 +395,12 @@ final class DashboardFilterCatalogTests: XCTestCase {
         XCTAssertEqual(changed.retryIDs, [protected])
         XCTAssertEqual(changed.busyRetryCount, 0)
         XCTAssertEqual(select([protected], busy: [visible, unrelated]), changed)
+        let movedBusy = select([protected], busy: [protected, unrelated])
+        XCTAssertTrue(movedBusy.retryIDs.isEmpty)
+        XCTAssertEqual(movedBusy.busyRetryCount, 1)
+        let movedEligibility = select([visible], busy: [protected, unrelated])
+        XCTAssertEqual(movedEligibility.retryIDs, [visible])
+        XCTAssertEqual(movedEligibility.busyRetryCount, 0)
     }
 
     func testBatchRetryFreezesSelectionAndDoesNotOverwriteANewerSummary() throws {
