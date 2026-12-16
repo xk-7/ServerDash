@@ -112,6 +112,8 @@ jobs:
           bash Scripts/test-dev-workflow.sh
           bash Scripts/test-rdp-cache.sh
           bash Scripts/test-ci-release-verifier.sh
+          python3 -IB Scripts/test-release-destinations.py -v
+          python3 -IB Scripts/test-release-permissions.py -v
 
       - name: Calculate the exact RDP cache key
         id: rdp-key
