@@ -12,3 +12,5 @@ xcrun simctl launch booted com.serverdash.app.ios
 ```
 
 iPhone 与 iPad 使用同一个通用移动端 Target，但发布时分别构建和验证；iPad 包限定为左右横屏，并使用双栏导航。
+
+从 1.0.9 候选版起，两个 ZIP 都为 `安装说明.md` 标记 UTF-8 编码。制作发布包时，脚本会检查 iPhone 17 Pro 和 iPad Air 11-inch (M3) 对应的可用 Xcode 目的地。安装已下载的应用时可使用兼容的同类模拟器。

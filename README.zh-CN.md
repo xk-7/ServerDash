@@ -66,6 +66,7 @@ shasum -a 256 -c --ignore-missing ServerDash-1.0.8-SHA256SUMS.txt
 - Docker 版本、容器状态、镜像与运行详情。
 - 可排序、可隐藏的监控卡片；不可用能力自动隐藏。
 - 三端仪表盘和机器页共用搜索、分组、标签与监控开关筛选，支持名称、分组和添加时间排序。空格分隔的关键词可跨名称、地址、用户名、标签与备注组合匹配；筛选不改变监控范围。Mac 工具栏支持仅重试失败监控（`⌘⇧R`）。
+- 1.0.9 候选版在 Mac 仪表盘增加**需要处理**筛选，统计当前分组、子组、标签与搜索结果中采集失败或数据过期的 SSH 主机。可单台重试，也可在筛选范围内批量重试。范围重试跳过暂停、忙碌、认证异常和需核对指纹的主机。原有刷新快捷键仍作用于全局。
 - Mac 仪表盘与机器页可用 `⌘F` 聚焦搜索，缩放窗口保留搜索输入与焦点。多选机器后可批量暂停或启用 SSH 自动监控；暂停保留快照、历史和会话，并允许单次手动刷新。
 - 能力探测、SSH 延迟、最后成功时间、数据年龄和过期提示。
 - Mac 中央监控调度器负责每服务器去重、优先级、封顶退避、低电量策略，以及 1–60 秒自动刷新或手动模式。
@@ -210,6 +211,8 @@ shasum -a 256 -c --ignore-missing ServerDash-1.0.8-SHA256SUMS.txt
 
 ## 开发与验证状态
 
+**1.0.9（Build 14）为未发布的候选版。** 本版增加 Mac 仪表盘“需要处理”筛选和重试功能，构建前检查两种模拟器目的地，修复模拟器 ZIP 中文文件名的 UTF-8 标记。上方下载链接仍指向已发布的版本。详见 [1.0.9 候选版说明](Docs/RELEASE_NOTES_1.0.9.md)。
+
 1.0.8（Build 13）改善了 Mac 小窗口中连接路线、SSH 隧道、批量执行命令和导出 GIF 面板的布局，为终端工作区、外观设置和预览添加了独立的辅助功能标签。制作 DMG 和模拟器 ZIP 时，打包脚本统一设置副本的文件权限。移动端功能和 Mac 版 RDP 依赖与 1.0.7 相同。详见 [1.0.8 发布说明](Docs/RELEASE_NOTES_1.0.8.md)。
 
 1.0.7（Build 12）是 Mac 版 RDP 的安全维护更新。内嵌 FreeRDP/WinPR 由 3.31.0 升级至 3.34.2，OpenSSL 由 3.5.8 升级至 3.5.10（3.5 LTS），纳入上游已发布的安全修复。启用的 RDP 构建选项与通道和 1.0.6 相同。v1.0.6 的 DMG 仍包含旧版依赖，使用 RDP 请选用 1.0.7 或更高版本。RDP 仍在开发中，尚未在真实 Windows 主机上测试。详见 [1.0.7 发布通知](Docs/RELEASE_NOTES_1.0.7.md)、[RDP 验收记录](Docs/RDP_QA.md)和 [v1.0.7 发布页](https://github.com/xk-7/ServerDash/releases/tag/v1.0.7)。
@@ -305,10 +308,10 @@ DMG 脚本默认要求工作区干净、用于 Apple 构建且包含本地已知
 构建正式 GitHub Release 的 macOS、iPhone Simulator、iPad Simulator 产物，并验证无签名 iOS Device Release 编译：
 
 ```bash
-./Scripts/build-release-artifacts.sh 1.0.8
+./Scripts/build-release-artifacts.sh 1.0.9
 ```
 
-产物和 SHA-256 校验文件输出到 `dist/v1.0.8/`。移动端 ZIP 的安装方式见[模拟器安装说明](Docs/SIMULATOR_INSTALL.md)，版本变化与验收范围见 [1.0.8 发布说明](Docs/RELEASE_NOTES_1.0.8.md)。
+构建需要兼容 iOS 运行时上的 **iPhone 17 Pro** 和 **iPad Air 11-inch (M3)** 模拟器。脚本按 UDID 选择两种可用目的地，缺少任意一种时会停止。产物和 SHA-256 校验文件输出到 `dist/v1.0.9/`。详见[模拟器安装说明](Docs/SIMULATOR_INSTALL.md)和 [1.0.9 候选版说明](Docs/RELEASE_NOTES_1.0.9.md)。
 
 ## 项目结构
 
