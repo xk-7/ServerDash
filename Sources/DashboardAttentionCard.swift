@@ -190,7 +190,7 @@ struct VPSSummaryCard: View {
                     .font(.caption)
                     .buttonStyle(.link)
                     .help("仅打开这台服务器的监控详情。请在详情中手动刷新。")
-                    .accessibilityHint("只打开详情，不会发起连接。")
+                    .accessibilityHint("打开详情不会触发监控采集。")
                     .accessibilityIdentifier(identifier("review"))
                 }
             }

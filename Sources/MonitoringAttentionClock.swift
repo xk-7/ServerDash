@@ -55,6 +55,20 @@ final class MonitoringAttentionClock: ObservableObject {
     private var stopped = false
     private var announced = false
 
+    #if SERVERDASH_MAC_QA
+    // Observing this clock must not trigger an extra tick or a grid redraw.
+    // A due alarm has to finish on its normal scheduling path before the
+    // fixture can acknowledge the new instant to the UI test.
+    var didEvaluateForQA: (() -> Void)?
+    var evaluatedModeForQA: String? {
+        if isOffline { return "离线" }
+        if sleeping { return "睡眠" }
+        guard threshold != nil else { return "手动" }
+        if let nextCheck, nextCheck <= clock.scheduleNow() { return nil }
+        return "自动"
+    }
+    #endif
+
     init(clock: any MonitoringClock) {
         self.clock = clock
     }
@@ -226,6 +240,9 @@ final class MonitoringAttentionClock: ObservableObject {
     }
 
     private func finishBatch() {
+        #if SERVERDASH_MAC_QA
+        defer { didEvaluateForQA?() }
+        #endif
         announced = false
         // A newer sample can push a deadline later. Keep an earlier wake in
         // that case, avoiding a task cancellation and re-arm on every sample.

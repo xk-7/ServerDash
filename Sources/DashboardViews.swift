@@ -162,6 +162,7 @@ struct DashboardOverviewView: View {
                         if hasFilters {
                             Text("\(DisplayFormat.integer(visibleServers.count)) / \(DisplayFormat.integer(servers.count)) 台")
                                 .font(.caption).foregroundStyle(.secondary)
+                                .accessibilityIdentifier("dashboard.visible.count")
                         }
                         Spacer()
                         Label(
@@ -215,7 +216,7 @@ struct DashboardOverviewView: View {
                     .scrollTargetLayout()
                     if visibleServers.isEmpty {
                         let attentionOnly = DashboardMonitorFilter(monitoring.wrappedValue) == .attention
-                        ContentUnavailableView {
+                        let emptyLabel = Group {
                             if attentionOnly {
                                 Label("当前范围内没有需要处理的服务器", systemImage: "checkmark.circle")
                                     .accessibilityElement(children: .combine)
@@ -223,21 +224,34 @@ struct DashboardOverviewView: View {
                             } else {
                                 Label("没有匹配的服务器", systemImage: "line.3.horizontal.decrease.circle")
                             }
-                        } description: {
-                            Text("筛选只影响显示，后台监控仍按原设置运行。")
-                        } actions: {
-                            Button("清除筛选") {
-                                searchText = ""
-                                selectedGroupID = ""
-                                selectedTagID = ""
-                                legacySelectedGroup = ""
-                                legacySelectedTag = ""
-                                monitoring.wrappedValue = ServerMonitorFilter.all.rawValue
-                            }
-                            .accessibilityIdentifier("dashboard.attention.clear")
                         }
-                        .frame(maxWidth: .infinity, minHeight: metrics.isCompact ? 160 : 240)
-                        .applePanel()
+                        let clear = Button("清除筛选") {
+                            searchText = ""
+                            selectedGroupID = ""
+                            selectedTagID = ""
+                            legacySelectedGroup = ""
+                            legacySelectedTag = ""
+                            monitoring.wrappedValue = ServerMonitorFilter.all.rawValue
+                        }
+                        .accessibilityIdentifier("dashboard.attention.clear")
+                        if metrics.isCompact {
+                            HStack {
+                                emptyLabel.fixedSize(horizontal: false, vertical: true)
+                                Spacer()
+                                clear.fixedSize()
+                            }
+                            .applePanel()
+                        } else {
+                            ContentUnavailableView {
+                                emptyLabel
+                            } description: {
+                                Text("筛选只影响显示，后台监控仍按原设置运行。")
+                            } actions: {
+                                clear
+                            }
+                            .frame(maxWidth: .infinity, minHeight: 240)
+                            .applePanel()
+                        }
                     }
                 }
             }
@@ -245,7 +259,7 @@ struct DashboardOverviewView: View {
         }
         .scrollPosition(id: $scrollAnchor, anchor: .center)
         .toolbar {
-            dashboardToolbar(compact: metrics.isNarrow, selection: selection, monitoring: monitoring, retries: retries)
+            dashboardToolbar(compact: metrics.isCompact, selection: selection, monitoring: monitoring, retries: retries)
         }
         .onChange(of: selection.visibleIDs) { _, ids in
             if let scrollAnchor, !ids.contains(scrollAnchor) { self.scrollAnchor = ids.first }
@@ -261,10 +275,11 @@ struct DashboardOverviewView: View {
     ) -> some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
             if !servers.isEmpty {
-                DashboardAttentionButton(count: selection.attentionIDs.count, monitoring: monitoring)
+                DashboardAttentionButton(count: selection.attentionIDs.count, compact: compact, monitoring: monitoring)
                 DashboardRetryButton(
                     retries: retries,
                     selection: selection,
+                    compact: compact,
                     isSuspended: appState.attentionClock.isSuspended
                 )
             }
@@ -275,6 +290,7 @@ struct DashboardOverviewView: View {
                 Label("刷新全部", systemImage: "arrow.clockwise")
             }
             .disabled(servers.isEmpty || appState.attentionClock.isSuspended)
+            .labelStyle(.iconOnly)
             .help("刷新全部服务器")
             .accessibilityLabel("刷新全部服务器")
             .accessibilityIdentifier("dashboard.refresh.all")
@@ -292,6 +308,7 @@ struct DashboardOverviewView: View {
                 Label("更多刷新选项", systemImage: "ellipsis.circle")
             }
             .disabled(servers.isEmpty && !compact)
+            .labelStyle(.iconOnly)
             .help("更多刷新选项")
             .accessibilityLabel("更多刷新选项")
             .accessibilityIdentifier("dashboard.refresh.options")
@@ -357,6 +374,7 @@ private struct DashboardLiveResults<Content: View>: View {
 
 private struct DashboardAttentionButton: View {
     let count: Int
+    let compact: Bool
     @Binding var monitoring: String
 
     var body: some View {
@@ -367,8 +385,10 @@ private struct DashboardAttentionButton: View {
             monitoring = filter.togglingAttention.rawValue
         } label: {
             HStack(spacing: AppleDesign.Spacing.xs) {
-                Image(systemName: isSelected ? "checkmark.circle.fill" : "line.3.horizontal.decrease.circle")
-                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                if !compact || isSelected {
+                    Image(systemName: isSelected ? "checkmark.circle.fill" : "line.3.horizontal.decrease.circle")
+                        .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                }
                 Text(verbatim: title).monospacedDigit()
             }
             .fixedSize()
@@ -378,6 +398,11 @@ private struct DashboardAttentionButton: View {
         .accessibilityValue(Text(verbatim: String(count)))
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .accessibilityIdentifier("dashboard.attention.toggle")
+        #if SERVERDASH_MAC_QA
+        .onChange(of: count, initial: true) { _, displayed in
+            MacQAMonitoringFixture.active?.recordDisplayedAttention(displayed)
+        }
+        #endif
     }
 }
 
@@ -385,11 +410,13 @@ private struct DashboardRetryButton: View {
     @EnvironmentObject private var appState: AppState
     @Binding var retries: DashboardRetryState
     let selection: DashboardAttentionSelection
+    let compact: Bool
     let isSuspended: Bool
 
     var body: some View {
         let targets = isSuspended ? [] : retries.availableIDs(in: selection)
         let busy = !isSuspended && (selection.busyRetryCount > 0 || targets.count < selection.retryIDs.count)
+        let title = compact ? "范围重试" : "重试当前范围"
         Button {
             guard let batch = retries.begin(selection, suspended: appState.attentionClock.isSuspended) else { return }
             Task {
@@ -397,7 +424,7 @@ private struct DashboardRetryButton: View {
                 retries.finish(batch, results: results)
             }
         } label: {
-            Text(verbatim: busy && targets.isEmpty ? "重试中" : "重试当前范围（\(targets.count)）")
+            Text(verbatim: busy && targets.isEmpty ? "重试中" : "\(title)（\(targets.count)）")
                 .monospacedDigit()
                 .fixedSize()
         }

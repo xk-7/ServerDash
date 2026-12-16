@@ -38,6 +38,8 @@ final class MacQAMonitoringFixture: ObservableObject {
     @Published private var manual = Array(repeating: 0, count: 8)
     @Published private var automatic = Array(repeating: 0, count: 8)
     @Published private var elapsed = 0
+    @Published private var evaluation = ""
+    @Published private var displayedCount: Int?
 
     private init(_ scenario: Scenario) {
         self.scenario = scenario
@@ -80,6 +82,7 @@ final class MacQAMonitoringFixture: ObservableObject {
         app.bootstrap(servers: servers, context: context)
         app.applyValidatedSnapshot(sample(at: clock.now()), to: servers[0])
         if scenario == .time {
+            observeEvaluations(app.attentionClock)
             app.updateRefreshInterval(20)
         } else {
             Task { @MainActor in
@@ -150,7 +153,30 @@ final class MacQAMonitoringFixture: ObservableObject {
     fileprivate var trace: String {
         let manualCounts = manual.map(String.init).joined(separator: ",")
         let automaticCounts = automatic.map(String.init).joined(separator: ",")
-        return "手动：\(manualCounts)；自动：\(automaticCounts)；时钟：\(elapsed)"
+        let transport = "手动：\(manualCounts)；自动：\(automaticCounts)；时钟：\(elapsed)"
+        guard controlledTime, let displayedCount else { return transport }
+        return "\(transport)；\(evaluation)；网格：\(displayedCount)"
+    }
+
+    // Observe the real clock and the last rendered dashboard independently.
+    // In particular, a clock advance cannot force a missing alarm to fire.
+    private weak var observedClock: MonitoringAttentionClock?
+
+    private func observeEvaluations(_ attention: MonitoringAttentionClock) {
+        observedClock = attention
+        attention.didEvaluateForQA = { [weak self] in self?.recordEvaluation() }
+        recordEvaluation()
+    }
+
+    private func recordEvaluation() {
+        guard let attention = observedClock, let mode = attention.evaluatedModeForQA else { return }
+        let current = "判定：\(elapsed)/\(mode)/\(attention.attentionIDs.count)"
+        if evaluation != current { evaluation = current }
+    }
+
+    func recordDisplayedAttention(_ count: Int) {
+        guard controlledTime, displayedCount != count else { return }
+        displayedCount = count
     }
 
     fileprivate var controlledTime: Bool { scenario == .time }
@@ -162,6 +188,7 @@ final class MacQAMonitoringFixture: ObservableObject {
         // dashboard to recompute, otherwise a broken alarm would go unnoticed.
         clock.advance(by: TimeInterval(seconds))
         elapsed += seconds
+        recordEvaluation()
     }
 
     fileprivate func setNetwork(_ available: Bool) { app?.setMonitoringNetworkAvailable(available) }
