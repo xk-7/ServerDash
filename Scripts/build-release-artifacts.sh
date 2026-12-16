@@ -58,14 +58,13 @@ python3 -IB "${DESTINATIONS}" --check-devices
 
 if [[ "${REUSE_BUILD:-0}" == "1" ]]; then
     rm -rf \
-        "${DIST_DIR}" \
         "${BUILD_ROOT}/macOS-staging" \
         "${BUILD_ROOT}/ServerDash-iPhone-Simulator" \
         "${BUILD_ROOT}/ServerDash-iPad-Simulator"
 else
-    rm -rf "${BUILD_ROOT}" "${DIST_DIR}"
+    rm -rf "${BUILD_ROOT}"
 fi
-mkdir -p "${BUILD_ROOT}" "${DIST_DIR}"
+mkdir -p "${BUILD_ROOT}"
 
 echo "Resolving the versions pinned by Package.resolved..."
 xcodebuild \
@@ -82,6 +81,10 @@ if [[ -z "${IPHONE_UDID}" || -z "${IPAD_UDID}" || "${IPHONE_UDID}" == "${IPAD_UD
     echo "Expected distinct validated iPhone and iPad Simulator UDIDs." >&2
     exit 1
 fi
+
+# A missing Xcode destination must leave previous distribution files intact.
+rm -rf "${DIST_DIR}"
+mkdir -p "${DIST_DIR}"
 
 if [[ "${SERVERDASH_RELEASE_USE_SHARED_RDP_CACHE:-0}" == "1" ]]; then
     echo "WARNING: using the shared RDP cache for a diagnostic release build." >&2

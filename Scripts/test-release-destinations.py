@@ -218,6 +218,17 @@ class ReleaseDestinationTests(unittest.TestCase):
         self.assertNotIn("RDP", calls)
         self.assertNotIn(" build\n", calls)
 
+    def test_scheme_preflight_failure_keeps_previous_release_outputs(self):
+        marker = self.root / "dist/v1.2.3/marker"
+        marker.parent.mkdir(parents=True)
+        self.available = HEADER + destination(PHONE_ID)
+        for reuse in ("0", "1"):
+            with self.subTest(reuse=reuse):
+                marker.write_text("keep")
+                self.assert_rejected(PAD, release=True, REUSE_BUILD=reuse)
+                self.assertTrue(marker.is_file())
+                self.assertEqual(marker.read_text(), "keep")
+
     def test_both_preflights_must_succeed_before_rdp_even_with_reuse(self):
         result = self.execute(release=True, REUSE_BUILD="1")
         self.assertEqual(result.returncode, 37, result.stderr)
