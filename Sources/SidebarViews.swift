@@ -166,10 +166,11 @@ struct ServerBrowserControls: View {
                         Menu {
                             monitoringPicker
                         } label: {
-                            Label((ServerMonitorFilter(rawValue: monitoringRawValue) ?? .all).title,
+                            Label(DashboardMonitorFilter(monitoringRawValue).title,
                                   systemImage: "line.3.horizontal.decrease.circle")
                         }
-                        .help("按监控开关筛选；不改变采集设置")
+                        .help("按监控状态筛选，不改变采集设置")
+                        .accessibilityIdentifier("dashboard.monitoring.filter")
                         Menu {
                             sortingPicker
                         } label: {
@@ -224,6 +225,8 @@ struct ServerBrowserControls: View {
     private var monitoringPicker: some View {
         Picker("监控范围", selection: $monitoringRawValue) {
             ForEach(ServerMonitorFilter.allCases) { Text($0.title).tag($0.rawValue) }
+            Text(DashboardMonitorFilter.attention.title)
+                .tag(DashboardMonitorFilter.attention.rawValue)
         }
     }
 

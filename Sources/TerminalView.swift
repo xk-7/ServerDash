@@ -403,7 +403,13 @@ private struct TerminalWorkspaceContent: View {
                     if tab.kind != .rdp, let target = servers.first(where: { $0.id == tab.serverID }) {
                         Group {
                             if tab.kind == .sftp { if let controller = appState.fileControllers[tab.activePane] { SFTPBrowserView(controller: controller) } }
-                            else { ServerMonitorLayoutView(server: target, runtime: appState.runtime(for: target)) }
+                            else {
+                                ServerMonitorLayoutView(
+                                    server: target,
+                                    runtime: appState.runtime(for: target),
+                                    attentionClock: appState.attentionClock
+                                )
+                            }
                         }
                         .opacity(workspace.selectedTabID == tab.id ? 1 : 0)
                         .allowsHitTesting(workspace.selectedTabID == tab.id)
@@ -663,6 +669,9 @@ struct TerminalInspectorView: View {
 
     private var state: ServerRenderState { runtime.renderState }
     private var snapshot: ServerSnapshot { state.snapshot }
+    private var monitoringMessage: String? {
+        state.monitoringFailure?.summary ?? (state.status == .failed ? "采集失败" : nil)
+    }
     private var filteredSnippets: [CommandSnippetRecord] {
         let term = search.trimmingCharacters(in: .whitespacesAndNewlines)
         return snippets.filter {
@@ -753,6 +762,7 @@ struct TerminalInspectorView: View {
                     Image(systemName: "arrow.clockwise")
                 }
                 .disabled(state.isRefreshing)
+                .modifier(TerminalMonitorAvailability(clock: appState.attentionClock))
                 .help("刷新资源快照")
                 .accessibilityLabel("刷新资源快照")
                 .accessibilityIdentifier("terminal.inspector.refresh")
@@ -767,30 +777,23 @@ struct TerminalInspectorView: View {
                 ServerStatusBadge(status: state.status)
                 Spacer()
             }
-            if let error = state.error { Label(error, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange) }
+            if let monitoringMessage {
+                Label(monitoringMessage, systemImage: "exclamationmark.triangle").font(.caption).foregroundStyle(.orange)
+            }
             CompactMonitorContent(snapshot: snapshot, history: state.history,
                 section: TerminalInspectorSection(rawValue: selectedTab) ?? .status,
                 compact: compact)
-            TimelineView(.periodic(from: .now, by: 5)) { context in
-                VStack(alignment: .leading, spacing: AppleDesign.Spacing.xs) {
-                    if !server.enableDashboardMonitor {
-                        Label("自动监控已关闭", systemImage: "pause.circle").foregroundStyle(.secondary)
-                    }
-                    if state.isStale(refreshInterval: refreshInterval, now: context.date) || state.status != .online {
-                        Label("当前显示最后一次成功采集的数据", systemImage: "clock.badge.exclamationmark")
-                            .foregroundStyle(Color.appWarning)
-                    }
-                    Text("采集于 \(snapshot.capturedAt.formatted(date: .omitted, time: .standard))")
-                        .foregroundStyle(.secondary)
-                }
-                .font(.caption)
-            }
+            TerminalSnapshotTimestamp(
+                clock: appState.attentionClock, serverID: server.id,
+                enabled: server.enableDashboardMonitor && refreshInterval > 0,
+                online: state.status == .online, capturedAt: snapshot.capturedAt
+            )
         } else {
             ContentUnavailableView {
                 Label(state.status == .failed ? "资源采集失败" : "暂无资源快照", systemImage: "waveform.path.ecg")
             } description: {
-                if let error = state.error {
-                    Text(error).textSelection(.enabled)
+                if let monitoringMessage {
+                    Text(monitoringMessage).textSelection(.enabled)
                     if !server.enableDashboardMonitor {
                         Text("自动监控已关闭，仍可使用上方刷新按钮手动采集。").font(.caption)
                     }
@@ -868,6 +871,38 @@ struct TerminalInspectorView: View {
             Text(title).font(.caption).foregroundStyle(.secondary)
         }
         .monospacedDigit().frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+private struct TerminalMonitorAvailability: ViewModifier {
+    @ObservedObject var clock: MonitoringAttentionClock
+
+    func body(content: Content) -> some View {
+        content.disabled(clock.isSuspended)
+    }
+}
+
+private struct TerminalSnapshotTimestamp: View {
+    @ObservedObject var clock: MonitoringAttentionClock
+    let serverID: UUID
+    let enabled: Bool
+    let online: Bool
+    let capturedAt: Date
+
+    var body: some View {
+        let attention = clock.attention(for: serverID)
+        VStack(alignment: .leading, spacing: AppleDesign.Spacing.xs) {
+            if !enabled {
+                Label("自动监控已关闭", systemImage: "pause.circle").foregroundStyle(.secondary)
+            }
+            if clock.isSuspended || attention.needsAttention || attention == .waiting || !online {
+                Label("当前显示最后一次成功采集的数据", systemImage: "clock.badge.exclamationmark")
+                    .foregroundStyle(Color.appWarning)
+            }
+            Text("采集于 \(capturedAt.formatted(date: .omitted, time: .standard))")
+                .foregroundStyle(.secondary)
+        }
+        .font(.caption)
     }
 }
 

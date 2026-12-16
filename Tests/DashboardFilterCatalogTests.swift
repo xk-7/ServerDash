@@ -203,6 +203,295 @@ final class DashboardFilterCatalogTests: XCTestCase {
         XCTAssertEqual(cache.buildCount, 4)
     }
 
+    func testDashboardAttentionUsesOneMutuallyExclusiveMonitorFilter() {
+        for setting in ServerMonitorFilter.allCases {
+            let original = DashboardMonitorFilter(setting.rawValue)
+            XCTAssertEqual(original, .configured(setting))
+            XCTAssertEqual(original.title, setting.title)
+            XCTAssertEqual(original.togglingAttention, .attention)
+            XCTAssertEqual(original.togglingAttention.togglingAttention, .configured(.all))
+        }
+        XCTAssertEqual(DashboardMonitorFilter("attention"), .attention)
+        XCTAssertEqual(DashboardMonitorFilter("obsolete"), .configured(.all))
+        let paused = MachineBrowserItem(
+            id: "2", name: "主机 2", address: "192.0.2.2", group: "DB", tags: [],
+            notes: "", kind: "SSH", createdAt: .distantPast, monitoringEnabled: false
+        )
+        let directory = MachineBrowserProjection(items: [item("1", group: "DB"), paused], groups: [])
+        XCTAssertEqual(directory.filteredIDs(.init(monitoring: "attention")), ["1", "2"])
+        XCTAssertEqual(directory.filteredIDs(.init(monitoring: "paused")), ["2"])
+    }
+
+    @MainActor func testAttentionIntersectsSearchParentTagAndMonitorStateInDisplayOrder() {
+        let root = MachineBrowserGroup(id: UUID(), name: "生产", parentID: nil)
+        let child = MachineBrowserGroup(id: UUID(), name: "上海", parentID: root.id)
+        let leaf = MachineBrowserGroup(id: UUID(), name: "数据库", parentID: child.id)
+        let tag = DashboardCatalogTag(id: UUID(), name: "重点")
+        func record(_ name: String, _ group: String, tags: String = "重点", enabled: Bool = true) -> ServerRecord {
+            ServerRecord(name: name, host: "192.0.2.5", username: "deploy", groupName: group,
+                         tagsText: tags, enableDashboardMonitor: enabled)
+        }
+        let first = record("DB 1", leaf.name, tags: "重点, 重点")
+        let protected = record("DB 2", child.name)
+        let busy = record("DB 10", root.name)
+        let paused = record("DB 12", child.name, enabled: false)
+        let healthy = record("DB 20", child.name)
+        let hosts = [
+            first, paused, busy, healthy, protected,
+            record("API", leaf.name), record("DB 5", "测试"), record("DB 3", leaf.name, tags: "其他")
+        ]
+        let inputs = hosts.map { DashboardServerMetadataInput(server: $0) }
+        let cache = MachineBrowserProjectionCache()
+        let base = cache.resolveDashboard(inputs: inputs, groups: [root, child, leaf], tags: [tag]) { catalog in
+            MachineBrowserQuery(
+                search: "db DEPLOY", group: catalog.group(id: root.id.uuidString)?.name ?? "",
+                tag: catalog.tag(id: tag.id.uuidString)?.name ?? "", sort: "nameDescending"
+            )
+        }
+        let scope = DashboardAttentionScope(inputs: inputs, indices: base.indices)
+        XCTAssertEqual(base.catalog.tag(id: tag.id.uuidString)?.count, 7, "Duplicate tags count once per host.")
+        let reported = Set(inputs.map(\.id)).subtracting([healthy.id])
+        func selection(_ filter: String) -> DashboardAttentionSelection {
+            scope.resolve(
+                monitoring: filter, attentionIDs: reported,
+                retryableIDs: reported.subtracting([protected.id]), busyIDs: [busy.id]
+            )
+        }
+        let needsAttention = selection("attention")
+        XCTAssertEqual(needsAttention.visibleIDs, [busy.id, protected.id, first.id])
+        XCTAssertEqual(needsAttention.attentionIDs, needsAttention.visibleIDs)
+        XCTAssertEqual(needsAttention.indices.map { inputs[$0].id }, needsAttention.visibleIDs)
+        XCTAssertEqual(needsAttention.retryIDs, [first.id])
+        XCTAssertEqual(needsAttention.busyRetryCount, 1)
+        XCTAssertEqual(selection("enabled").visibleIDs, [healthy.id, busy.id, protected.id, first.id])
+        XCTAssertEqual(selection("all").visibleIDs, [healthy.id, paused.id, busy.id, protected.id, first.id])
+        XCTAssertEqual(selection("paused").visibleIDs, [paused.id])
+        XCTAssertEqual(selection("paused").attentionIDs, needsAttention.attentionIDs)
+        XCTAssertTrue(selection("paused").retryIDs.isEmpty)
+        XCTAssertEqual(selection("paused").busyRetryCount, 0)
+        let recovered = scope.resolve(monitoring: "attention", attentionIDs: [], retryableIDs: reported, busyIDs: [])
+        XCTAssertTrue(recovered.visibleIDs.isEmpty)
+        XCTAssertTrue(recovered.retryIDs.isEmpty)
+        XCTAssertEqual(needsAttention.retryIDs, [first.id], "Already captured targets remain stable after recovery.")
+        XCTAssertEqual(cache.buildCount, 1)
+        XCTAssertEqual(cache.catalogBuildCount, 1)
+        XCTAssertEqual(cache.filterCount, 1)
+    }
+
+    func testAttentionDeduplicatesUUIDsAndRejectsMissingOrDisabledHosts() {
+        let id = UUID(), other = UUID(), paused = UUID(), removed = UUID()
+        let inputs = [id, other, paused, id].map { hostID in
+            DashboardServerMetadataInput(
+                id: hostID, name: "DB", address: "192.0.2.10", username: "test",
+                group: "", tagsText: "", notes: "", createdAt: .distantPast,
+                monitoringEnabled: hostID != paused
+            )
+        }
+        let scope = DashboardAttentionScope(inputs: inputs, indices: [3, 2, 2, -1, 1, 0, 99])
+        let listed: Set<UUID> = [id, other, paused, removed]
+        let all = scope.resolve(monitoring: "all", attentionIDs: listed, retryableIDs: listed, busyIDs: [])
+        XCTAssertEqual(all.indices, [3, 2, 1])
+        XCTAssertEqual(all.visibleIDs, [id, paused, other])
+        XCTAssertEqual(all.attentionIDs, [id, other])
+        XCTAssertEqual(all.retryIDs, [id, other])
+        let busy = scope.resolve(monitoring: "attention", attentionIDs: listed, retryableIDs: listed, busyIDs: listed)
+        XCTAssertEqual(busy.visibleIDs, all.attentionIDs)
+        XCTAssertEqual(busy.busyRetryCount, 2)
+        XCTAssertTrue(busy.retryIDs.isEmpty)
+    }
+
+    func testAttentionCacheReevaluatesBusyAndProtectedHostsWithoutMembershipChanges() {
+        let visible = UUID(), paused = UUID(), protected = UUID(), unrelated = UUID()
+        let inputs = [visible, paused, protected, UUID(), UUID()].map { id in
+            DashboardServerMetadataInput(
+                id: id, name: "Node", address: "192.0.2.20", username: "test",
+                group: "", tagsText: "", notes: "", createdAt: .distantPast,
+                monitoringEnabled: id != paused
+            )
+        }
+        let scope = DashboardAttentionScope(inputs: inputs, indices: [2, 1, 0, 3, 4])
+        func select(_ eligible: Set<UUID>, busy: Set<UUID>) -> DashboardAttentionSelection {
+            scope.resolve(monitoring: "attention", attentionIDs: [visible, paused, protected, unrelated],
+                          retryableIDs: eligible, busyIDs: busy)
+        }
+        let first = select([visible, paused, unrelated], busy: [])
+        XCTAssertEqual(first.visibleIDs, [protected, visible])
+        XCTAssertEqual(first.retryIDs, [visible])
+        let inFlight = select([visible, paused, unrelated], busy: [visible, unrelated])
+        XCTAssertEqual(inFlight.visibleIDs, first.visibleIDs)
+        XCTAssertEqual(inFlight.busyRetryCount, 1)
+        XCTAssertTrue(inFlight.retryIDs.isEmpty)
+        let changed = select([protected], busy: [visible, unrelated])
+        XCTAssertEqual(changed.retryIDs, [protected])
+        XCTAssertEqual(changed.busyRetryCount, 0)
+        XCTAssertEqual(select([protected], busy: [visible, unrelated]), changed)
+    }
+
+    func testBatchRetryFreezesSelectionAndDoesNotOverwriteANewerSummary() throws {
+        let a = UUID(), b = UUID(), c = UUID(), protected = UUID(), busy = UUID()
+        let inputs = [a, b, c, protected, busy].map { hostID in
+            DashboardServerMetadataInput(
+                id: hostID, name: "DB", address: "192.0.2.10", username: "test",
+                group: "", tagsText: "", notes: "", createdAt: .distantPast, monitoringEnabled: true
+            )
+        }
+        func selected(_ indices: [Int]) -> DashboardAttentionSelection {
+            DashboardAttentionScope(inputs: inputs, indices: indices).resolve(
+                monitoring: "attention", attentionIDs: Set(inputs.map(\.id)),
+                retryableIDs: [a, b, c, busy], busyIDs: [busy]
+            )
+        }
+        var state = DashboardRetryState()
+        XCTAssertNil(state.begin(selected([]), suspended: false))
+        XCTAssertNil(state.begin(selected([1]), suspended: true))
+        XCTAssertNil(state.begin(selected([3, 4]), suspended: false))
+        let first = try XCTUnwrap(state.begin(selected([0, 0]), suspended: false))
+        XCTAssertEqual(first.serverIDs, [a])
+        XCTAssertNil(state.begin(selected([0]), suspended: false))
+        let next = try XCTUnwrap(state.begin(selected([2, 0, 1, 3, 4]), suspended: false))
+        XCTAssertEqual(next.serverIDs, [c, b])
+        state.finish(next, results: [c: true, b: false, protected: true])
+        XCTAssertEqual(state.summary, .init(succeeded: 1, unsuccessful: 1, skipped: 3))
+        state.finish(first, results: [a: true])
+        XCTAssertEqual(state.summary, .init(succeeded: 1, unsuccessful: 1, skipped: 3))
+        XCTAssertEqual(state.availableIDs(in: selected([0, 1, 2])), [a, b, c])
+        let cancelled = try XCTUnwrap(state.begin(selected([2]), suspended: false))
+        XCTAssertNil(state.summary)
+        state.finish(cancelled, results: [:])
+        XCTAssertEqual(state.summary, .init(succeeded: 0, unsuccessful: 0, skipped: 1))
+        state.dismissSummary()
+        XCTAssertNil(state.summary)
+    }
+
+    @MainActor func testAttentionScopeInvalidatesWithDirectorySortDeletionAndPause() {
+        let first = ServerRecord(name: "A", host: "192.0.2.1", username: "test")
+        let second = ServerRecord(name: "B", host: "192.0.2.2", username: "test")
+        let cache = MachineBrowserProjectionCache()
+        func select(_ records: [ServerRecord], sort: String = "name") -> [UUID] {
+            let result = cache.resolveDashboardScope(
+                inputs: records.map { DashboardServerMetadataInput(server: $0) }, groups: [], tags: []
+            ) { _ in .init(sort: sort) }
+            return result.scope.resolve(
+                monitoring: "attention", attentionIDs: [first.id, second.id],
+                retryableIDs: [first.id, second.id], busyIDs: []
+            ).visibleIDs
+        }
+        XCTAssertEqual(select([first, second]), [first.id, second.id])
+        first.lastLatencyMS = 70
+        XCTAssertEqual(select([first, second]), [first.id, second.id])
+        XCTAssertEqual(cache.attentionScopeBuildCount, 1)
+        XCTAssertEqual(select([first, second], sort: "nameDescending"), [second.id, first.id])
+        XCTAssertEqual(cache.attentionScopeBuildCount, 2)
+        second.enableDashboardMonitor = false
+        XCTAssertEqual(select([first, second], sort: "nameDescending"), [first.id])
+        XCTAssertEqual(select([second], sort: "nameDescending"), [])
+        XCTAssertEqual(cache.attentionScopeBuildCount, 4)
+    }
+
+    @MainActor func testThousandHostAttentionProjectionBenchmark() throws {
+        let parent = MachineBrowserGroup(id: UUID(), name: "生产", parentID: nil)
+        let child = MachineBrowserGroup(id: UUID(), name: "上海", parentID: parent.id)
+        let tag = DashboardCatalogTag(id: UUID(), name: "重点")
+        let hosts = (0..<1_000).map { index in
+            ServerRecord(
+                name: "Node \(index)", host: "192.0.2.\(index % 240 + 1)", username: "ops",
+                groupName: index.isMultiple(of: 13) ? "测试" : child.name,
+                tagsText: index.isMultiple(of: 17) ? "开发" : tag.name,
+                enableDashboardMonitor: index % 10 != 9
+            )
+        }
+        let inputs = hosts.map { DashboardServerMetadataInput(server: $0) }
+        let attention = Set(inputs.indices.filter { $0 % 5 == 0 }.map { inputs[$0].id })
+        let alternate = Set(inputs.indices.filter { $0 % 5 == 1 }.map { inputs[$0].id })
+        let protected = Set(inputs.indices.filter { $0 % 25 == 0 }.map { inputs[$0].id })
+        let busy = Set(inputs.indices.filter { $0 % 35 == 0 }.map { inputs[$0].id })
+        let retryable = attention.union(alternate).subtracting(protected)
+        let query = MachineBrowserQuery(search: "node ops", group: parent.name, tag: tag.name, sort: "nameDescending")
+        let baseline = MachineBrowserProjectionCache()
+        let candidate = MachineBrowserProjectionCache()
+        func project(using cache: MachineBrowserProjectionCache, live: Bool) -> (visible: [UUID], retry: [UUID]) {
+            let metadata = hosts.map { DashboardServerMetadataInput(server: $0) }
+            if live {
+                let result = cache.resolveDashboardScope(
+                    inputs: metadata, groups: [parent, child], tags: [tag], query: { _ in query }
+                )
+                let selection = result.scope.resolve(
+                    monitoring: "attention", attentionIDs: attention, retryableIDs: retryable, busyIDs: busy
+                )
+                return (selection.visibleIDs, selection.retryIDs)
+            }
+            // Replay the 1.0.8 metadata path with a reference intersection.
+            // The previous version did not have a live attention filter.
+            let base = cache.resolveDashboard(
+                inputs: metadata, groups: [parent, child], tags: [tag], query: { _ in query }
+            )
+            let visible = base.indices.compactMap { index -> UUID? in
+                let item = metadata[index]
+                return item.monitoringEnabled && attention.contains(item.id) ? item.id : nil
+            }
+            return (visible, visible.filter { retryable.contains($0) && !busy.contains($0) })
+        }
+        let expected = project(using: baseline, live: false)
+        let actual = project(using: candidate, live: true)
+        XCTAssertFalse(expected.retry.isEmpty)
+        XCTAssertLessThan(expected.retry.count, expected.visible.count)
+        XCTAssertLessThan(expected.visible.count, attention.count)
+        XCTAssertEqual(actual.visible, expected.visible)
+        XCTAssertEqual(actual.retry, expected.retry)
+        let warmups = 5, iterations = 60
+        let comparison = benchmarkPair(warmups: warmups, iterations: iterations) {
+            let result = project(using: baseline, live: false)
+            return result.visible.count + result.retry.count
+        } second: {
+            let result = project(using: candidate, live: true)
+            return result.visible.count + result.retry.count
+        }
+        XCTAssertEqual(comparison.first.checksum, comparison.second.checksum)
+
+        let (all, scope) = candidate.resolveDashboardScope(
+            inputs: inputs, groups: [parent, child], tags: [tag]
+        ) { _ in .init() }
+        XCTAssertEqual(all.indices.count, 1_000)
+        var samples: [Double] = []
+        var checksum = 0
+        for iteration in -warmups..<iterations {
+            let alerts = iteration.isMultiple(of: 2) ? attention : alternate
+            let start = ProcessInfo.processInfo.systemUptime
+            let selection = scope.resolve(
+                monitoring: "attention", attentionIDs: alerts, retryableIDs: retryable, busyIDs: busy
+            )
+            let elapsed = (ProcessInfo.processInfo.systemUptime - start) * 1_000
+            if iteration >= 0 { samples.append(elapsed) }
+            let reference = all.indices.map { inputs[$0].id }.filter { alerts.contains($0) }
+            XCTAssertEqual(reference.count, 200)
+            XCTAssertEqual(selection.visibleIDs, reference)
+            XCTAssertEqual(selection.retryIDs, reference.filter { retryable.contains($0) && !busy.contains($0) })
+            checksum += selection.visibleIDs.count + selection.retryIDs.count
+        }
+        XCTAssertEqual(candidate.buildCount, 1)
+        XCTAssertEqual(candidate.catalogBuildCount, 1)
+        XCTAssertEqual(candidate.filterCount, 2, "Only the two metadata queries should execute.")
+        XCTAssertEqual(candidate.attentionScopeBuildCount, 2)
+        let hot = statistics(samples, checksum: checksum)
+        let report: [String: Any] = [
+            "hosts": inputs.count, "attentionHosts": attention.count,
+            "warmups": warmups, "iterations": iterations, "mainThread": Thread.isMainThread,
+            "baselineCommit": "defb3d76e52bc57deca8b7f8b529f4c9a1d72ca6",
+            "comparisonScope": "Same-process metadata replay plus reference UUID intersection versus current metadata and live selection. Both paths read SwiftData inputs. Hot samples alternate two 20% attention sets on the entire 1,000-host cached scope. Excludes clock publication, UI layout, rendering and network.",
+            "baselineP95Milliseconds": comparison.first.p95,
+            "baselineMedianMilliseconds": comparison.first.median,
+            "currentP95Milliseconds": comparison.second.p95,
+            "currentMedianMilliseconds": comparison.second.median,
+            "hotP95Milliseconds": hot.p95, "hotMedianMilliseconds": hot.median,
+            "hotSamplesMilliseconds": samples, "hotChecksum": checksum
+        ]
+        let data = try JSONSerialization.data(withJSONObject: report, options: [.sortedKeys])
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("serverdash-dashboard-attention-benchmark.json")
+        try data.write(to: url, options: .atomic)
+        print("DASHBOARD_ATTENTION_PERFORMANCE \(String(decoding: data, as: UTF8.self))")
+    }
+
     @MainActor func testHundredAndThousandHostDashboardProjectionBenchmark() throws {
         var reports: [[String: Any]] = []
 

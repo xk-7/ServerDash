@@ -361,7 +361,16 @@ struct ContentView: View {
                     onOpenTerminal: { server in
                         dashboardScrollAnchor = server.id
                         appState.openTerminal(for: server)
-
+                    },
+                    onCheckCredentials: { server in
+                        guard servers.contains(where: { $0 === server }) else { return }
+                        dashboardScrollAnchor = server.id
+                        editingServer = server
+                    },
+                    onReviewTrustedHosts: { server in
+                        guard servers.contains(where: { $0 === server }) else { return }
+                        dashboardScrollAnchor = server.id
+                        navigate(.trustedHosts)
                     },
                     onAdd: { showingNewServer = true }
                 )

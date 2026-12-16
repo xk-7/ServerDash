@@ -41,6 +41,7 @@
 		1C57F41C7E34068833BEDB74 /* LocalConfigurationTransfer.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0A8E20C9F7F7BF0BD5A71A63 /* LocalConfigurationTransfer.swift */; };
 		1DD6167D45D75A6CA479734F /* SFTPService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 943DE456AB8EBE7128B9AF0E /* SFTPService.swift */; };
 		1F0A351B6E822E4BA6D5B5FC /* RDPSecurity.swift in Sources */ = {isa = PBXBuildFile; fileRef = E6D91E27B832EFE05AA546F3 /* RDPSecurity.swift */; };
+		1F8DB5FA7F46A0AA00330FE8 /* DashboardAttentionCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E7087B5720F413B580D16CC /* DashboardAttentionCard.swift */; };
 		20017C63724D9FC7FF1C04F7 /* MonitoringHistoryView.swift in Sources */ = {isa = PBXBuildFile; fileRef = E8977A7C4041AE3769BA6797 /* MonitoringHistoryView.swift */; };
 		211930D0A68D0130E314F488 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = E675A39B0515887894D4CEDF /* Security.framework */; };
 		212C7E2A794E9B4A130301E5 /* ServerDashApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4D2210C40CFA7EB205CC071D /* ServerDashApp.swift */; };
@@ -176,6 +177,7 @@
 		87458EA809B16E0AFF24B760 /* RecordingFormat.swift in Sources */ = {isa = PBXBuildFile; fileRef = 81275B3E207BA4B0BC138698 /* RecordingFormat.swift */; };
 		880D6F5C7AEA0E2134946A42 /* AIViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 91EFCAB99B9533CAFDF2D9ED /* AIViews.swift */; };
 		8862FBFFF8FCB548419A8F73 /* DisplayFormat.swift in Sources */ = {isa = PBXBuildFile; fileRef = EDB4D429C12E8558788B4533 /* DisplayFormat.swift */; };
+		88BD6D917A75516C8D54B3BF /* DashboardAttentionCard.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1E7087B5720F413B580D16CC /* DashboardAttentionCard.swift */; };
 		88D89F88B5EF58F6C6BFE5D5 /* TerminalSessions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 62C29A0F998D5E8D81D38A6B /* TerminalSessions.swift */; };
 		8A22D637A2F653379B561B50 /* libz.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = 9E510A86D21DC34CA5CF6CCE /* libz.tbd */; };
 		8C4935EA30889CA8813A0554 /* ServerDashRDP.xcframework in Frameworks */ = {isa = PBXBuildFile; fileRef = A6CD208C6A3AC1372C0DDEA3 /* ServerDashRDP.xcframework */; };
@@ -292,6 +294,7 @@
 		DDC6150CBFAFD2B7E8325513 /* ZIPFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = EE21A7C49B151889AE1C30CC /* ZIPFoundation */; };
 		DEF5530AFE2E007C4C168326 /* ZIPFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = 80FE03CAEBE62B769020413B /* ZIPFoundation */; };
 		DF03B7C21B0847ABF95D266A /* MachineBrowserProjectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73367543AC891BB9F712A6D8 /* MachineBrowserProjectionTests.swift */; };
+		DF3359E3A788B6B8F595E416 /* DashboardAttentionCardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13F9765F615CB56A8E956DB1 /* DashboardAttentionCardTests.swift */; };
 		E0824DE6F86667ACC12613E3 /* Services.swift in Sources */ = {isa = PBXBuildFile; fileRef = 60BA641DDE28754C1E7F14AA /* Services.swift */; };
 		E10EC7AF9E4E1D424DE243A2 /* MacUIFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 986EB0B64C937DFD5B1A7C8F /* MacUIFixture.swift */; };
 		E18C6B55CF197822BB11B3E5 /* SessionTransferViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8D631EF7AAC344FFBC9D7FA /* SessionTransferViews.swift */; };
@@ -377,11 +380,13 @@
 		11DB9D7F5DE97522DA79B858 /* WorkbenchSessions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkbenchSessions.swift; sourceTree = "<group>"; };
 		1266F10821FE9CAFA6B83E42 /* ServerDashMobileApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ServerDashMobileApp.swift; sourceTree = "<group>"; };
 		13E5BCEB31314410986DADA5 /* SSHSessionSupport.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SSHSessionSupport.swift; sourceTree = "<group>"; };
+		13F9765F615CB56A8E956DB1 /* DashboardAttentionCardTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DashboardAttentionCardTests.swift; sourceTree = "<group>"; };
 		144546F70D65043772008DB9 /* WorkbenchOrganization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkbenchOrganization.swift; sourceTree = "<group>"; };
 		198118C810D8EA5F9DA00700 /* MonitoringResponseParserTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MonitoringResponseParserTests.swift; sourceTree = "<group>"; };
 		19E1136D4D76B5E5F2B8A29C /* DesignSystem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DesignSystem.swift; sourceTree = "<group>"; };
 		1A70E8E26AA013308C7F0A9A /* MachineBatchOrganization.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MachineBatchOrganization.swift; sourceTree = "<group>"; };
 		1C6DED281D30C82CE3E9ACA6 /* OpenSSL-LICENSE.txt */ = {isa = PBXFileReference; lastKnownFileType = text; path = "OpenSSL-LICENSE.txt"; sourceTree = "<group>"; };
+		1E7087B5720F413B580D16CC /* DashboardAttentionCard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DashboardAttentionCard.swift; sourceTree = "<group>"; };
 		1F1736689AF5BC4047F12869 /* MacBatchOrganizationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacBatchOrganizationTests.swift; sourceTree = "<group>"; };
 		2107259D0ABD91CF073B73A0 /* RDPConnection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RDPConnection.swift; sourceTree = "<group>"; };
 		2135C1DFA4DD05EE66E1B7BE /* ServerDashMobile.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = ServerDashMobile.app; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -662,6 +667,7 @@
 				82B02CC9C16C723EF6361720 /* ConfigurationSyncCatalog.swift */,
 				8C21D9F8267C415C2EA97651 /* ConnectionEngine.swift */,
 				ACBCD7321B546E993FC42494 /* ContentView.swift */,
+				1E7087B5720F413B580D16CC /* DashboardAttentionCard.swift */,
 				72AFCD45B23730D303190D42 /* DashboardViews.swift */,
 				749FAF81145A8FB9CCB01A07 /* DesignGallery.swift */,
 				19E1136D4D76B5E5F2B8A29C /* DesignSystem.swift */,
@@ -857,6 +863,7 @@
 				659F4C0B2DD0598AE5F53192 /* AIAssistantTests.swift */,
 				591FF81D314B8BB8687742AE /* AIProviderTests.swift */,
 				806865341DB0BF81BA8FCD8D /* ConfigurationSyncTests.swift */,
+				13F9765F615CB56A8E956DB1 /* DashboardAttentionCardTests.swift */,
 				3F23131103ABE88821A8A4B9 /* DashboardFilterCatalogTests.swift */,
 				DF0C1C0DEB63C550C13B73C3 /* DesktopFileOperationsTests.swift */,
 				09BE650CB059896F0CEFF8D2 /* FoundationTests.swift */,
@@ -1186,6 +1193,7 @@
 				E624B6C545F951613BE63120 /* ConfigurationSyncCatalog.swift in Sources */,
 				0514A7F1D10C4AAC28A9C614 /* ConnectionEngine.swift in Sources */,
 				EB4839F84B60B255E2D68A86 /* ContentView.swift in Sources */,
+				88BD6D917A75516C8D54B3BF /* DashboardAttentionCard.swift in Sources */,
 				32BD194CEC38B2F0C10A5D3C /* DashboardViews.swift in Sources */,
 				B0A1873ABCFDB642FB08089B /* DesignGallery.swift in Sources */,
 				EEC0A120B9976B4AE9E22CA9 /* DesignSystem.swift in Sources */,
@@ -1302,6 +1310,7 @@
 				7DE318B94F39605917AC9492 /* ConfigurationSyncCatalog.swift in Sources */,
 				6FD82668ADB26103743F0321 /* ConnectionEngine.swift in Sources */,
 				4DB3DEDDC8D22700DB96B81C /* ContentView.swift in Sources */,
+				1F8DB5FA7F46A0AA00330FE8 /* DashboardAttentionCard.swift in Sources */,
 				150FAAA83E9938CD5772D8F8 /* DashboardViews.swift in Sources */,
 				6A980A3391E431415CAFD33C /* DesignGallery.swift in Sources */,
 				0CF463F3E6D1E132DC5D347D /* DesignSystem.swift in Sources */,
@@ -1393,6 +1402,7 @@
 				522AF81A2580A69ACA86DF11 /* AIAssistantTests.swift in Sources */,
 				8E8077147BFA5B278F1BF2D8 /* AIProviderTests.swift in Sources */,
 				4E50DAA77677BD28010598E4 /* ConfigurationSyncTests.swift in Sources */,
+				DF3359E3A788B6B8F595E416 /* DashboardAttentionCardTests.swift in Sources */,
 				F256A5557BCE72D0CCB18953 /* DashboardFilterCatalogTests.swift in Sources */,
 				179C091A3A167B45DE508C9B /* DesktopFileOperationsTests.swift in Sources */,
 				2FED97A6D70245600F86E9C2 /* FoundationTests.swift in Sources */,

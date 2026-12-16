@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftData
 import SwiftUI
 
@@ -10,25 +11,27 @@ struct DashboardOverviewView: View {
     @SceneStorage("dashboard.filter.group") private var legacySelectedGroup = ""
     @SceneStorage("dashboard.filter.tag") private var legacySelectedTag = ""
     @SceneStorage("dashboard.sort") private var sortRawValue = ServerBrowserSort.name.rawValue
-    @SceneStorage("dashboard.filter.monitoring") private var monitoringRawValue = ServerMonitorFilter.all.rawValue
     @Query(sort: \MachineGroupRecord.name) private var groups: [MachineGroupRecord]
     @Query(sort: \MachineTagRecord.name) private var tags: [MachineTagRecord]
     @State private var projectionCache = MachineBrowserProjectionCache()
+    @State private var historyTarget: DashboardHistoryTarget?
     @FocusState private var searchFocused: Bool
 
     let servers: [ServerRecord]
     @Binding var scrollAnchor: UUID?
     let onSelect: (ServerRecord) -> Void
     let onOpenTerminal: (ServerRecord) -> Void
+    let onCheckCredentials: (ServerRecord) -> Void
+    let onReviewTrustedHosts: (ServerRecord) -> Void
     let onAdd: () -> Void
 
     private func query(catalog: DashboardFilterCatalog) -> MachineBrowserQuery {
-        MachineBrowserQuery(
+        let groupID = catalog.resolvedGroupID(selectedGroupID, legacyName: legacySelectedGroup)
+        let tagID = catalog.resolvedTagID(selectedTagID, legacyName: legacySelectedTag)
+        return MachineBrowserQuery(
             search: searchText,
-            group: catalog.group(id: selectedGroupID)?.name ?? "",
-            tag: catalog.tag(id: selectedTagID)?.name ?? "",
-            monitoring: ServerMonitorFilter(rawValue: monitoringRawValue)?.rawValue
-                ?? ServerMonitorFilter.all.rawValue,
+            group: catalog.group(id: groupID)?.name ?? "",
+            tag: catalog.tag(id: tagID)?.name ?? "",
             sort: ServerBrowserSort(rawValue: sortRawValue)?.rawValue
                 ?? ServerBrowserSort.name.rawValue
         )
@@ -48,136 +51,230 @@ struct DashboardOverviewView: View {
             let metrics = MacWorkspaceMetrics(size: geometry.size)
             let inputs = servers.map { DashboardServerMetadataInput(server: $0) }
             let groupItems = groups.map { MachineBrowserGroup(id: $0.id, name: $0.name, parentID: $0.parentID) }
-            let result = projectionCache.resolveDashboard(
+            let result = projectionCache.resolveDashboardScope(
                 inputs: inputs,
                 groups: groupItems,
                 tags: tags.map { DashboardCatalogTag(id: $0.id, name: $0.name) },
                 query: { self.query(catalog: $0) }
             )
-            let catalog = result.catalog
-            let resolvedQuery = result.query
-            let visibleServers = result.indices.compactMap { index in
-                servers.indices.contains(index) ? servers[index] : nil
-            }
-            ScrollView {
-                VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
-                    AppleWorkspaceHeader(
-                        title: "仪表盘",
-                        subtitle: "服务器运行状况，一目了然。",
-                        symbol: "gauge.with.dots.needle.50percent"
-                    ) { EmptyView() }
-
-                    if servers.isEmpty {
-                        ContentUnavailableView {
-                            Label("连接你的第一台服务器", systemImage: "server.rack")
-                        } description: {
-                            Text("集中查看资源状态，打开 SSH 终端，或管理远程文件。")
-                        } actions: {
-                            Button("添加服务器", systemImage: "plus", action: onAdd)
-                                .buttonStyle(.borderedProminent)
-                        }
-                        .frame(maxWidth: .infinity, minHeight: metrics.isCompact ? 280 : 360)
-                        .applePanel()
-                    } else {
-                        DashboardFleetSummary(
-                            serverCount: servers.count,
-                            state: appState.fleetSummaryState,
-                            metrics: metrics
-                        )
-
-                        ServerBrowserControls(
-                            catalog: catalog, search: $searchText, group: $selectedGroupID,
-                            tag: $selectedTagID, sortRawValue: $sortRawValue,
-                            monitoringRawValue: $monitoringRawValue,
-                            compact: metrics.isNarrow, focus: $searchFocused
-                        )
-
-                        HStack {
-                            Text("服务器概览")
-                                .font(.headline)
-                                .accessibilityAddTraits(.isHeader)
-                            if resolvedQuery.hasFilters {
-                                Text("\(DisplayFormat.integer(visibleServers.count)) / \(DisplayFormat.integer(servers.count)) 台")
-                                    .font(.caption).foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            Label(
-                                appState.refreshInterval > 0
-                                    ? "每 \(DisplayFormat.integer(Int(appState.refreshInterval))) 秒刷新"
-                                    : "手动刷新",
-                                systemImage: appState.refreshInterval > 0 ? "arrow.clockwise" : "pause.circle"
-                            )
-                                .font(.caption).foregroundStyle(.secondary)
-                        }
-
-                        LazyVGrid(
-                            columns: [GridItem(.adaptive(minimum: metrics.gridMinimumWidth), spacing: AppleDesign.Spacing.md, alignment: .top)],
-                            alignment: .leading,
-                            spacing: AppleDesign.Spacing.md
-                        ) {
-                            ForEach(visibleServers) { server in
-                                VPSSummaryCard(
-                                    server: server,
-                                    runtime: appState.runtime(for: server),
-                                    refreshInterval: appState.refreshInterval,
-                                    metrics: metrics,
-                                    onVisibilityChange: { visible in
-                                        appState.setMonitorVisible(visible, serverID: server.id)
-                                    },
-                                    onSelect: { onSelect(server) },
-                                    onOpenTerminal: { onOpenTerminal(server) },
-                                    onRetry: { Task { await appState.refresh(server) } }
-                                )
-                                .id(server.id)
-                            }
-                        }
-                        .scrollTargetLayout()
-                        if visibleServers.isEmpty {
-                            ContentUnavailableView {
-                                Label("没有匹配的服务器", systemImage: "line.3.horizontal.decrease.circle")
-                            } description: {
-                                Text("筛选只影响显示，后台监控仍按原设置运行。")
-                            } actions: {
-                                Button("清除筛选") {
-                                    searchText = ""
-                                    selectedGroupID = ""
-                                    selectedTagID = ""
-                                    legacySelectedGroup = ""
-                                    legacySelectedTag = ""
-                                    monitoringRawValue = ServerMonitorFilter.all.rawValue
-                                }
-                            }
-                            .frame(maxWidth: .infinity, minHeight: 240)
-                            .applePanel()
-                        }
-                    }
-                }
-                .macPageContent(metrics: metrics)
-            }
-            .scrollPosition(id: $scrollAnchor, anchor: .center)
-            .toolbar { dashboardToolbar(compact: metrics.isNarrow) }
-            .onChange(of: visibleServers.map(\.id)) { _, ids in
-                if let scrollAnchor, !ids.contains(scrollAnchor) { self.scrollAnchor = ids.first }
+            let catalog = result.projection.catalog
+            DashboardLiveResults(
+                clock: appState.attentionClock,
+                scope: result.scope
+            ) { selection, monitoring, retries in
+                page(
+                    metrics: metrics,
+                    catalog: catalog,
+                    hasFilters: result.projection.query.hasFilters || monitoring.wrappedValue != ServerMonitorFilter.all.rawValue,
+                    selection: selection,
+                    monitoring: monitoring,
+                    retries: retries
+                )
             }
             .onAppear { reconcileStoredFilters(with: catalog) }
             .onChange(of: catalog.groups.map(\.id) + catalog.tags.map(\.id)) { _, _ in
                 reconcileStoredFilters(with: catalog)
             }
+            .onChange(of: inputs.map(\.id)) { _, ids in
+                if let historyTarget, !ids.contains(historyTarget.id) { self.historyTarget = nil }
+            }
+        }
+        // A recovered host can leave the filtered grid while its history is open.
+        .sheet(item: $historyTarget) { target in
+            MonitoringHistoryView(serverID: target.id, serverName: target.name, runtime: target.runtime)
+                .environmentObject(appState)
         }
         .focusedSceneValue(\.browserSearchActions, servers.isEmpty ? nil : BrowserSearchActions {
             searchFocused = true
         })
     }
 
+    private func page(
+        metrics: MacWorkspaceMetrics,
+        catalog: DashboardFilterCatalog,
+        hasFilters: Bool,
+        selection: DashboardAttentionSelection,
+        monitoring: Binding<String>,
+        retries: Binding<DashboardRetryState>
+    ) -> some View {
+        let visibleServers = selection.indices.map { servers[$0] }
+        let clock = appState.attentionClock
+        return ScrollView {
+            VStack(alignment: .leading, spacing: metrics.sectionSpacing) {
+                AppleWorkspaceHeader(
+                    title: "仪表盘",
+                    subtitle: "服务器运行状况，一目了然。",
+                    symbol: "gauge.with.dots.needle.50percent"
+                ) { EmptyView() }
+
+                if servers.isEmpty {
+                    ContentUnavailableView {
+                        Label("连接你的第一台服务器", systemImage: "server.rack")
+                    } description: {
+                        Text("集中查看资源状态，打开 SSH 终端，或管理远程文件。")
+                    } actions: {
+                        Button("添加服务器", systemImage: "plus", action: onAdd)
+                            .buttonStyle(.borderedProminent)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: metrics.isCompact ? 280 : 360)
+                    .applePanel()
+                } else {
+                    if clock.isOffline {
+                        Label("本机网络不可用，监控和重试已暂停。已保留最近的监控状态。", systemImage: "wifi.slash")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                            .accessibilityElement(children: .combine)
+                            .accessibilityIdentifier("dashboard.attention.offline")
+                    }
+                    DashboardFleetSummary(
+                        serverCount: servers.count,
+                        attentionCount: clock.attentionIDs.count,
+                        state: appState.fleetSummaryState,
+                        metrics: metrics
+                    )
+
+                    ServerBrowserControls(
+                        catalog: catalog, search: $searchText, group: $selectedGroupID,
+                        tag: $selectedTagID, sortRawValue: $sortRawValue,
+                        monitoringRawValue: monitoring,
+                        compact: metrics.isNarrow, focus: $searchFocused
+                    )
+
+                    if let summary = retries.wrappedValue.summary {
+                        HStack {
+                            Text("上次批量重试 · 成功 \(summary.succeeded) 台 · 未成功 \(summary.unsuccessful) 台 · 跳过 \(summary.skipped) 台")
+                                .accessibilityIdentifier("dashboard.attention.result")
+                            Spacer(minLength: AppleDesign.Spacing.xs)
+                            Button("关闭重试摘要", systemImage: "xmark") {
+                                retries.wrappedValue.dismissSummary()
+                            }
+                            .buttonStyle(.borderless)
+                            .labelStyle(.iconOnly)
+                        }
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    }
+
+                    HStack {
+                        Text("服务器概览")
+                            .font(.headline)
+                            .accessibilityAddTraits(.isHeader)
+                        if hasFilters {
+                            Text("\(DisplayFormat.integer(visibleServers.count)) / \(DisplayFormat.integer(servers.count)) 台")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Label(
+                            appState.refreshInterval > 0
+                                ? "每 \(DisplayFormat.integer(Int(appState.refreshInterval))) 秒刷新"
+                                : "手动刷新",
+                            systemImage: appState.refreshInterval > 0 ? "arrow.clockwise" : "pause.circle"
+                        )
+                            .font(.caption).foregroundStyle(.secondary)
+                    }
+
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: metrics.gridMinimumWidth), spacing: AppleDesign.Spacing.md, alignment: .top)],
+                        alignment: .leading,
+                        spacing: AppleDesign.Spacing.md
+                    ) {
+                        ForEach(visibleServers) { server in
+                            VPSSummaryCard(
+                                server: server,
+                                runtime: appState.runtime(for: server),
+                                refreshInterval: appState.refreshInterval,
+                                metrics: metrics,
+                                onVisibilityChange: { visible in
+                                    appState.setMonitorVisible(visible, serverID: server.id)
+                                },
+                                onSelect: { onSelect(server) },
+                                onOpenTerminal: { onOpenTerminal(server) },
+                                onRetry: {
+                                    let id = server.id
+                                    Task { await appState.retryMonitoring(serverIDs: [id]) }
+                                },
+                                onCheckCredentials: { onCheckCredentials(server) },
+                                onReviewTrustedHosts: { onReviewTrustedHosts(server) },
+                                onShowHistory: {
+                                    historyTarget = DashboardHistoryTarget(
+                                        id: server.id,
+                                        name: DashboardMonitoringPresentation.displayName(
+                                            name: server.name, host: server.host,
+                                            hideIPInformation: PrivacySettings.hideIPInformation
+                                        ),
+                                        runtime: appState.runtime(for: server)
+                                    )
+                                },
+                                onRefresh: { Task { await appState.refresh(server) } },
+                                attention: clock.attention(for: server.id),
+                                isSuspended: clock.isSuspended
+                            )
+                            .id(server.id)
+                        }
+                    }
+                    .scrollTargetLayout()
+                    if visibleServers.isEmpty {
+                        let attentionOnly = DashboardMonitorFilter(monitoring.wrappedValue) == .attention
+                        ContentUnavailableView {
+                            if attentionOnly {
+                                Label("当前范围内没有需要处理的服务器", systemImage: "checkmark.circle")
+                                    .accessibilityElement(children: .combine)
+                                    .accessibilityIdentifier("dashboard.attention.empty")
+                            } else {
+                                Label("没有匹配的服务器", systemImage: "line.3.horizontal.decrease.circle")
+                            }
+                        } description: {
+                            Text("筛选只影响显示，后台监控仍按原设置运行。")
+                        } actions: {
+                            Button("清除筛选") {
+                                searchText = ""
+                                selectedGroupID = ""
+                                selectedTagID = ""
+                                legacySelectedGroup = ""
+                                legacySelectedTag = ""
+                                monitoring.wrappedValue = ServerMonitorFilter.all.rawValue
+                            }
+                            .accessibilityIdentifier("dashboard.attention.clear")
+                        }
+                        .frame(maxWidth: .infinity, minHeight: metrics.isCompact ? 160 : 240)
+                        .applePanel()
+                    }
+                }
+            }
+            .macPageContent(metrics: metrics)
+        }
+        .scrollPosition(id: $scrollAnchor, anchor: .center)
+        .toolbar {
+            dashboardToolbar(compact: metrics.isNarrow, selection: selection, monitoring: monitoring, retries: retries)
+        }
+        .onChange(of: selection.visibleIDs) { _, ids in
+            if let scrollAnchor, !ids.contains(scrollAnchor) { self.scrollAnchor = ids.first }
+        }
+    }
+
     @ToolbarContentBuilder
-    private func dashboardToolbar(compact: Bool) -> some ToolbarContent {
+    private func dashboardToolbar(
+        compact: Bool,
+        selection: DashboardAttentionSelection,
+        monitoring: Binding<String>,
+        retries: Binding<DashboardRetryState>
+    ) -> some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
+            if !servers.isEmpty {
+                DashboardAttentionButton(count: selection.attentionIDs.count, monitoring: monitoring)
+                DashboardRetryButton(
+                    retries: retries,
+                    selection: selection,
+                    isSuspended: appState.attentionClock.isSuspended
+                )
+            }
+
             Button {
                 Task { await appState.refreshAll(servers) }
             } label: {
                 Label("刷新全部", systemImage: "arrow.clockwise")
             }
-            .disabled(servers.isEmpty)
+            .disabled(servers.isEmpty || appState.attentionClock.isSuspended)
             .help("刷新全部服务器")
             .accessibilityLabel("刷新全部服务器")
             .accessibilityIdentifier("dashboard.refresh.all")
@@ -186,6 +283,7 @@ struct DashboardOverviewView: View {
                 Button("仅重试失败的监控", systemImage: "arrow.clockwise.circle") {
                     Task { await appState.refreshAll(servers, failedOnly: true) }
                 }
+                .disabled(servers.isEmpty || appState.attentionClock.isSuspended)
                 if compact {
                     Divider()
                     Button("添加服务器", systemImage: "plus", action: onAdd)
@@ -206,13 +304,118 @@ struct DashboardOverviewView: View {
     }
 }
 
+private struct DashboardHistoryTarget: Identifiable {
+    let id: UUID
+    let name: String
+    let runtime: ServerRuntimeState
+}
+
+/// A burst of hosts can change together on wake or batch retry. Preserve the
+/// trailing update while bounding grid invalidation, without delaying the clock
+/// itself or individual runtime publications.
+private final class DashboardGridUpdates: ObservableObject {
+    let clock: MonitoringAttentionClock
+    let objectWillChange: AnyPublisher<Void, Never>
+
+    @MainActor init(clock: MonitoringAttentionClock) {
+        self.clock = clock
+        objectWillChange = clock.objectWillChange
+            .throttle(for: .milliseconds(250), scheduler: RunLoop.main, latest: true)
+            .eraseToAnyPublisher()
+    }
+}
+
+/// Observe live status and switch monitoring filters below the SwiftData query.
+private struct DashboardLiveResults<Content: View>: View {
+    @StateObject private var updates: DashboardGridUpdates
+    @SceneStorage("dashboard.filter.monitoring") private var monitoring = ServerMonitorFilter.all.rawValue
+    @State private var retries = DashboardRetryState()
+    let scope: DashboardAttentionScope
+    let content: @MainActor (DashboardAttentionSelection, Binding<String>, Binding<DashboardRetryState>) -> Content
+
+    init(
+        clock: MonitoringAttentionClock,
+        scope: DashboardAttentionScope,
+        content: @escaping @MainActor (DashboardAttentionSelection, Binding<String>, Binding<DashboardRetryState>) -> Content
+    ) {
+        _updates = StateObject(wrappedValue: DashboardGridUpdates(clock: clock))
+        self.scope = scope
+        self.content = content
+    }
+
+    var body: some View {
+        let clock = updates.clock
+        let selection = scope.resolve(
+            monitoring: monitoring,
+            attentionIDs: clock.attentionIDs,
+            retryableIDs: clock.retryableIDs,
+            busyIDs: clock.busyAttentionIDs
+        )
+        content(selection, $monitoring, $retries)
+    }
+}
+
+private struct DashboardAttentionButton: View {
+    let count: Int
+    @Binding var monitoring: String
+
+    var body: some View {
+        let filter = DashboardMonitorFilter(monitoring)
+        let isSelected = filter == .attention
+        let title = "需要处理（\(count)）"
+        Button {
+            monitoring = filter.togglingAttention.rawValue
+        } label: {
+            HStack(spacing: AppleDesign.Spacing.xs) {
+                Image(systemName: isSelected ? "checkmark.circle.fill" : "line.3.horizontal.decrease.circle")
+                    .foregroundStyle(isSelected ? Color.accentColor : .secondary)
+                Text(verbatim: title).monospacedDigit()
+            }
+            .fixedSize()
+        }
+        .help(isSelected ? "退出需要处理筛选，保留分组、标签和搜索" : "仅显示当前分组、标签和搜索范围内需要处理的服务器")
+        .accessibilityLabel(Text(verbatim: title))
+        .accessibilityValue(Text(verbatim: String(count)))
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .accessibilityIdentifier("dashboard.attention.toggle")
+    }
+}
+
+private struct DashboardRetryButton: View {
+    @EnvironmentObject private var appState: AppState
+    @Binding var retries: DashboardRetryState
+    let selection: DashboardAttentionSelection
+    let isSuspended: Bool
+
+    var body: some View {
+        let targets = isSuspended ? [] : retries.availableIDs(in: selection)
+        let busy = !isSuspended && (selection.busyRetryCount > 0 || targets.count < selection.retryIDs.count)
+        Button {
+            guard let batch = retries.begin(selection, suspended: appState.attentionClock.isSuspended) else { return }
+            Task {
+                let results = await appState.retryMonitoring(serverIDs: batch.serverIDs)
+                retries.finish(batch, results: results)
+            }
+        } label: {
+            Text(verbatim: busy && targets.isEmpty ? "重试中" : "重试当前范围（\(targets.count)）")
+                .monospacedDigit()
+                .fixedSize()
+        }
+        .disabled(targets.isEmpty)
+        .help("重试当前筛选范围内采集失败或数据过期的服务器，跳过正在刷新、认证异常和需核对指纹的主机")
+        .accessibilityLabel(Text(verbatim: "重试当前范围（\(targets.count)）"))
+        .accessibilityValue(Text(verbatim: String(targets.count)))
+        .accessibilityIdentifier("dashboard.attention.retry")
+    }
+}
+
 private struct DashboardFleetSummary: View {
     let serverCount: Int
+    let attentionCount: Int
     @ObservedObject var state: FleetMonitoringSummaryState
     let metrics: MacWorkspaceMetrics
 
     private var summary: FleetMonitoringSummary { state.value }
-    private var pendingCount: Int { max(0, serverCount - summary.onlineCount - summary.issueCount) }
 
     var body: some View {
         AppleUnifiedPanel {
@@ -227,20 +430,20 @@ private struct DashboardFleetSummary: View {
                 )
                 Divider().padding(.vertical, metrics.cardPadding)
                 DashboardSummaryCard(
-                    title: "在线",
+                    title: "最近在线",
                     value: DisplayFormat.integer(summary.onlineCount),
                     subtitle: summary.refreshingCount > 0
                         ? "\(DisplayFormat.integer(summary.refreshingCount)) 台正在刷新"
-                        : (pendingCount > 0 ? "\(DisplayFormat.integer(pendingCount)) 台等待检测" : "已完成状态检测"),
+                        : "按最近采集结果统计",
                     icon: "checkmark.circle", tint: .appLive, metrics: metrics
                 )
                 Divider().padding(.vertical, metrics.cardPadding)
                 DashboardSummaryCard(
-                    title: "需要关注",
-                    value: DisplayFormat.integer(summary.issueCount),
-                    subtitle: summary.issueCount > 0 ? "连接中断或认证异常" : "暂无已知连接异常",
+                    title: "全局需处理",
+                    value: DisplayFormat.integer(attentionCount),
+                    subtitle: attentionCount > 0 ? "监控失败或数据过期" : "暂无已知监控异常",
                     icon: "exclamationmark.circle",
-                    tint: summary.issueCount > 0 ? .appError : .secondary,
+                    tint: attentionCount > 0 ? .appError : .secondary,
                     metrics: metrics
                 )
             }
@@ -283,217 +486,6 @@ private struct DashboardSummaryCard: View {
     }
 }
 
-struct DashboardMonitoringPresentation: Equatable {
-    enum Activity: Equatable {
-        case scheduled, paused, refreshing
-    }
-
-    let activity: Activity
-    let hasSnapshot: Bool
-    let failureSummary: String?
-
-    init(monitoringEnabled: Bool, state: ServerRenderState) {
-        hasSnapshot = state.hasSnapshot
-        failureSummary = MachineStatusPresentation.failureSummary(state.error)
-        if state.isRefreshing || (monitoringEnabled && state.status == .connecting) {
-            activity = .refreshing
-        } else {
-            activity = monitoringEnabled ? .scheduled : .paused
-        }
-    }
-
-    var placeholderTitle: String? {
-        switch activity {
-        case .refreshing: "正在刷新资源"
-        case .paused: "自动监控已暂停"
-        case .scheduled: nil
-        }
-    }
-
-    var placeholderDetail: String? {
-        switch activity {
-        case .refreshing: "采集完成后显示资源使用情况"
-        case .paused: "可手动刷新，或在机器页启用监控"
-        case .scheduled: nil
-        }
-    }
-
-    var footerText: String? {
-        let text: String
-        switch activity {
-        case .refreshing: text = "正在刷新"
-        case .paused:
-            text = "自动监控已暂停" + (failureSummary.map { " · 最近采集失败：\($0)" } ?? "")
-        case .scheduled: return nil
-        }
-        return hasSnapshot ? "\(text) · 保留上次结果" : text
-    }
-
-    var showsFailure: Bool { activity != .refreshing && failureSummary != nil }
-}
-
-private struct VPSSummaryCard: View {
-    let server: ServerRecord
-    @ObservedObject var runtime: ServerRuntimeState
-    let refreshInterval: TimeInterval
-    let metrics: MacWorkspaceMetrics
-    let onVisibilityChange: (Bool) -> Void
-    let onSelect: () -> Void
-    let onOpenTerminal: () -> Void
-    let onRetry: () -> Void
-    @AppStorage("hideIPInformation") private var hideIPInformation = false
-
-    private var snapshot: ServerSnapshot { runtime.renderState.snapshot }
-    private var status: ServerConnectionStatus { runtime.renderState.status }
-    private var monitoringPresentation: DashboardMonitoringPresentation {
-        .init(monitoringEnabled: server.enableDashboardMonitor, state: runtime.renderState)
-    }
-
-    var body: some View {
-        let _ = PerformanceTrace.event(.dashboardCardBodyUpdate)
-        VStack(alignment: .leading, spacing: 0) {
-            Button(action: onSelect) {
-                VStack(alignment: .leading, spacing: metrics.cardContentSpacing) {
-                    HStack {
-                        Label(ServerBrowserQuery.effectiveGroupName(server.groupName), systemImage: "folder")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        Spacer(minLength: AppleDesign.Spacing.xs)
-                        ServerStatusBadge(status: status)
-                    }
-                    VStack(alignment: .leading, spacing: AppleDesign.Spacing.xxs) {
-                        Text(server.displayName)
-                            .font(.title3.weight(.semibold))
-                            .lineLimit(1)
-                            .help(server.displayName)
-                        Text(hideIPInformation ? "[IP]" : server.host)
-                            .font(.caption.monospaced())
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Label(server.tags.isEmpty ? " " : server.tags.joined(separator: " · "), systemImage: "tag")
-                            .font(.caption).foregroundStyle(.secondary).lineLimit(1)
-                            .opacity(server.tags.isEmpty ? 0 : 1)
-                            .help(server.tags.joined(separator: " · "))
-                            .accessibilityHidden(server.tags.isEmpty)
-                    }
-
-                    ZStack(alignment: .leading) {
-                        VStack(alignment: .leading, spacing: metrics.cardContentSpacing) {
-                            HStack(spacing: AppleDesign.Spacing.md) {
-                                DashboardResourceMetric(title: "CPU", value: snapshot.cpuUsage)
-                                DashboardResourceMetric(title: "内存", value: snapshot.memoryUsage)
-                                DashboardResourceMetric(title: "磁盘", value: snapshot.diskUsage)
-                            }
-                            HStack(spacing: AppleDesign.Spacing.md) {
-                                Label(DisplayFormat.speed(snapshot.downloadBytesPerSecond), systemImage: "arrow.down")
-                                Label(DisplayFormat.speed(snapshot.uploadBytesPerSecond), systemImage: "arrow.up")
-                            }
-                            .font(.caption)
-                            .monospacedDigit()
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                        }
-                        .opacity(runtime.renderState.hasSnapshot ? 1 : 0)
-                        .accessibilityHidden(!runtime.renderState.hasSnapshot)
-                        if !runtime.renderState.hasSnapshot {
-                            HStack(spacing: AppleDesign.Spacing.sm) {
-                                if monitoringPresentation.activity == .refreshing {
-                                    ProgressView().controlSize(.small)
-                                } else {
-                                    Image(systemName: monitoringPresentation.activity == .paused
-                                          ? "pause.circle" : status == .failed ? "exclamationmark.circle" : "clock")
-                                        .foregroundStyle(.secondary)
-                                }
-                                VStack(alignment: .leading, spacing: AppleDesign.Spacing.xxs) {
-                                    Text(monitoringPresentation.placeholderTitle
-                                         ?? (status == .failed ? "暂时无法采集" : "等待首次资源采集"))
-                                        .font(.callout.weight(.medium))
-                                        .lineLimit(1)
-                                    if !metrics.isCompact {
-                                        Text(monitoringPresentation.placeholderDetail ?? "采集完成后显示资源使用情况")
-                                            .font(.caption)
-                                            .foregroundStyle(.secondary)
-                                            .lineLimit(1)
-                                    }
-                                }
-                                Spacer(minLength: 0)
-                            }
-                        }
-                    }
-                }
-                .padding(metrics.cardPadding)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityElement(children: .combine)
-            .accessibilityHint("打开服务器监控详情")
-
-            Divider().padding(.horizontal, metrics.cardPadding)
-
-            HStack(spacing: AppleDesign.Spacing.xs) {
-                Text(footerText)
-                    .font(.caption)
-                    .foregroundStyle(monitoringPresentation.showsFailure ||
-                                     (monitoringPresentation.footerText == nil && (status == .failed || status == .offline))
-                                     ? Color.appError : .secondary)
-                    .lineLimit(1)
-                    .help(footerText)
-                if runtime.renderState.error != nil {
-                    Button(action: onRetry) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.caption)
-                    }
-                    .buttonStyle(.borderless)
-                    .help("重试 \(server.displayName) 的监控")
-                    .accessibilityLabel("重试 \(server.displayName) 的监控")
-                }
-                Spacer(minLength: AppleDesign.Spacing.xxs)
-                Button(action: onOpenTerminal) {
-                    Label("终端", systemImage: "terminal")
-                        .font(.caption.weight(.medium))
-                }
-                .buttonStyle(.borderless)
-                .help("打开 \(server.displayName) 的 SSH 终端")
-                .accessibilityLabel("打开 \(server.displayName) 的 SSH 终端")
-            }
-            .padding(metrics.cardPadding)
-        }
-        .applePanel(padding: 0, radius: AppleDesign.Radius.card)
-        .appleInteractiveSurface()
-        .onAppear { onVisibilityChange(true) }
-        .onDisappear { onVisibilityChange(false) }
-    }
-
-    private var footerText: String {
-        if let text = monitoringPresentation.footerText { return text }
-        if let summary = MachineStatusPresentation.failureSummary(runtime.renderState.error) { return summary }
-        if runtime.renderState.isStale(refreshInterval: refreshInterval) { return "数据已过期 · 保留上次结果" }
-        guard runtime.renderState.hasSnapshot else { return server.verificationStatus.title }
-        return "\(snapshot.distribution) · \(DisplayFormat.integer(snapshot.coreCount)) 核"
-    }
-}
-
-private struct DashboardResourceMetric: View {
-    let title: String
-    let value: Double
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: AppleDesign.Spacing.xs) {
-            Text(title).font(.caption).foregroundStyle(.secondary)
-            Text(DisplayFormat.percent(value))
-                .font(.title3.weight(.semibold))
-                .monospacedDigit()
-            MonitorLinearGauge(value: value)
-                .accessibilityHidden(true)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .accessibilityElement(children: .combine)
-    }
-}
-
 struct ServerDetailView: View {
     @EnvironmentObject private var appState: AppState
 
@@ -514,6 +506,7 @@ struct ServerDetailView: View {
             ServerDetailHeader(
                 server: server,
                 runtime: runtime,
+                attentionClock: appState.attentionClock,
                 status: status,
                 mode: $mode,
                 backTitle: backTitle,
@@ -525,7 +518,7 @@ struct ServerDetailView: View {
             )
             Divider().opacity(0.55)
 
-            ServerMonitorLayoutView(server: server, runtime: runtime)
+            ServerMonitorLayoutView(server: server, runtime: runtime, attentionClock: appState.attentionClock)
         }
         .background(Color.appGround)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -564,11 +557,11 @@ private enum ServerDetailOverlay: String, Identifiable {
 }
 
 private struct ServerDetailHeader: View {
-    @EnvironmentObject private var appState: AppState
     @Environment(\.macWorkspaceMetrics) private var metrics
 
     let server: ServerRecord
     @ObservedObject var runtime: ServerRuntimeState
+    @ObservedObject var attentionClock: MonitoringAttentionClock
     let status: ServerConnectionStatus
     @Binding var mode: DetailMode
     let backTitle: String
@@ -578,13 +571,20 @@ private struct ServerDetailHeader: View {
     let onEventLog: () -> Void
     let onDiagnostics: () -> Void
 
+    private var displayName: String {
+        DashboardMonitoringPresentation.displayName(
+            name: server.name, host: server.host,
+            hideIPInformation: PrivacySettings.hideIPInformation
+        )
+    }
+
     private var headerSubtitle: String {
         let host = PrivacySettings.hideIPInformation ? "[IP]" : server.host
         var parts = ["\(server.username)@\(host):\(server.port)", server.verificationStatus.title]
         if server.lastLatencyMS > 0 {
             parts.append("\(DisplayFormat.integer(Int(server.lastLatencyMS))) ms")
         }
-        if runtime.renderState.isStale(refreshInterval: appState.refreshInterval) {
+        if attentionClock.attention(for: server.id) == .stale {
             parts.append("数据已过期")
         }
         return parts.joined(separator: " · ")
@@ -608,10 +608,10 @@ private struct ServerDetailHeader: View {
             .accessibilityLabel("返回\(backTitle)")
             .keyboardShortcut("[", modifiers: .command)
 
-            Text(server.displayName)
+            Text(displayName)
                 .font(.headline)
                 .lineLimit(1)
-                .help(server.displayName)
+                .help(displayName)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
             Picker("视图", selection: $mode) {
@@ -684,10 +684,10 @@ private struct ServerDetailHeader: View {
             .keyboardShortcut("[", modifiers: .command)
 
             VStack(alignment: .leading, spacing: AppleDesign.Spacing.xxs) {
-                Text(server.displayName)
+                Text(displayName)
                     .font(.title3.weight(.semibold))
                     .lineLimit(1)
-                    .help(server.displayName)
+                    .help(displayName)
                 Text(headerSubtitle)
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
