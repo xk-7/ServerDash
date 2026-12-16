@@ -126,15 +126,31 @@ public class LocalProcess {
                 print ("[SEND-\(copy)] Queuing data to client: \(data) ")
             }
 
-            DispatchIO.write(toFileDescriptor: childfd, data: ddata, runningHandlerOn: DispatchQueue.global(qos: .userInitiated), handler:  { dd, errno in
+            let completed = { [weak self] (error: Int32) in
+                guard let self else { return }
                 self.total += copyCount
                 if self.debugIO {
                     print ("[SEND-\(copy)] completed bytes=\(self.total)")
                 }
-                if errno != 0 {
-                    print ("Error writing data to the child, errno=\(errno)")
+                if error != 0 {
+                    print ("Error writing data to the child, errno=\(error)")
                 }
-            })
+            }
+#if os(macOS) && !canImport(Subprocess)
+            // A standalone write can outlive the reader and still own the fd.
+            // Retire reads and writes together before the final nonblocking drain.
+            guard let stream, let io else { return }
+            stream.drained.enter()
+            io.write(offset: 0, data: ddata, queue: dispatchQueue) { [weak self] done, _, error in
+                guard done else { return }
+                defer { stream.drained.leave() }
+                guard self?.stream === stream, error != ECANCELED else { return }
+                completed(error)
+            }
+#else
+            DispatchIO.write(toFileDescriptor: childfd, data: ddata,
+                             runningHandlerOn: .global(qos: .userInitiated)) { _, error in completed(error) }
+#endif
         }
 
     }
@@ -236,30 +252,33 @@ public class LocalProcess {
             drained.enter() // DispatchIO relinquished the descriptor
         }
 
-        // Only called after both callbacks. A descendant can keep the slave open or
-        // keep writing, so take at most one nonblocking snapshot, never wait for EOF.
         func takeTail(limit: Int) -> [UInt8] {
             defer { try? master.close() }
             guard !reachedEOF else { return [] }
-            let fd = master.fileDescriptor
-            let flags = fcntl(fd, F_GETFL)
-            guard flags != -1, fcntl(fd, F_SETFL, flags | O_NONBLOCK) != -1 else { return [] }
-            let pending = PseudoTerminalHelpers.availableBytes(fd: fd)
-            let count = pending.status == 0 ? Int(pending.size) : limit
-            guard count > 0 else { return [] }
-            var bytes = [UInt8](repeating: 0, count: min(count, limit))
-            let n = bytes.withUnsafeMutableBytes { buffer in
-                var received = 0
-                while received < buffer.count {
-                    let n = Darwin.read(fd, buffer.baseAddress?.advanced(by: received), buffer.count - received)
-                    if n <= 0 { break }
-                    received += n
-                }
-                return received
-            }
-            bytes.removeLast(bytes.count - n)
-            return bytes
+            return LocalProcess.readPTYTail(from: master.fileDescriptor, limit: limit)
         }
+    }
+
+    // Requires exclusive ownership after DispatchIO cleanup and final delivery.
+    // FIONREAD can return zero on a readable Darwin PTY. Stop on EOF, EIO or
+    // EAGAIN, with a fixed budget even if a descendant continues to write.
+    static func readPTYTail(from fd: Int32, limit: Int) -> [UInt8] {
+        guard fd >= 0, limit > 0 else { return [] }
+        let flags = fcntl(fd, F_GETFL)
+        guard flags != -1, fcntl(fd, F_SETFL, flags | O_NONBLOCK) != -1 else { return [] }
+        var bytes = [UInt8](repeating: 0, count: limit)
+        let n = bytes.withUnsafeMutableBytes { buffer in
+            var received = 0
+            while received < buffer.count {
+                let n = Darwin.read(fd, buffer.baseAddress?.advanced(by: received), buffer.count - received)
+                if n < 0, errno == EINTR { continue }
+                if n <= 0 { break }
+                received += n
+            }
+            return received
+        }
+        bytes.removeLast(bytes.count - n)
+        return bytes
     }
 
     private var stream: PTYStream?

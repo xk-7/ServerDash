@@ -283,21 +283,41 @@ final class WorkbenchConnectionTests: XCTestCase {
         var ack = [Int32](repeating: -1, count: 2)
         guard pipe(&ack) == 0 else { return XCTFail("Could not create the child acknowledgement") }
         defer { close(ack[0]); close(ack[1]) }
+
+        // A session leader's controlling tty can be revoked at exit. Inherit an
+        // independent slave as well, so the descendant can queue a real final write.
+        var master: Int32 = -1, slave: Int32 = -1
+        guard openpty(&master, &slave, nil, nil, nil) == 0 else { return XCTFail("Could not create tail PTY") }
+        defer { close(master) }
+        XCTAssertEqual(fcntl(master, F_SETFD, FD_CLOEXEC), 0)
         let shell = ShellProbe()
         defer { shell.stop() }
-        // The child inherits stdout and cannot finish until after we observe its parent's exit.
         let pid = shell.start("""
             trap '' HUP
-            (IFS= read -r -t 6 token <&\(gate[0]) && [ "$token" = go ] && printf H >&\(ack[1])) &
+            (IFS= read -r -t 6 token <&\(gate[0]) && [ "$token" = go ] &&
+             /usr/bin/printf queued-tail >&\(slave) && /usr/bin/printf H >&\(ack[1]) &&
+             IFS= read -r -t 6 token <&\(gate[0]) && [ "$token" = end ] && printf D >&\(ack[1])) &
             printf held
             """)
+        XCTAssertEqual(close(slave), 0)
         try shell.verifyExit(of: pid, output: "held", status: 0)
+
+        func receive(_ expected: UInt8) {
+            var poller = pollfd(fd: ack[0], events: Int16(POLLIN), revents: 0)
+            guard poll(&poller, 1, 2000) == 1 else { return XCTFail("The child did not acknowledge release") }
+            var token: UInt8 = 0
+            XCTAssertEqual(read(ack[0], &token, 1), 1)
+            XCTAssertEqual(token, expected)
+        }
         XCTAssertEqual(write(gate[1], "go\n", 3), 3)
-        var poller = pollfd(fd: ack[0], events: Int16(POLLIN), revents: 0)
-        guard poll(&poller, 1, 2000) == 1 else { return XCTFail("The child did not acknowledge release") }
-        var token: UInt8 = 0
-        XCTAssertEqual(read(ack[0], &token, 1), 1)
-        XCTAssertEqual(token, UInt8(ascii: "H"))
+        receive(UInt8(ascii: "H"))
+        // The writer is still holding the slave. Respect the byte limit, then
+        // deliver the rest without blocking on EOF or relying on FIONREAD.
+        XCTAssertEqual(LocalProcess.readPTYTail(from: master, limit: 6), Array("queued".utf8))
+        XCTAssertEqual(LocalProcess.readPTYTail(from: master, limit: shell.process.readSize), Array("-tail".utf8))
+        XCTAssertTrue(LocalProcess.readPTYTail(from: master, limit: shell.process.readSize).isEmpty)
+        XCTAssertEqual(write(gate[1], "end\n", 4), 4)
+        receive(UInt8(ascii: "D"))
     }
 
     func testLocalShellStopDiscardsRetiredOutputOnRestart() throws {
