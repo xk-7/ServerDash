@@ -6,6 +6,534 @@ import XCTest
 #if DEBUG
 @MainActor
 final class MonitoringRetryAppStateTests: XCTestCase {
+    func testFiveHostRetryCapturesActualAttemptsClickExclusionsAndQueuedRecovery() async throws {
+        let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 1_000))
+        let success = server(), authentication = server(), busy = server(), key = server(), recovered = server()
+        let hosts = [success, authentication, busy, key, recovered]
+        let probe = RetryAppProbe()
+        let app = await makeApp(probe, servers: hosts, clock: clock)
+        defer { probe.close(); _ = app.beginShutdownStateTransition() }
+        for host in hosts {
+            probe.results[host.id] = host === key
+                ? .failure(.hostKeyChanged(oldFingerprint: "private-old", newFingerprint: "private-new"))
+                : .failure(.timeout)
+            clock.advance(by: 1)
+            await app.refresh(host)
+        }
+
+        probe.hold.insert(busy.id)
+        clock.advance(by: 1)
+        let existing = Task { await app.refresh(busy) }
+        try await wait { probe.isWaiting(busy.id) }
+        let inputs = hosts.map { DashboardServerMetadataInput(server: $0) }
+        let selection = DashboardAttentionScope(inputs: inputs, indices: Array(inputs.indices)).resolve(
+            monitoring: "attention", attentionIDs: app.attentionClock.attentionIDs,
+            retryableIDs: app.attentionClock.retryableIDs, busyIDs: app.attentionClock.busyAttentionIDs
+        )
+        var state = DashboardRetryState()
+        let batch = try XCTUnwrap(state.begin(selection, suspended: false, now: clock.now()) { id in
+            guard let host = hosts.first(where: { $0.id == id }),
+                  let generation = app.monitoringGeneration(for: host) else { return nil }
+            return DashboardRetryTarget(
+                name: host.name, host: host.host, generation: generation,
+                attention: app.attentionClock.attention(for: id), isBusy: app.isRefreshing(host)
+            )
+        })
+        XCTAssertEqual(batch.serverIDs, [success.id, authentication.id, recovered.id])
+        probe.results[success.id] = .success(sample(20))
+        probe.results[authentication.id] = .failure(.authenticationFailed)
+        let task = Task { await app.retryMonitoring(batch: batch) }
+        defer { task.cancel() }
+        try await wait { app.isRefreshing(recovered) }
+        // The limiter still holds all three requests. A real, independently
+        // validated sample for the same target arrives before dispatch.
+        app.applyValidatedSnapshot(sample(21), to: recovered)
+        await app.reconcileMonitoringMembership()
+        clock.advance(by: 1)
+        await app.reconcileMonitoringMembership()
+        try await wait { app.status(for: success) == .online }
+        clock.advance(by: 1)
+        await app.reconcileMonitoringMembership()
+        let results = await task.value
+        state.finish(batch, outcomes: results)
+        let record = try XCTUnwrap(state.latest)
+        XCTAssertEqual(record.rows.map(\.id), hosts.map(\.id))
+        XCTAssertEqual(record.rows.map(\.outcome), [
+            .success, .failure(.authentication), .skipped(.busy),
+            .skipped(.protected(.hostKeyChanged)), .skipped(.recoveredElsewhere)
+        ])
+        XCTAssertEqual(record.rows.map(\.attempted), [true, true, false, false, false])
+        XCTAssertEqual(record.summary, .init(succeeded: 1, unsuccessful: 1, skipped: 3))
+        XCTAssertEqual(probe.ids, hosts.map(\.id) + [busy.id, success.id, authentication.id])
+        XCTAssertEqual(probe.interactive.suffix(2), [false, false])
+        XCTAssertTrue(app.isRefreshing(busy))
+        XCTAssertEqual(app.monitoringGeneration(for: recovered), batch.generations[recovered.id])
+        probe.finish(busy.id, with: .success(sample(22)))
+        await existing.value
+        XCTAssertEqual(state.latest, record)
+    }
+
+    func testEditorPersistenceAttributesOnlyAValidatedSampleForTheOriginalQueuedTarget() async throws {
+        enum Edit: CaseIterable { case matching, moved, rotated, alteredSettings, sshOnly, invalid }
+        for edit in Edit.allCases {
+            let container = try PersistenceController.makeInMemoryContainer()
+            let context = container.mainContext
+            let host = server()
+            context.insert(host)
+            try context.save()
+            let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 1_000))
+            let probe = RetryAppProbe()
+            let app = await makeApp(probe, servers: [host], clock: clock)
+            defer { probe.close(); _ = app.beginShutdownStateTransition() }
+            probe.results[host.id] = .failure(.timeout)
+            await app.refresh(host)
+            let batch = try detailedBatch([host], in: app)
+            let task = Task { await app.retryMonitoring(batch: batch) }
+            defer { task.cancel() }
+            try await wait { app.isRefreshing(host) }
+
+            host.notes = "Persisted by the editor"
+            if edit == .moved { host.host = "192.0.2.222" }
+            var advanced = SSHAdvancedSettingsDraft.legacyDefault
+            if edit == .alteredSettings { advanced.authenticationTimeout += 1 }
+            var config = host.connectionConfig
+            config.advancedSettings = advanced
+            config.connectTimeout = TimeInterval(advanced.connectTimeout)
+            config.sshKeyID = host.id
+            let snapshot: ServerSnapshot? = edit == .sshOnly ? nil : (edit == .invalid ? .empty : sample(4))
+            try ServerEditorPersistence.save(
+                host, advanced: advanced, config: config,
+                credentialsChanged: edit == .rotated, snapshot: snapshot, context: context, appState: app
+            )
+            await app.reconcileMonitoringMembership()
+            clock.advance(by: 1)
+            await app.reconcileMonitoringMembership()
+            let results = await task.value
+            XCTAssertEqual(probe.ids, [host.id])
+            XCTAssertFalse(app.isRefreshing(host))
+            let savedContext = ModelContext(container)
+            let persisted = try XCTUnwrap(savedContext.fetch(FetchDescriptor<ServerRecord>()).first)
+            XCTAssertEqual(persisted.notes, "Persisted by the editor")
+            if edit == .matching {
+                XCTAssertEqual(results, [host.id: .skipped(.recoveredElsewhere)])
+                XCTAssertEqual(app.monitoringGeneration(for: host), batch.generations[host.id])
+                XCTAssertEqual(persisted.lastSuccessfulMonitorAt, sample(4).capturedAt)
+                XCTAssertEqual(app.attentionClock.attention(for: host.id), .healthy)
+            } else {
+                XCTAssertEqual(results, [host.id: .skipped(.targetChanged)], "\(edit)")
+                XCTAssertNotEqual(app.monitoringGeneration(for: host), batch.generations[host.id])
+            }
+            if edit == .sshOnly || edit == .invalid {
+                XCTAssertNil(persisted.lastSuccessfulMonitorAt)
+                XCTAssertEqual(app.attentionClock.attention(for: host.id), .failed(.timeout))
+            }
+        }
+    }
+
+    func testRetryRejectsUnknownEditedAndRecreatedTargetsBetweenClickAndSubmission() async throws {
+        let changed = server(), rotated = server(), original = server(), other = server(), missing = server()
+        let hosts = [changed, rotated, original, other, missing]
+        let probe = RetryAppProbe()
+        let app = await makeApp(probe, servers: hosts)
+        defer { probe.close(); _ = app.beginShutdownStateTransition() }
+        for host in hosts { probe.results[host.id] = .failure(.timeout) }
+        await app.refreshAll(hosts)
+        let click = try detailedBatch(hosts, in: app)
+        let batch = DashboardRetryState.Batch(
+            serverIDs: click.serverIDs + [other.id], generations: click.generations.filter { $0.key != missing.id }
+        )
+        changed.host = "192.0.2.44"
+        XCTAssertNil(app.monitoringGeneration(for: changed))
+        app.cacheConfig(changed.connectionConfig)
+        CredentialRevisionLedger.shared.bump(CredentialRevisionLedger.keychainKey(rotated.id.uuidString))
+        app.removeRuntimeData(for: original.id)
+        let replacement = ServerRecord(
+            id: original.id, name: original.name, host: original.host, username: original.username
+        )
+        app.initializeRuntime(for: replacement, synchronizeMonitoring: false)
+        await app.reconcileMonitoringMembership()
+        XCTAssertNil(app.monitoringGeneration(for: original))
+        for host in [changed, rotated, replacement] {
+            XCTAssertNotEqual(app.monitoringGeneration(for: host), click.generations[host.id])
+        }
+        XCTAssertEqual(app.monitoringGeneration(for: other), click.generations[other.id])
+        probe.results[other.id] = .success(sample(4))
+        let outcomes = await app.retryMonitoring(batch: batch)
+        XCTAssertEqual(outcomes, [
+            changed.id: .skipped(.targetChanged), rotated.id: .skipped(.targetChanged),
+            original.id: .skipped(.targetChanged), missing.id: .skipped(.targetChanged), other.id: .success
+        ])
+        XCTAssertEqual(probe.ids, hosts.map(\.id) + [other.id])
+        XCTAssertNil(replacement.lastSuccessfulMonitorAt)
+    }
+
+    func testDispatchedRetryCannotClaimAnotherSampleOrRewriteAnEarlierResult() async throws {
+        let failed = server(), superseded = server(), invalid = server()
+        let hosts = [failed, superseded, invalid]
+        let probe = RetryAppProbe()
+        let app = await makeApp(probe, servers: hosts)
+        defer { probe.close(); _ = app.beginShutdownStateTransition() }
+        for host in hosts { probe.results[host.id] = .failure(.timeout) }
+        await app.refreshAll(hosts)
+        let batch = try detailedBatch(hosts, in: app)
+        probe.results[failed.id] = .failure(.authenticationFailed)
+        probe.results[invalid.id] = .success(.empty)
+        probe.hold.insert(superseded.id)
+        let task = Task { await app.retryMonitoring(batch: batch) }
+        defer { task.cancel() }
+        try await wait {
+            probe.isWaiting(superseded.id)
+                && app.attentionClock.attention(for: invalid.id) == .failed(.invalidResponse)
+        }
+        app.applyValidatedSnapshot(sample(8), to: failed)
+        app.applyValidatedSnapshot(sample(9), to: superseded)
+        await app.reconcileMonitoringMembership()
+        let outcomes = await task.value
+        XCTAssertEqual(outcomes, [
+            failed.id: .failure(.authentication), superseded.id: .skipped(.discarded),
+            invalid.id: .failure(.invalidResponse)
+        ])
+        XCTAssertEqual(app.attentionClock.attention(for: failed.id), .healthy)
+        XCTAssertEqual(app.attentionClock.attention(for: superseded.id), .healthy)
+        probe.finish(superseded.id, with: .success(sample(10)))
+        await app.reconcileMonitoringMembership()
+        XCTAssertEqual(superseded.lastSuccessfulMonitorAt, sample(9).capturedAt)
+    }
+
+    func testOverlappingBatchesNeverJoinAnotherOwnersAttemptOrAdoptItsFailure() async throws {
+        let busy = server(), free = server(), protected = server()
+        let probe = RetryAppProbe()
+        let hosts = [busy, free, protected]
+        let app = await makeApp(probe, servers: hosts)
+        defer { probe.close(); _ = app.beginShutdownStateTransition() }
+        for host in hosts { probe.results[host.id] = .failure(.timeout) }
+        await app.refreshAll(hosts)
+        let original = try detailedBatch([busy], in: app)
+        let next = try detailedBatch(hosts, in: app)
+        probe.hold.insert(busy.id)
+        let task = Task { await app.retryMonitoring(batch: original) }
+        defer { task.cancel() }
+        try await wait { probe.isWaiting(busy.id) }
+        // This credential error was unknown when the second click froze its
+        // members. Re-check it on submission without attempting that host.
+        probe.results[protected.id] = .failure(.credentialMissing)
+        await app.refresh(protected)
+        probe.results[free.id] = .success(sample(5))
+        let simultaneous = await app.retryMonitoring(batch: next)
+        XCTAssertEqual(simultaneous, [
+            busy.id: .skipped(.busy), free.id: .success, protected.id: .skipped(.protected(.authentication))
+        ])
+        XCTAssertTrue(app.isRefreshing(busy))
+        XCTAssertTrue(probe.isWaiting(busy.id))
+        probe.finish(busy.id, with: .failure(.connectionRefused))
+        let first = await task.value
+        XCTAssertEqual(first, [busy.id: .failure(.network)])
+        XCTAssertEqual(simultaneous[busy.id], .skipped(.busy))
+        XCTAssertEqual(probe.ids, hosts.map(\.id) + [busy.id, protected.id, free.id])
+    }
+
+    func testSharedIdentityAndJumpCredentialRotationRetireOnlyTheMatchingRows() async throws {
+        let identity = IdentityRecord(name: "test", username: "operator", authentication: .password)
+        let first = server(), second = server(), jump = server(), other = server()
+        let hosts = [first, second, jump, other]
+        first.identityID = identity.id
+        second.identityID = identity.id
+        ConnectionConfigResolver.synchronize(servers: hosts, identities: [identity], keys: [])
+        let route = ConnectionRoute(name: "Fixture route", hops: [
+            ConnectionHop(
+                name: "Fixture hop", endpoint: .init(host: "192.0.2.77", port: 22, username: "operator"),
+                credential: .password(accountID: identity.id)
+            )
+        ])
+        let persisted = try ConnectionRouteRecord(route: route, serverID: jump.id)
+        let resolved = Dictionary(uniqueKeysWithValues: hosts.map { host in
+            (host.id, ConnectionConfigResolver.resolve(
+                server: host, identities: [identity], keys: [], routes: [persisted]
+            ))
+        })
+        let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 1_000))
+        let probe = RetryAppProbe()
+        let app = await makeApp(probe, servers: hosts, clock: clock)
+        defer { probe.close(); _ = app.beginShutdownStateTransition() }
+        app.applyResolvedConfigs(resolved)
+        for host in hosts {
+            probe.results[host.id] = .failure(.timeout)
+            await app.refresh(host)
+            clock.advance(by: 1)
+        }
+        let batch = try detailedBatch(hosts, in: app)
+        probe.hold.insert(first.id)
+        probe.results[other.id] = .success(sample(7))
+        let task = Task { await app.retryMonitoring(batch: batch) }
+        defer { task.cancel() }
+        try await wait { probe.isWaiting(first.id) && app.isRefreshing(other) }
+        // Replacing the password retains both the model references and every
+        // resolved field. A subsequent sample cannot revive the old receipt.
+        app.applyResolvedConfigs(resolved, changedIdentityIDs: [identity.id])
+        app.applyValidatedSnapshot(sample(6), to: second)
+        await app.reconcileMonitoringMembership()
+        XCTAssertFalse(app.isRefreshing(first))
+        XCTAssertFalse(app.isRefreshing(second))
+        XCTAssertFalse(app.isRefreshing(jump))
+        XCTAssertTrue(app.isRefreshing(other))
+        for host in [first, second, jump] {
+            XCTAssertNotEqual(app.monitoringGeneration(for: host), batch.generations[host.id])
+        }
+        XCTAssertEqual(app.monitoringGeneration(for: other), batch.generations[other.id])
+        clock.advance(by: 1)
+        await app.reconcileMonitoringMembership()
+        let results = await task.value
+        XCTAssertEqual(results, [
+            first.id: .skipped(.discarded), second.id: .skipped(.targetChanged),
+            jump.id: .skipped(.targetChanged), other.id: .success
+        ])
+        probe.finish(first.id, with: .failure(.authenticationFailed))
+        await app.reconcileMonitoringMembership()
+        XCTAssertEqual(app.attentionClock.attention(for: first.id), .failed(.timeout))
+        XCTAssertEqual(probe.ids, hosts.map(\.id) + [first.id, other.id])
+    }
+
+    func testKeyMaterialChangedAfterReservationIsCheckedBeforeDispatchAndAtCommit() async throws {
+        let key = SSHKeyRecord(
+            name: "test", filePath: "", algorithm: "ssh-ed25519",
+            fingerprint: "test only", storageMode: .imported, hasPassphrase: true
+        )
+        let identity = IdentityRecord(
+            name: "test", username: "operator", authentication: .privateKey, sshKeyID: key.id
+        )
+        let active = server(), queued = server()
+        let hosts = [active, queued]
+        for host in hosts { host.identityID = identity.id }
+        ConnectionConfigResolver.synchronize(servers: hosts, identities: [identity], keys: [key])
+        let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 1_000))
+        let probe = RetryAppProbe()
+        let app = await makeApp(probe, servers: hosts, clock: clock)
+        defer { probe.close(); _ = app.beginShutdownStateTransition() }
+        app.applyResolvedConfigs(Dictionary(uniqueKeysWithValues: hosts.map { host in
+            (host.id, ConnectionConfigResolver.resolve(server: host, identities: [identity], keys: [key]))
+        }))
+        for host in hosts {
+            probe.results[host.id] = .failure(.timeout)
+            await app.refresh(host)
+            clock.advance(by: 1)
+        }
+        let batch = try detailedBatch(hosts, in: app)
+        probe.hold.insert(active.id)
+        let task = Task { await app.retryMonitoring(batch: batch) }
+        defer { task.cancel() }
+        try await wait { probe.isWaiting(active.id) && app.isRefreshing(queued) }
+        // Model notifications can lag the actual write. The process-local
+        // ledger is sufficient to reject the old work without reading a key.
+        let account = KeychainService.importedKeyAccount(for: key.id)
+        CredentialRevisionLedger.shared.bump(CredentialRevisionLedger.keychainKey(account))
+        probe.finish(active.id, with: .success(sample(8)))
+        clock.advance(by: 1)
+        await app.reconcileMonitoringMembership()
+        let results = await task.value
+        XCTAssertEqual(results, [active.id: .skipped(.discarded), queued.id: .skipped(.targetChanged)])
+        XCTAssertEqual(probe.ids, [active.id, queued.id, active.id])
+        XCTAssertNil(active.lastSuccessfulMonitorAt)
+        XCTAssertEqual(app.attentionClock.attention(for: active.id), .failed(.timeout))
+        XCTAssertFalse(app.isRefreshing(queued))
+    }
+
+    func testSleepAndOfflineDistinguishRunningDiscardedAndQueuedUnattemptedRequests() async throws {
+        for sleep in [true, false] {
+            let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 1_000))
+            let running = server(), queued = server()
+            let probe = RetryAppProbe()
+            let app = await makeApp(probe, servers: [running, queued], clock: clock)
+            defer { probe.close(); _ = app.beginShutdownStateTransition() }
+            for host in [running, queued] {
+                probe.results[host.id] = .failure(.timeout)
+                await app.refresh(host)
+                clock.advance(by: 1)
+            }
+            probe.hold.insert(running.id)
+            let batch = try detailedBatch([running, queued], in: app)
+            let task = Task { await app.retryMonitoring(batch: batch) }
+            defer { task.cancel() }
+            try await wait { probe.isWaiting(running.id) && app.isRefreshing(queued) }
+            if sleep { app.setMonitoringSleeping(true) } else { app.setMonitoringNetworkAvailable(false) }
+            let outcomes = await task.value
+            XCTAssertEqual(outcomes, [running.id: .skipped(.discarded), queued.id: .skipped(.suspended)])
+            XCTAssertFalse(app.isRefreshing(running))
+            XCTAssertFalse(app.isRefreshing(queued))
+            let blocked = await app.retryMonitoring(batch: batch)
+            XCTAssertEqual(blocked, [running.id: .skipped(.suspended), queued.id: .skipped(.suspended)])
+            if sleep { app.setMonitoringSleeping(false) } else { app.setMonitoringNetworkAvailable(true) }
+            await app.reconcileMonitoringMembership()
+            clock.advance(by: 1)
+            let next = try detailedBatch([running], in: app)
+            let second = Task { await app.retryMonitoring(batch: next) }
+            defer { second.cancel() }
+            try await wait { app.isRefreshing(running) }
+            probe.finish(running.id, with: .success(sample(6)))
+            try await wait { probe.ids.count == 4 && probe.isWaiting(running.id) }
+            XCTAssertTrue(app.isRefreshing(running))
+            XCTAssertNil(running.lastSuccessfulMonitorAt)
+            probe.finish(running.id, with: .success(sample(7)))
+            let accepted = await second.value
+            XCTAssertEqual(accepted, [running.id: .success])
+            XCTAssertEqual(running.lastSuccessfulMonitorAt, sample(7).capturedAt)
+            XCTAssertEqual(probe.ids, [running.id, queued.id, running.id, running.id])
+        }
+    }
+
+    func testCancelledBatchReleasesQueuedReservationAndRejectsLateRunningSample() async throws {
+        let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 1_000))
+        let running = server(), queued = server()
+        let probe = RetryAppProbe()
+        let app = await makeApp(probe, servers: [running, queued], clock: clock)
+        defer { probe.close(); _ = app.beginShutdownStateTransition() }
+        for host in [running, queued] {
+            probe.results[host.id] = .failure(.timeout)
+            await app.refresh(host)
+            clock.advance(by: 1)
+        }
+        probe.hold.insert(running.id)
+        let batch = try detailedBatch([running, queued], in: app)
+        let task = Task { await app.retryMonitoring(batch: batch) }
+        defer { task.cancel() }
+        try await wait { probe.isWaiting(running.id) && app.isRefreshing(queued) }
+        task.cancel()
+        let outcomes = await task.value
+        XCTAssertEqual(outcomes, [running.id: .skipped(.discarded), queued.id: .skipped(.ineligible)])
+        XCTAssertFalse(app.isRefreshing(queued))
+        probe.finish(running.id, with: .success(sample(8)))
+        try await wait { !app.isRefreshing(running) }
+        XCTAssertNil(running.lastSuccessfulMonitorAt)
+        XCTAssertEqual(app.attentionClock.attention(for: running.id), .failed(.timeout))
+        clock.advance(by: 1)
+        let next = try detailedBatch([queued], in: app)
+        probe.results[queued.id] = .success(sample(9))
+        let accepted = await app.retryMonitoring(batch: next)
+        XCTAssertEqual(accepted, [queued.id: .success])
+        XCTAssertEqual(probe.ids, [running.id, queued.id, running.id, queued.id])
+    }
+
+    func testReconciliationReportsPausedAndDeletedRowsBeforeAnotherCheckCanClaimRecovery() async throws {
+        let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 1_000))
+        let paused = server(), removed = server(), changed = server()
+        let hosts = [paused, removed, changed]
+        let probe = RetryAppProbe()
+        let app = await makeApp(probe, servers: hosts, clock: clock)
+        defer { probe.close(); _ = app.beginShutdownStateTransition() }
+        for host in hosts {
+            probe.results[host.id] = .failure(.timeout)
+            clock.advance(by: 1)
+            await app.refresh(host)
+        }
+        let batch = try detailedBatch(hosts, in: app)
+        let task = Task { await app.retryMonitoring(batch: batch) }
+        defer { task.cancel() }
+        try await wait { hosts.allSatisfy { app.isRefreshing($0) } }
+        paused.enableDashboardMonitor = false
+        app.removeRuntimeData(for: removed.id)
+        changed.host = "192.0.2.123"
+        app.applyValidatedSnapshot(sample(7), to: changed)
+        await app.reconcileMonitoringMembership()
+        let outcomes = await task.value
+        XCTAssertEqual(outcomes, [
+            paused.id: .skipped(.ineligible), removed.id: .skipped(.targetChanged),
+            changed.id: .skipped(.targetChanged)
+        ])
+        XCTAssertEqual(probe.ids, hosts.map(\.id))
+        XCTAssertNil(app.monitoringGeneration(for: removed))
+        XCTAssertNil(app.monitoringGeneration(for: changed))
+        XCTAssertEqual(app.attentionClock.attention(for: paused.id), .paused)
+    }
+
+    func testUnannouncedPersistedRouteAndSettingsChangesBlockActionsAndDispatch() async throws {
+        enum Change: CaseIterable { case route, damagedRoute, deletedSettings, damagedSettings }
+        for change in Change.allCases {
+            let container = try PersistenceController.makeInMemoryContainer()
+            let context = container.mainContext
+            let host = server()
+            let settings = SSHAdvancedSettingsRecord(serverID: host.id)
+            let route = try ConnectionRouteRecord(route: .init(name: "Original"), serverID: host.id)
+            context.insert(host)
+            context.insert(settings)
+            context.insert(route)
+            try context.save()
+            let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 1_000))
+            let probe = RetryAppProbe()
+            let app = await makeApp(probe, servers: [host], clock: clock)
+            defer { probe.close(); _ = app.beginShutdownStateTransition() }
+            probe.results[host.id] = .failure(.timeout)
+            await app.refresh(host)
+            let batch = try detailedBatch([host], in: app)
+            XCTAssertEqual(app.confirmedMonitoringGeneration(for: host), batch.generations[host.id])
+            let task = Task { await app.retryMonitoring(batch: batch) }
+            defer { task.cancel() }
+            try await wait { app.isRefreshing(host) }
+
+            switch change {
+            case .route:
+                route.routeJSON = String(decoding: try JSONEncoder().encode(ConnectionRoute(name: "New")), as: UTF8.self)
+            case .damagedRoute: route.routeJSON = "{"
+            case .deletedSettings: context.delete(settings)
+            case .damagedSettings: settings.settingsData = Data([0])
+            }
+            try context.save()
+            if change != .route {
+                // An action checks these records even if the configuration
+                // observer has not yet invalidated the scheduler's snapshot.
+                XCTAssertNil(app.confirmedMonitoringGeneration(for: host))
+                XCTAssertNotEqual(app.monitoringGeneration(for: host), batch.generations[host.id])
+                XCTAssertTrue(app.isRefreshing(host), "Inspecting a result must not cancel a reservation.")
+                XCTAssertFalse(context.hasChanges)
+            }
+            clock.advance(by: 1)
+            await app.reconcileMonitoringMembership()
+            let outcomes = await task.value
+            XCTAssertEqual(outcomes, [host.id: .skipped(.targetChanged)], "\(change)")
+            XCTAssertEqual(probe.ids, [host.id])
+            XCTAssertFalse(app.isRefreshing(host))
+            XCTAssertNil(app.confirmedMonitoringGeneration(for: host))
+        }
+    }
+
+    func testDeletionAfterDispatchDiscardsTheAttemptAndNeverAuthorizesAnIdenticalReplacement() async throws {
+        let host = server()
+        let probe = RetryAppProbe()
+        let app = await makeApp(probe, servers: [host])
+        defer { probe.close(); _ = app.beginShutdownStateTransition() }
+        probe.results[host.id] = .failure(.timeout)
+        await app.refresh(host)
+        let batch = try detailedBatch([host], in: app)
+        probe.hold.insert(host.id)
+        let task = Task { await app.retryMonitoring(batch: batch) }
+        defer { task.cancel() }
+        try await wait { probe.isWaiting(host.id) }
+        app.removeRuntimeData(for: host.id)
+        let replacement = ServerRecord(id: host.id, name: host.name, host: host.host, username: host.username)
+        app.initializeRuntime(for: replacement, synchronizeMonitoring: false)
+        await app.reconcileMonitoringMembership()
+        let results = await task.value
+        XCTAssertEqual(results, [host.id: .skipped(.discarded)])
+        XCTAssertNil(app.monitoringGeneration(for: host))
+        XCTAssertNotEqual(app.monitoringGeneration(for: replacement), batch.generations[host.id])
+        let stale = await app.retryMonitoring(batch: batch)
+        XCTAssertEqual(stale, [host.id: .skipped(.targetChanged)])
+        let next = Task { await app.refresh(replacement) }
+        defer { next.cancel() }
+        try await wait { app.isRefreshing(replacement) }
+        probe.finish(host.id, with: .success(sample(10)))
+        try await wait { probe.ids.count == 3 && probe.isWaiting(host.id) }
+        XCTAssertNil(replacement.lastSuccessfulMonitorAt)
+        XCTAssertTrue(app.isRefreshing(replacement))
+        probe.finish(host.id, with: .success(sample(11)))
+        await next.value
+        XCTAssertEqual(replacement.lastSuccessfulMonitorAt, sample(11).capturedAt)
+    }
+
+    private func detailedBatch(_ hosts: [ServerRecord], in app: AppState) throws -> DashboardRetryState.Batch {
+        var generations: [UUID: UInt64] = [:]
+        for host in hosts { generations[host.id] = try XCTUnwrap(app.monitoringGeneration(for: host)) }
+        return DashboardRetryState.Batch(serverIDs: hosts.map(\.id), generations: generations)
+    }
+
     func testRetryFreezesScopeDeduplicatesAndRetainsLastGoodSampleUntilSuccess() async throws {
         let first = server(), outside = server(), paused = server(enabled: false), healthy = server()
         let probe = RetryAppProbe()

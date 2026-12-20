@@ -463,54 +463,6 @@ struct DashboardAttentionSelection: Equatable {
     fileprivate(set) var busyRetryCount = 0
 }
 
-/// Keep pending IDs across filter changes. An older batch may still release
-/// its own IDs, but it must not replace the most recent request's summary.
-struct DashboardRetryState {
-    struct Batch {
-        let id = UUID()
-        let serverIDs: [UUID]
-        let attentionCount: Int
-    }
-
-    struct Summary: Equatable {
-        let succeeded: Int
-        let unsuccessful: Int
-        let skipped: Int
-    }
-
-    private var pending = Set<UUID>()
-    private var latestBatch: UUID?
-    private(set) var summary: Summary?
-
-    func availableIDs(in selection: DashboardAttentionSelection) -> [UUID] {
-        pending.isEmpty ? selection.retryIDs : selection.retryIDs.filter { !pending.contains($0) }
-    }
-
-    mutating func begin(_ selection: DashboardAttentionSelection, suspended: Bool) -> Batch? {
-        guard !suspended else { return nil }
-        let ids = availableIDs(in: selection)
-        guard !ids.isEmpty else { return nil }
-        let batch = Batch(serverIDs: ids, attentionCount: selection.attentionIDs.count)
-        pending.formUnion(ids)
-        latestBatch = batch.id
-        summary = nil
-        return batch
-    }
-
-    mutating func finish(_ batch: Batch, results: [UUID: Bool]) {
-        pending.subtract(batch.serverIDs)
-        guard latestBatch == batch.id else { return }
-        let reported = batch.serverIDs.compactMap { results[$0] }
-        let succeeded = reported.filter { $0 }.count
-        summary = Summary(
-            succeeded: succeeded, unsuccessful: reported.count - succeeded,
-            skipped: batch.attentionCount - reported.count
-        )
-    }
-
-    mutating func dismissSummary() { summary = nil }
-}
-
 struct DashboardFilterOption: Identifiable, Equatable {
     let id: String
     let name: String
