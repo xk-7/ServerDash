@@ -423,6 +423,134 @@ final class TrustedHostStoreTests: XCTestCase {
         XCTAssertTrue(try context.fetch(FetchDescriptor<TrustedHostKey>()).isEmpty)
     }
 
+    @MainActor
+    func testCatalogListsAndRevokesAdditionalScannedKeysAfterReopening() async throws {
+        let context = try makeCatalogContext()
+        let probe = try TrustedHostStore.parseScanOutput(
+            output: "a ssh-rsa b2xk\na ssh-ed25519 bmV3\n",
+            error: "", host: "a", port: 22, preferredAlgorithm: nil
+        )
+        try store.trust(probe)
+        TrustedHostCatalog.upsert(probe: probe, in: context)
+        let records = try context.fetch(FetchDescriptor<TrustedHostKey>(sortBy: [SortDescriptor(\.host)]))
+        XCTAssertEqual(records.map(\.fingerprint), [probe.fingerprint])
+        let initial = try catalogListing(in: context)
+        XCTAssertTrue(initial.isComplete)
+        XCTAssertEqual(initial.keys.map(\.row.algorithm), ["ED25519", "RSA"])
+        XCTAssertEqual(initial.keys.compactMap(\.record), records)
+        try TrustedHostCatalog.Deletion(try XCTUnwrap(initial.keys.first), store: store).confirm(in: context)
+        XCTAssertTrue(try context.fetch(FetchDescriptor<TrustedHostKey>()).isEmpty)
+        XCTAssertEqual(try catalogListing(in: context).keys.map(\.row.algorithm), ["RSA"])
+        let decision = try await store.inspect(makeConfig(host: "a", port: 22), forceScan: false) { _, _, _ in
+            XCTFail("An additional saved key should still be trusted without scanning")
+            return probe
+        }
+        guard case let .trusted(remaining) = decision else { return XCTFail("Expected the RSA key") }
+        XCTAssertEqual(remaining.algorithm, "RSA")
+        let reopened = ModelContext(context.container)
+        let listed = try catalogListing(in: reopened)
+        XCTAssertEqual(listed.keys.map(\.row.fingerprint), [remaining.fingerprint])
+        let key = try XCTUnwrap(listed.keys.first)
+        XCTAssertNil(key.record)
+        try TrustedHostCatalog.Deletion(key, store: store).confirm(in: reopened)
+        XCTAssertTrue(try catalogListing(in: ModelContext(context.container)).isEmpty)
+        let afterRemoval = try await store.inspect(makeConfig(host: "a", port: 22), forceScan: false) { _, _, _ in
+            remaining
+        }
+        guard case .unknown = afterRemoval else { return XCTFail("No key should still be trusted") }
+    }
+
+    func testCatalogFileOnlyRevocationConfirmsOneFingerprintAndPreservesAliasesAndPorts() throws {
+        let context = try makeCatalogContext()
+        let host = "private.example.test"
+        let prefix = "# preserved\r\n[\(host)]:2222\tssh-rsa\tb2xk\r\n"
+        let suffix = "\tssh-rsa\tb2xk note\r\n\(host) ssh-ed25519 bmV3\n"
+        try Data((prefix + "alias,\(host),[\(host)]:22" + suffix).utf8).write(to: temporaryURL)
+        let primary = try TrustedHostStore.parseScanOutput(
+            output: "\(host) ssh-ed25519 bmV3", error: "", host: host, port: 22, preferredAlgorithm: nil
+        )
+        TrustedHostCatalog.upsert(probe: primary, in: context)
+        let listing = try catalogListing(in: context)
+        let selected = try XCTUnwrap(listing.keys.first { $0.row.lookupHost == host && $0.row.algorithm == "RSA" })
+        XCTAssertNil(selected.record)
+        let deletion = TrustedHostCatalog.Deletion(selected, store: store)
+        let visible = deletion.message(hideIPInformation: false)
+        XCTAssertTrue(visible.contains("\(host):22"))
+        let masked = deletion.message(hideIPInformation: true)
+        XCTAssertFalse(masked.contains(host))
+        XCTAssertTrue(masked.contains("[IP]:22"))
+        for message in [visible, masked] {
+            XCTAssertTrue(message.contains("RSA"))
+            XCTAssertTrue(message.contains(selected.row.fingerprint))
+            XCTAssertFalse(message.contains("alias"))
+        }
+        try deletion.confirm(in: context)
+        XCTAssertEqual(try Data(contentsOf: temporaryURL), Data((prefix + "alias" + suffix).utf8))
+        let reopened = try catalogListing(in: ModelContext(context.container))
+        XCTAssertEqual(reopened.keys.compactMap { $0.record?.fingerprint }, [primary.fingerprint])
+        XCTAssertEqual(reopened.keys.map(\.row.lookupHost), ["alias", host, "[\(host)]:2222"])
+        XCTAssertEqual(reopened.keys.map(\.row.algorithm), ["RSA", "ED25519", "RSA"])
+    }
+
+    func testCatalogRejectsStaleSelectionsAndListsOnlyCurrentScannedKeysAfterReplacement() throws {
+        let context = try makeCatalogContext()
+        let first = try TrustedHostStore.parseScanOutput(
+            output: "a ssh-ed25519 bmV3\na ssh-rsa b2xk", error: "", host: "a", port: 22, preferredAlgorithm: nil
+        )
+        try store.trust(first)
+        TrustedHostCatalog.upsert(probe: first, in: context)
+        let pending = try catalogListing(in: context).keys.map { TrustedHostCatalog.Deletion($0, store: store) }
+        XCTAssertEqual(pending.count, 2)
+        let next = try TrustedHostStore.parseScanOutput(
+            output: "a ssh-ed25519 YQ==\na ssh-rsa Yg==", error: "", host: "a", port: 22, preferredAlgorithm: nil
+        )
+        try store.trust(next, replacing: true, expectedFingerprint: first.fingerprint)
+        TrustedHostCatalog.upsert(probe: next, in: context)
+        let changed = try Data(contentsOf: temporaryURL)
+        for deletion in pending {
+            XCTAssertThrowsError(try deletion.confirm(in: context))
+            XCTAssertEqual(try Data(contentsOf: temporaryURL), changed)
+        }
+        let current = try catalogListing(in: ModelContext(context.container))
+        XCTAssertTrue(current.isComplete)
+        XCTAssertEqual(current.keys.map(\.row.fingerprint), [
+            next.fingerprint, try XCTUnwrap(TrustedHostStore.fingerprint(for: "a ssh-rsa Yg=="))
+        ])
+        XCTAssertEqual(current.keys.compactMap { $0.record?.fingerprint }, [next.fingerprint])
+    }
+
+    func testCatalogDoesNotReportEmptyForUnreadableMalformedOrUnmatchedKeys() throws {
+        let context = try makeCatalogContext()
+        XCTAssertTrue(try catalogListing(in: context).isEmpty)
+        for bytes in [Data([0xff]), Data("a ssh-rsa !broken!".utf8)] {
+            try bytes.write(to: temporaryURL)
+            let listing = try catalogListing(in: context)
+            XCTAssertFalse(listing.isComplete)
+            XCTAssertFalse(listing.isEmpty)
+            XCTAssertTrue(listing.keys.isEmpty)
+            XCTAssertEqual(try Data(contentsOf: temporaryURL), bytes)
+        }
+        try Data("# preserved\n \na ssh-rsa !broken!\nb ssh-ed25519 bmV3\n".utf8).write(to: temporaryURL)
+        let mixed = try catalogListing(in: context)
+        XCTAssertFalse(mixed.isComplete)
+        XCTAssertEqual(mixed.keys.map(\.row.host), ["b"])
+        try Data("# preserved\n \n".utf8).write(to: temporaryURL)
+        XCTAssertTrue(try catalogListing(in: context).isEmpty)
+        let probe = try TrustedHostStore.parseScanOutput(
+            output: "a ssh-rsa b2xk", error: "", host: "a", port: 22, preferredAlgorithm: nil
+        )
+        TrustedHostCatalog.upsert(probe: probe, in: context)
+        let unmatched = try catalogListing(in: context)
+        XCTAssertFalse(unmatched.isEmpty)
+        XCTAssertEqual(unmatched.unverified.map(\.fingerprint), [probe.fingerprint])
+        XCTAssertTrue(unmatched.keys.isEmpty)
+    }
+
+    private func catalogListing(in context: ModelContext) throws -> TrustedHostCatalog.Listing {
+        let records = try context.fetch(FetchDescriptor<TrustedHostKey>(sortBy: [SortDescriptor(\.host)]))
+        return TrustedHostCatalog.Listing(records: records, snapshot: store.snapshot())
+    }
+
     private func makeCatalogContext() throws -> ModelContext {
         let configuration = ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)
         return ModelContext(try ModelContainer(for: TrustedHostKey.self, configurations: configuration))

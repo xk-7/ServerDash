@@ -151,11 +151,32 @@ final class TrustedHostFileStore: @unchecked Sendable {
     }
 
     func rows() -> [TrustedHostRow] {
+        snapshot().rows
+    }
+
+    struct Snapshot {
+        var rows: [TrustedHostRow] = []
+        var isComplete = true
+    }
+
+    /// A missing file is empty. A read error or an unresolvable line must not
+    /// tell the user that all trusted keys have been removed.
+    func snapshot() -> Snapshot {
         locked {
-            guard let contents = try? TrustedHostStore.readContents(at: knownHostsURL) else { return [] }
-            return contents.split(whereSeparator: \.isNewline).enumerated().flatMap { index, line in
-                TrustedHostRow.rows(in: String(line), position: index)
+            let contents: String
+            do {
+                contents = try TrustedHostStore.readContents(at: knownHostsURL) ?? ""
+            } catch {
+                return Snapshot(isComplete: false)
             }
+            var result = Snapshot()
+            for (index, line) in contents.split(whereSeparator: \.isNewline).enumerated() {
+                guard let first = line.first(where: { !$0.isWhitespace }), first != "#" else { continue }
+                let rows = TrustedHostRow.rows(in: String(line), position: index)
+                if rows.isEmpty { result.isComplete = false }
+                result.rows.append(contentsOf: rows)
+            }
+            return result
         }
     }
 
@@ -223,18 +244,22 @@ final class TrustedHostFileStore: @unchecked Sendable {
         }.value
     }
 
+    static let didChange = Notification.Name("TrustedHostFileStore.didChange")
+
     func trust(_ probe: SSHHostKeyProbe, replacing: Bool = false, expectedFingerprint: String? = nil) throws {
         try locked {
             try TrustedHostStore.trust(
                 probe, replacing: replacing, expectedFingerprint: expectedFingerprint, at: knownHostsURL
             )
         }
+        NotificationCenter.default.post(name: Self.didChange, object: self)
     }
 
     func remove(_ row: TrustedHostRow) throws {
         try locked {
             try TrustedHostStore.remove(row, at: knownHostsURL)
         }
+        NotificationCenter.default.post(name: Self.didChange, object: self)
     }
 
     private func locked<T>(_ operation: () throws -> T) rethrows -> T {
