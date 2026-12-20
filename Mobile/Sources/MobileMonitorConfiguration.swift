@@ -130,7 +130,7 @@ struct MobileMonitorSource {
 
 private enum MobileEditorError: LocalizedError {
     case invalidEndpoint, missingUsername, missingIdentity, missingIdentityName, missingKey
-    case removed, changed, passwordRestoreFailed, passwordCommitUnconfirmed
+    case removed, changed, passwordPreparationFailed, passwordRestoreFailed, passwordCommitUnconfirmed
 
     var errorDescription: String? {
         switch self {
@@ -140,7 +140,8 @@ private enum MobileEditorError: LocalizedError {
         case .missingIdentityName: "请输入名称和用户名。"
         case .missingKey: "请选择已导入的私钥。"
         case .removed: "此配置已删除，请关闭编辑器后重试。"
-        case .passwordRestoreFailed: "无法恢复本机密码。请检查钥匙串，在编辑器中重新填写密码并保存，再单台刷新。"
+        case .passwordPreparationFailed: "未能更新本机密码，请检查钥匙串后重试。"
+        case .passwordRestoreFailed: "无法恢复本机密码。请检查钥匙串，重新打开编辑器填写密码并保存，再单台刷新。"
         case .changed: "连接配置正在保存或已更改，请重新打开编辑器后确认。"
         case .passwordCommitUnconfirmed: "连接配置已保存，但无法确认本机密码。请重新打开编辑器设置密码后单台刷新。"
         }
@@ -271,9 +272,10 @@ struct MobileEditorStorage {
         // A failed edit must not roll back an unrelated host's pending sample.
         if context.hasChanges { try context.save() }
         let previous = try password.flatMap { _ in try readPassword(credentialID) }
-        guard !isNew || previous == nil else { throw MobileEditorError.passwordRestoreFailed }
-        if !affected.isEmpty {
-            runtime.invalidateMonitorConfiguration(serverIDs: Set(affected.map(\.id)))
+        guard !isNew || previous == nil else { throw MobileEditorError.passwordPreparationFailed }
+        let affectedIDs = Set(affected.map(\.id))
+        if !affectedIDs.isEmpty {
+            runtime.invalidateMonitorConfiguration(serverIDs: affectedIDs)
         }
         // Saving pending edits or notifying observers can run synchronous callbacks.
         try revisions.validate()
@@ -287,7 +289,7 @@ struct MobileEditorStorage {
             if let staged {
                 try writePassword(staged, credentialID)
                 guard let actual = try readPassword(credentialID), actual.utf8.elementsEqual(staged.utf8) else {
-                    throw MobileEditorError.passwordRestoreFailed
+                    throw MobileEditorError.passwordPreparationFailed
                 }
             }
             apply(changes)
@@ -302,18 +304,13 @@ struct MobileEditorStorage {
         } catch {
             changes.restore()
             context.rollback()
-            if let staged {
-                if let original, (try? original.matchesSavedRecord(id: credentialID, in: context)) != true {
-                    throw MobileEditorError.passwordRestoreFailed
-                }
-                try restore(previous, replacing: staged, for: credentialID)
-            }
+            if let staged { try restoreOriginal(replacing: staged) }
             throw error
         }
 
         guard !isNew, let password else { return }
         guard (try? readPassword(credentialID)) == "" else {
-            throw MobileEditorError.passwordCommitUnconfirmed
+            throw requireConfirmation(.passwordCommitUnconfirmed)
         }
         do {
             try writePassword(password, credentialID)
@@ -322,7 +319,7 @@ struct MobileEditorStorage {
             // now send the new password to the old endpoint. Only compensate
             // when the account is positively known to still be disabled.
             guard (try? readPassword(credentialID)) == "" else {
-                throw MobileEditorError.passwordCommitUnconfirmed
+                throw requireConfirmation(.passwordCommitUnconfirmed)
             }
             changes.restore()
             do {
@@ -330,26 +327,36 @@ struct MobileEditorStorage {
             } catch {
                 changes.reapply()
                 context.rollback()
-                throw MobileEditorError.passwordCommitUnconfirmed
+                throw requireConfirmation(.passwordCommitUnconfirmed)
             }
-            try restore(previous, replacing: "", for: credentialID)
+            try restoreOriginal(replacing: "")
             throw error
         }
-    }
 
-    private func restore(_ previous: String?, replacing staged: String, for id: UUID) throws {
-        do {
-            let current = try readPassword(id)
-            if current == nil && previous == nil { return }
-            if let current, let previous, current.utf8.elementsEqual(previous.utf8) { return }
-            // Never overwrite a subsequent change made by another writer.
-            guard let current, current.utf8.elementsEqual(staged.utf8) else {
-                throw MobileEditorError.passwordRestoreFailed
+        func requireConfirmation(_ error: MobileEditorError) -> MobileEditorError {
+            // A repair can happen before monitoring ever sees the disabled
+            // account. Hold every consumer now, until its own single refresh.
+            runtime.invalidateMonitorConfiguration(serverIDs: affectedIDs, requireManualRecovery: true)
+            return error
+        }
+
+        func restoreOriginal(replacing staged: String) throws {
+            do {
+                if let original, try !original.matchesSavedRecord(id: credentialID, in: context) {
+                    throw MobileEditorError.passwordRestoreFailed
+                }
+                let current = try readPassword(credentialID)
+                if current == nil && previous == nil { return }
+                if let current, let previous, current.utf8.elementsEqual(previous.utf8) { return }
+                // Never overwrite a subsequent change made by another writer.
+                guard let current, current.utf8.elementsEqual(staged.utf8) else {
+                    throw MobileEditorError.passwordRestoreFailed
+                }
+                if let previous { try writePassword(previous, credentialID) }
+                else { try removePassword(credentialID) }
+            } catch {
+                throw requireConfirmation(.passwordRestoreFailed)
             }
-            if let previous { try writePassword(previous, id) }
-            else { try removePassword(id) }
-        } catch {
-            throw MobileEditorError.passwordRestoreFailed
         }
     }
 }

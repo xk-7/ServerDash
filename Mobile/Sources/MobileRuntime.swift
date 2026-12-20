@@ -300,7 +300,7 @@ final class MobileRuntime: ObservableObject {
         }
     }
 
-    func invalidateMonitorConfiguration(serverIDs: Set<UUID>) {
+    func invalidateMonitorConfiguration(serverIDs: Set<UUID>, requireManualRecovery: Bool = false) {
         cancelMonitors(serverIDs: serverIDs)
         for id in serverIDs {
             configurations[id] = nil
@@ -309,7 +309,9 @@ final class MobileRuntime: ObservableObject {
             errors[id] = nil
             failureCounts[id] = nil
             retryAfter[id] = nil
-            if manualFailures[id] != nil { manualFailures[id] = .configurationChanged }
+            // A credential transaction can require confirmation before any
+            // connection was attempted. Leave attempt status and errors empty.
+            if requireManualRecovery || manualFailures[id] != nil { manualFailures[id] = .configurationChanged }
         }
     }
 
