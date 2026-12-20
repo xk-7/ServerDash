@@ -4,6 +4,32 @@ import XCTest
 
 @MainActor
 final class MobileMonitoringTests: XCTestCase {
+    func testSpacedProcessNamesOnPrimaryAndFallbackKeepMobileMetricsAndCommandOrder() async throws {
+        let engine = ControlledMonitorEngine()
+        let runtime = MobileRuntime(engine: engine, trustBroker: isolatedBroker())
+        let host = makeServers(1)[0]
+        // The Mac formatter tests also assert these exact wire rows from the shared commands.
+        let primary = "mem_total_kb=1024\ncpu=12\nproc=125|app|worker 99a|12.5|4.5|8|/bin/demo\n"
+        let fallback = "serverdash_protocol=1\nmem_total_kb=1024\ncpu=12\nproc=130|服务 / 99a|261.5|4.5\n"
+        for index in 0..<3 {
+            let needsFallback = index == 1
+            XCTAssertNotNil(refresh(host, runtime))
+            let attempt = try await session(index, from: engine)
+            await attempt.reply(.success(needsFallback ? "mem_total_kb=bad\n" : primary), fallback: fallback)
+            await eventually { runtime.refreshingServerIDs.isEmpty }
+            let commands = await attempt.commands
+            XCTAssertEqual(commands, needsFallback
+                ? [SSHMonitoringService.remoteCommand, SSHMonitoringService.fallbackRemoteCommand]
+                : [SSHMonitoringService.remoteCommand])
+            let process = try XCTUnwrap(runtime.snapshots[host.id]?.processes.first)
+            XCTAssertEqual(process.name, needsFallback ? "服务 / 99a" : "worker 99a")
+            XCTAssertEqual(process.cpu, needsFallback ? 261.5 : 12.5)
+            XCTAssertEqual(process.memory, 4.5)
+            XCTAssertEqual(process.threadCount, needsFallback ? 0 : 8)
+            XCTAssertEqual(runtime.statuses[host.id], .online)
+        }
+    }
+
     func testUnsafeNumbersCannotReplaceAGoodSampleOrReleaseManualProtection() async throws {
         let engine = ControlledMonitorEngine()
         let runtime = MobileRuntime(engine: engine, trustBroker: isolatedBroker())

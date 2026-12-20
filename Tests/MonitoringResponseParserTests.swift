@@ -392,6 +392,114 @@ final class MonitoringResponseParserTests: XCTestCase {
         XCTAssertTrue(snapshot.vnStatCollecting)
     }
 
+    func testPrimaryProcessFormatterKeepsSpacedNamesAndUsersOutOfMetrics() async throws {
+        let lines = try formatProcesses(SSHMonitoringService.remoteCommand, [
+            processFields(130, "服务 | 99a", cpu: "261.5", user: "ops 组|A", arguments: "/bin/工具 --msg 99a|1"),
+            processFields(125, "worker 99a", cpu: "12.5"),
+            processFields(126, "nginx", cpu: "2.0", arguments: "nginx --port 443"),
+            processFields(7, "worker 7 1.5", cpu: "1.5", user: "ops 7 1.5", arguments: "7 1.5 4.5 8"),
+            processFields(1, "1 0.0 4.5 8", cpu: "0.0", user: "1 0.0 4.5 8", arguments: "1 0.0 4.5 8")
+        ])
+        XCTAssertEqual(lines, """
+        proc=130|ops 组/A|服务 / 99a|261.5|4.5|8|/bin/工具 --msg 99a/1
+        proc=125|app|worker 99a|12.5|4.5|8|/bin/demo
+        proc=126|app|nginx|2.0|4.5|8|nginx --port 443
+        proc=7|ops 7 1.5|worker 7 1.5|1.5|4.5|8|7 1.5 4.5 8
+        proc=1|1 0.0 4.5 8|1 0.0 4.5 8|0.0|4.5|8|1 0.0 4.5 8
+
+        """)
+        let id = UUID()
+        let primary = "mem_total_kb=1024\ncpu=12\n" + lines
+        let script = CollectorReplies([primary, primary])
+        for _ in 0..<2 {
+            let sample = try await SSHMonitoringService.collect(serverID: id) { try await script.next($0) }
+            XCTAssertEqual(sample.processes.map(\.name), ["服务 / 99a", "worker 99a", "nginx", "worker 7 1.5", "1 0.0 4.5 8"])
+            XCTAssertEqual(sample.processes.map(\.cpu), [261.5, 12.5, 2, 1.5, 0])
+            XCTAssertEqual(sample.processes.map(\.memory), [4.5, 4.5, 4.5, 4.5, 4.5])
+            XCTAssertEqual(sample.processes.map(\.threadCount), [8, 8, 8, 8, 8])
+            XCTAssertEqual(sample.processes.first?.user, "ops 组/A")
+            XCTAssertEqual(sample.processes.first?.arguments, "/bin/工具 --msg 99a/1")
+        }
+        let calls = await script.commands
+        XCTAssertEqual(calls, [.primary, .primary])
+    }
+
+    func testFallbackProcessFormatterSortsByCPUOnFirstAndCachedUse() async throws {
+        var rows = (4...9).map { processFields($0, "ordinary", cpu: "\($0).0") }
+        rows.append(processFields(125, "worker 99a", cpu: "12.5"))
+        rows.append(processFields(126, "worker 9999", cpu: "0.5"))
+        rows.append(processFields(130, "服务 | 99a", cpu: "261.5"))
+        let lines = try formatProcesses(SSHMonitoringService.fallbackRemoteCommand, rows)
+        XCTAssertEqual(lines, """
+        proc=130|服务 / 99a|261.5|4.5
+        proc=125|worker 99a|12.5|4.5
+        proc=9|ordinary|9.0|4.5
+        proc=8|ordinary|8.0|4.5
+        proc=7|ordinary|7.0|4.5
+
+        """)
+        let fallback = "serverdash_protocol=1\nmem_total_kb=1024\ncpu=12\n" + lines
+        let id = UUID()
+        let script = CollectorReplies(["mem_total_kb=bad\n", fallback, fallback])
+        for _ in 0..<2 {
+            let sample = try await SSHMonitoringService.collect(serverID: id) { try await script.next($0) }
+            XCTAssertEqual(sample.processes.map(\.pid), [130, 125, 9, 8, 7])
+            XCTAssertEqual(sample.processes.map(\.cpu), [261.5, 12.5, 9, 8, 7])
+            XCTAssertEqual(sample.processes.first?.name, "服务 / 99a")
+            XCTAssertEqual(sample.processes.first?.memory, 4.5)
+        }
+        let calls = await script.commands
+        XCTAssertEqual(calls, [.primary, .fallback, .fallback])
+    }
+
+    func testProcessFormattersPreserveInvalidNumericFieldsForRejection() throws {
+        for command in [SSHMonitoringService.remoteCommand, SSHMonitoringService.fallbackRemoteCommand] {
+            for value in ["99a", "NaN", "inf", "-inf", "1e30"] {
+                let lines = try formatProcesses(command, [processFields(125, "worker 12", cpu: value)])
+                XCTAssertThrowsError(try MonitoringResponseParser.parse("mem_total_kb=1024\ncpu=12\n" + lines)) {
+                    guard case MonitoringError.invalidResponse = $0 else { return XCTFail("Expected invalid response") }
+                }
+            }
+        }
+    }
+
+    private func processFields(
+        _ pid: Int, _ name: String, cpu: String, user: String = "app", arguments: String = "/bin/demo"
+    ) -> [String: String] {
+        ["pid": String(pid), "user": user, "comm": name, "%cpu": cpu, "%mem": "4.5", "nlwp": "8", "args": arguments]
+    }
+
+    /// Project synthetic records in the collector's own column order. Execute
+    /// only the sort/awk pipeline after the pipe, never ps or the full script.
+    private func formatProcesses(_ command: String, _ rows: [[String: String]]) throws -> String {
+        let start = try XCTUnwrap(command.range(of: "ps -eo ")).upperBound
+        let end = try XCTUnwrap(command[start...].firstIndex(of: " "))
+        let columns = command[start..<end].split(separator: ",").map { String($0.dropLast()) }
+        let input = try rows.map { row in
+            try columns.map { try XCTUnwrap(row[$0]) }.joined(separator: "  ")
+        }.joined(separator: "\n") + "\n"
+        let pipe = try XCTUnwrap(command[end...].range(of: " 2>/dev/null | ")).upperBound
+        let last = try XCTUnwrap(command[pipe...].range(of: "}\"\n")).upperBound
+        let pipeline = String(command[pipe..<last])
+        guard pipeline.hasPrefix("awk ") || pipeline.hasPrefix("sort ") else {
+            throw MonitoringError.commandFailed("Missing process formatter")
+        }
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", pipeline]
+        process.environment = ["PATH": "/usr/bin:/bin", "LC_ALL": "C"]
+        let stdin = Pipe(), stdout = Pipe()
+        process.standardInput = stdin
+        process.standardOutput = stdout
+        try process.run()
+        stdin.fileHandleForWriting.write(Data(input.utf8))
+        stdin.fileHandleForWriting.closeFile()
+        let output = stdout.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+        return String(decoding: output, as: UTF8.self)
+    }
+
     func testRemoteCollectorHasValidShellSyntax() throws {
         for command in [
             SSHMonitoringService.remoteCommand,

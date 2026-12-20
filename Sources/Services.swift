@@ -765,7 +765,19 @@ enum SSHMonitoringService {
     printf "mem_total_kb=%s\nmem_available_kb=%s\nmem_free_kb=%s\nmem_cached_kb=%s\nmem_buffers_kb=%s\nswap_total_kb=%s\nswap_free_kb=%s\n" "$mem_total" "$mem_available" "$mem_free" "$mem_cached" "$mem_buffers" "$swap_total" "$swap_free"
     printf "disk_used=%s\ndisk_total=%s\n" "$disk_used" "$disk_total"
     printf "uptime=%s\ndistro=%s\nkernel=%s\nusers=%s\nprocesses=%s\n" "$uptime_text" "$distro" "$kernel" "$users" "$processes"
-    ps -eo pid=,user=,comm=,%cpu=,%mem=,nlwp=,args= --sort=-%cpu 2>/dev/null | awk "NR<=100 {cmd=\$7; for(i=8;i<=NF;i++) cmd=cmd \" \" \$i; gsub(/[|]/,\"/\",cmd); printf \"proc=%s|%s|%s|%s|%s|%s|%s\\n\", \$1, \$2, \$3, \$4, \$5, \$6, cmd}"
+    # Only the first four fields supply metrics. Repeat their tuple to delimit the three free-text columns.
+    ps -eo pid=,%cpu=,%mem=,nlwp=,user=,pid=,%cpu=,%mem=,nlwp=,comm=,pid=,%cpu=,%mem=,nlwp=,args= --sort=-%cpu 2>/dev/null | awk "NR<=100 {
+      gsub(/[|]/,\"/\")
+      marker=\$1 SUBSEP \$2 SUBSEP \$3 SUBSEP \$4
+      part=1; text[1]=text[2]=text[3]=\"\"
+      for(i=5;i<=NF;i++) {
+        if(part<3 && length(text[part]) && (\$i SUBSEP \$(i+1) SUBSEP \$(i+2) SUBSEP \$(i+3))==marker) {
+          part++; i+=3; continue
+        }
+        text[part]=text[part] (length(text[part])?\" \":\"\") \$i
+      }
+      printf \"proc=%s|%s|%s|%s|%s|%s|%s\\n\", \$1, text[1], text[2], \$2, \$3, \$4, text[3]
+    }"
     if [ -r /proc/sys/fs/file-nr ]; then
       awk "{printf \"file_handles_used=%.0f\\nfile_handles_limit=%s\\n\", \$1-\$2, \$3}" /proc/sys/fs/file-nr
     fi
@@ -873,7 +885,11 @@ enum SSHMonitoringService {
     printf "cpu=%s\ncores=%s\nload1=%s\nload5=%s\nload15=%s\n" "$cpu" "$cores" "$load1" "$load5" "$load15"
     printf "disk_used=%s\ndisk_total=%s\nnet_rx=%s\nnet_tx=%s\n" "$disk_used" "$disk_total" "$net_rx" "$net_tx"
     printf "uptime=%s\ndistro=%s\nkernel=%s\nusers=%s\nprocesses=%s\n" "$uptime_text" "$distro" "$kernel" "$users" "$processes"
-    ps -eo pid=,comm=,%cpu=,%mem= 2>/dev/null | sort -k3 -nr | awk "NR<=5 {printf \"proc=%s|%s|%s|%s\\n\", \$1, \$2, \$3, \$4}"
+    ps -eo pid=,%cpu=,%mem=,comm= 2>/dev/null | sort -k2,2nr | awk "NR<=5 {
+      gsub(/[|]/,\"/\")
+      name=\$4; for(i=5;i<=NF;i++) name=name \" \" \$i
+      printf \"proc=%s|%s|%s|%s\\n\", \$1, name, \$2, \$3
+    }"
     '
     """#
 
