@@ -4,6 +4,55 @@ import XCTest
 
 @MainActor
 final class MobileMonitoringTests: XCTestCase {
+    func testUnsafeNumbersCannotReplaceAGoodSampleOrReleaseManualProtection() async throws {
+        let engine = ControlledMonitorEngine()
+        let runtime = MobileRuntime(engine: engine, trustBroker: isolatedBroker())
+        let host = makeServers(1)[0]
+        let commands = [SSHMonitoringService.remoteCommand, SSHMonitoringService.fallbackRemoteCommand]
+        XCTAssertNotNil(refresh(host, runtime))
+        try await session(0, from: engine).finish()
+        await eventually { runtime.refreshingServerIDs.isEmpty }
+        let sample = try XCTUnwrap(runtime.snapshots[host.id])
+        let connected = try XCTUnwrap(host.lastConnectedAt)
+        XCTAssertEqual(sample.cpuUsage, 12)
+
+        XCTAssertNotNil(refresh(host, runtime))
+        try await session(1, from: engine).reply(.failure(.authenticationFailed))
+        await eventually { runtime.refreshingServerIDs.isEmpty }
+        XCTAssertEqual(runtime.manualFailures[host.id], .authentication)
+        let overflow = "mem_total_kb=9007199254740992\n"
+        let notANumber = "mem_total_kb=1024\ncpu=NaN\n"
+        let fallback = "serverdash_protocol=1\n"
+        for (index, pair) in [(overflow, notANumber), (notANumber, overflow)].enumerated() {
+            XCTAssertNotNil(refresh(host, runtime))
+            let invalid = try await session(index + 2, from: engine)
+            await invalid.reply(.success(pair.0), fallback: fallback + pair.1)
+            await eventually { runtime.refreshingServerIDs.isEmpty }
+            let attempts = await invalid.commands
+            XCTAssertEqual(attempts, commands)
+            XCTAssertEqual(runtime.snapshots[host.id], sample)
+            XCTAssertEqual(host.lastSuccessfulMonitorAt, sample.capturedAt)
+            XCTAssertEqual(host.lastConnectedAt, connected)
+            XCTAssertEqual(runtime.statuses[host.id], .failed)
+            XCTAssertEqual(runtime.errors[host.id], .collection)
+            XCTAssertEqual(runtime.manualFailures[host.id], .authentication)
+            XCTAssertFalse(runtime.canRetryMonitor(host))
+            XCTAssertNil(runtime.refresh(server: host, identities: [], keys: [], routes: [], automatic: true))
+        }
+        XCTAssertNotNil(refresh(host, runtime))
+        let repaired = try await session(4, from: engine)
+        await repaired.reply(.success(notANumber), fallback: fallback + "mem_total_kb=9007199254740991\n")
+        await eventually { runtime.refreshingServerIDs.isEmpty }
+        let attempts = await repaired.commands
+        XCTAssertEqual(attempts, commands)
+        XCTAssertEqual(runtime.statuses[host.id], .online)
+        XCTAssertNil(runtime.manualFailures[host.id])
+        XCTAssertNil(runtime.errors[host.id])
+        XCTAssertEqual(runtime.snapshots[host.id]?.memoryTotalBytes, Double(Int64.max).nextDown)
+        XCTAssertEqual(runtime.snapshots[host.id]?.cpuUsage, 0)
+        XCTAssertEqual(host.lastSuccessfulMonitorAt, runtime.snapshots[host.id]?.capturedAt)
+    }
+
     func testInvalidPrimaryAndFallbackMemoryCannotClearAnAuthenticationHold() async throws {
         let engine = ControlledMonitorEngine()
         let runtime = MobileRuntime(engine: engine, trustBroker: isolatedBroker())

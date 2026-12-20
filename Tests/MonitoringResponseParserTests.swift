@@ -2,6 +2,98 @@ import XCTest
 @testable import ServerDash
 
 final class MonitoringResponseParserTests: XCTestCase {
+    func testNumberFormattingSafelyHandlesUnrepresentableSamples() {
+        for value in [Double.nan, .infinity, -.infinity, Double(Int64.max), .greatestFiniteMagnitude] {
+            XCTAssertEqual(DisplayFormat.percent(value), "—")
+            XCTAssertEqual(DisplayFormat.bytes(value), "—")
+        }
+        XCTAssertNotEqual(DisplayFormat.bytes(Double(Int64.max).nextDown), "—")
+        XCTAssertEqual(DisplayFormat.bytes(-1), DisplayFormat.bytes(0))
+        XCTAssertEqual(DisplayFormat.bytes(1024.8), DisplayFormat.bytes(1024))
+        XCTAssertEqual(DisplayFormat.percent(82.5), "\(DisplayFormat.integer(83))%")
+    }
+
+    func testInvalidOptionalHistoryNumbersCannotTrapOrDiscardOtherEntries() throws {
+        let vnStat = """
+        {"interfaces":[{"traffic":{"day":[
+          {"date":{"year":"NaN"},"rx":10,"tx":30},
+          {"date":{"year":"9223372036854775808"},"rx":10,"tx":30},
+          {"timestamp":1720000000,"rx":"inf","tx":30},
+          {"timestamp":1720000000,"rx":15,"tx":25}
+        ]}}]}
+        """
+        let geo = #"{"ip":"192.0.2.20","loc":"NaN,1.0"}"#
+        let snapshot = try MonitoringResponseParser.parse("""
+        mem_total_kb=1024
+        vnstat_available=1
+        vnstat_json=\(Data(vnStat.utf8).base64EncodedString())
+        geo_json=\(Data(geo.utf8).base64EncodedString())
+        """)
+        XCTAssertEqual(snapshot.vnStatHistory.filter { $0.period == .daily }.map(\.totalBytes), [40])
+        XCTAssertEqual(snapshot.vnStatHistory.filter { $0.period == .weekly }.map(\.totalBytes), [40])
+        XCTAssertNil(snapshot.geoLocation?.latitude)
+        XCTAssertNil(snapshot.geoLocation?.longitude)
+    }
+
+    func testRejectsUnsafeNumericMetricsWithoutRequiringOptionalSensors() throws {
+        let valid = "mem_total_kb=1024\n"
+        for line in [
+            "cpu=NaN", "cpu=inf", "cpu=-inf", "cpu=1e300", "cpu=bad", "cpu=",
+            "cpu_user=NaN", "cpu_temp=inf", "load1=NaN", "load5=bad", "load15=inf",
+            "mem_free_kb=NaN", "mem_available_kb=inf", "swap_total_kb=9007199254740992",
+            "disk_total=9223372036854775808", "disk_used=NaN", "net_rx=inf", "net_tx=bad",
+            "proc=1|example|inf|1", "proc=1|user|example|12|NaN|1|test",
+            "core=0|0|NaN|0|0|0", "iface=eth0|NaN|0", "fs=disk|ext4|0|inf|/",
+            "diskio=disk|0|0|0|0|NaN|0|0|0", "gpu=0|id|name|0|0|1e300|0|0|0|0",
+            "gproc=id|1|example|inf", "cores=NaN", "socket_total=inf",
+            "file_handles_used=9223372036854775808", "disk_used=1\ndisk_total=1e-300",
+            "mem_cached_kb=9007199254740991\nmem_buffers_kb=1"
+        ] {
+            XCTAssertThrowsError(try MonitoringResponseParser.parse(valid + line), line) { error in
+                guard case MonitoringError.invalidResponse = error else {
+                    return XCTFail("Malformed metrics must use the compatibility fallback.")
+                }
+            }
+        }
+        let compatible = try MonitoringResponseParser.parse(valid + """
+        cpu_temp=
+        mem_available_kb=
+        disk_total=
+        gpu=0|id|name|0|0|2048|N/A|-5|[Not Supported]|[N/A]
+        proc=1|example|261.5|10
+        """)
+        XCTAssertEqual(compatible.cpuUsage, 0)
+        XCTAssertNil(compatible.cpuTemperatureCelsius)
+        XCTAssertNil(compatible.gpus.first?.fanPercent)
+        XCTAssertEqual(compatible.gpus.first?.temperatureCelsius, -5)
+        XCTAssertNil(compatible.gpus.first?.powerWatts)
+        XCTAssertNil(compatible.gpus.first?.powerLimitWatts)
+        XCTAssertEqual(compatible.processes.first?.cpu, 261.5)
+    }
+
+    func testCollectorChecksByteBoundaryAndNonfiniteCPUOnAllCommandPaths() async throws {
+        let valid = "mem_total_kb=9007199254740991\n"
+        let fallback = "serverdash_protocol=1\n"
+        for invalid in ["mem_total_kb=9007199254740992\n", "mem_total_kb=1024\ncpu=NaN\n"] {
+            let id = UUID()
+            let script = CollectorReplies([valid, invalid, fallback + invalid, fallback + invalid, fallback + valid])
+            let primary = try await SSHMonitoringService.collect(serverID: id) { try await script.next($0) }
+            XCTAssertEqual(primary.memoryTotalBytes, Double(Int64.max).nextDown)
+            XCTAssertEqual(primary.cpuUsage, 0)
+            for _ in 0..<2 {
+                do {
+                    _ = try await SSHMonitoringService.collect(serverID: id) { try await script.next($0) }
+                    XCTFail("An unsafe sample must fail on the initial and cached fallback.")
+                } catch MonitoringError.invalidResponse {}
+            }
+            let recovered = try await SSHMonitoringService.collect(serverID: id) { try await script.next($0) }
+            XCTAssertEqual(recovered.memoryTotalBytes, Double(Int64.max).nextDown)
+            XCTAssertEqual(recovered.cpuUsage, 0)
+            let calls = await script.commands
+            XCTAssertEqual(calls, [.primary, .primary, .fallback, .fallback, .fallback])
+        }
+    }
+
     func testRejectsInvalidRequiredMemoryInBothCollectorPayloads() {
         for total in ["", "  ", "bad", "0", "-1", "NaN", "inf", "-inf", "1e308"] {
             for prefix in ["cpu=12\n", "serverdash_protocol=1\n"] {
@@ -34,6 +126,67 @@ final class MonitoringResponseParserTests: XCTestCase {
     }
 
     #if DEBUG
+    @MainActor
+    func testUnsafeCollectorRepliesPreserveLastSampleHistoryAndProtectionAndFailRetry() async throws {
+        let app = AppState(
+            trustCoordinator: HostTrustCoordinator(
+                inspector: { _, _ in XCTFail("Unexpected host probe"); throw CancellationError() },
+                truster: { _, _ in XCTFail("Unexpected trust write") }
+            ),
+            monitoringClock: SystemMonitoringClock(),
+            terminalRegistry: TerminalSessionRegistry(attachProcess: false),
+            fileServicesEnabled: false, initialRefreshInterval: 0, observeNetwork: false
+        )
+        defer { _ = app.beginShutdownStateTransition() }
+        let held = ServerRecord(name: "Held", host: "held.example.test", username: "test")
+        let retry = ServerRecord(name: "Retry", host: "retry.example.test", username: "test")
+        let hosts = [held, retry]
+        for host in hosts { app.initializeRuntime(for: host, synchronizeMonitoring: false) }
+        await app.reconcileMonitoringMembership()
+        app.testMonitoringCollector = { _, _, _ in
+            try MonitoringResponseParser.parse("mem_total_kb=1024\ncpu=17")
+        }
+        await app.refreshAll(hosts)
+        let samples = hosts.map { app.snapshot(for: $0) }
+        let histories = hosts.map { app.history(for: $0) }
+        let connected = hosts.map(\.lastConnectedAt)
+        XCTAssertEqual(samples.map(\.cpuUsage), [17, 17])
+        XCTAssertEqual(histories.map(\.count), [1, 1])
+        app.testMonitoringCollector = { id, _, _ in
+            throw id == held.id ? ConnectionError.authenticationFailed : ConnectionError.timeout
+        }
+        await app.refreshAll(hosts)
+        XCTAssertEqual(app.attentionClock.attention(for: held.id), .failed(.authentication))
+        let overflow = "mem_total_kb=9007199254740992\n"
+        let notANumber = "mem_total_kb=1024\ncpu=NaN\n"
+        let fallback = "serverdash_protocol=1\n"
+        let script = CollectorReplies([
+            overflow, fallback + notANumber, notANumber, fallback + overflow,
+            fallback + "mem_total_kb=2048\n"
+        ])
+        app.testMonitoringCollector = { id, _, _ in
+            try await SSHMonitoringService.collect(serverID: id) { try await script.next($0) }
+        }
+        await app.refresh(held)
+        let generation = try XCTUnwrap(app.monitoringGeneration(for: retry))
+        let outcomes = await app.retryMonitoring(batch: .init(serverIDs: [retry.id], generations: [retry.id: generation]))
+        XCTAssertEqual(outcomes, [retry.id: .failure(.invalidResponse)])
+        XCTAssertEqual(app.attentionClock.attention(for: held.id), .failed(.authentication))
+        XCTAssertEqual(app.attentionClock.attention(for: retry.id), .failed(.invalidResponse))
+        for (index, host) in hosts.enumerated() {
+            XCTAssertEqual(app.snapshot(for: host), samples[index])
+            XCTAssertEqual(app.history(for: host), histories[index])
+            XCTAssertEqual(host.lastSuccessfulMonitorAt, samples[index].capturedAt)
+            XCTAssertEqual(host.lastConnectedAt, connected[index])
+        }
+        await app.refresh(held)
+        XCTAssertEqual(app.status(for: held), .online)
+        XCTAssertEqual(app.snapshot(for: held).memoryTotalBytes, 2_097_152)
+        XCTAssertEqual(app.history(for: held).count, 2)
+        let calls = await script.commands
+        XCTAssertEqual(calls, [.primary, .fallback, .primary, .fallback, .fallback])
+    }
+
     @MainActor
     func testInvalidCollectorPairCannotRecoverProtectionOrProduceASuccessfulRetryReceipt() async throws {
         let app = AppState(

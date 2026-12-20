@@ -26,16 +26,18 @@ enum DisplayFormat {
     }
 
     static func percent(_ value: Double) -> String {
-        "\(integer(Int(value.rounded())))%"
+        guard let rounded = Int(exactly: value.rounded()) else { return "—" }
+        return "\(integer(rounded))%"
     }
 
     static func bytes(_ value: Double) -> String {
+        guard let bytes = Int64(exactly: value.rounded(.towardZero)) else { return "—" }
         let formatter = ByteCountFormatter()
         formatter.allowedUnits = [.useMB, .useGB, .useTB]
         formatter.countStyle = .binary
         formatter.includesUnit = true
         formatter.isAdaptive = true
-        return formatter.string(fromByteCount: Int64(max(0, value)))
+        return formatter.string(fromByteCount: max(0, bytes))
     }
 
     static func speed(_ value: Double) -> String {
