@@ -104,6 +104,7 @@ final class MobileMonitoringLayoutTests: XCTestCase {
         let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
         let scene = try XCTUnwrap(scenes.first { $0.activationState == .foregroundActive }
             ?? scenes.first { $0.activationState == .foregroundInactive })
+        let previousKeyWindow = scene.keyWindow
         let window = UIWindow(windowScene: scene)
         let parent = UIViewController()
         window.rootViewController = parent
@@ -125,9 +126,10 @@ final class MobileMonitoringLayoutTests: XCTestCase {
             view.heightAnchor.constraint(equalToConstant: size.height)
         ])
         host.didMove(toParent: parent)
-        window.isHidden = false
+        window.makeKeyAndVisible()
         defer {
             window.isHidden = true
+            previousKeyWindow?.makeKey()
             host.rootView = AnyView(EmptyView())
             host.willMove(toParent: nil)
             view.removeFromSuperview()
@@ -140,20 +142,35 @@ final class MobileMonitoringLayoutTests: XCTestCase {
             view.layoutIfNeeded()
         }
         layout()
+        XCTAssertTrue(window.windowScene === scene)
         XCTAssertTrue(view.window === window)
         XCTAssertEqual(view.bounds.width, size.width, accuracy: 1)
         XCTAssertEqual(view.bounds.height, size.height, accuracy: 1)
         host.rootView = AnyView(root)
         view.setNeedsLayout()
-        var previous: [MobileMonitoringLayoutPart: MobileMonitoringLayoutValue] = [:]
+        // The navigation stack and the probes can finish layout in different
+        // passes. Require the same viewport, content and text frames together.
+        var previous: LayoutFrame?
+        var stable = false
         for _ in 0..<100 {
             layout()
-            let values = measurements.values
-            if values == previous, !measurements.surface.isEmpty,
-               parts.allSatisfy({ values[$0]?.frame.isEmpty == false }) { break }
-            previous = values
+            if let scroll = contentScrollView(in: view) {
+                let current = LayoutFrame(
+                    scroll: ObjectIdentifier(scroll), bounds: scroll.bounds, content: scroll.contentSize,
+                    surface: measurements.surface, values: measurements.values
+                )
+                if window.isKeyWindow, current == previous, !current.surface.isEmpty,
+                   parts.allSatisfy({ current.values[$0]?.frame.isEmpty == false }) {
+                    stable = true
+                    break
+                }
+                previous = current
+            } else {
+                previous = nil
+            }
             try await Task.sleep(for: .milliseconds(20))
         }
+        layout()
         let values = measurements.values
         let reason = try XCTUnwrap(values[.reason])
         let timestamp = try XCTUnwrap(values[.lastSuccess])
@@ -172,13 +189,22 @@ final class MobileMonitoringLayoutTests: XCTestCase {
         let insets = scroll.adjustedContentInset
         let fields = parts.map { part -> String in
             guard let value = values[part] else { return "\(part)=missing" }
-            return "\(part)=\(value.localSize.width),\(value.frame.minX),\(value.frame.width),\(value.frame.height)"
+            let inContent = scroll.convert(value.frame, from: view)
+            return "\(part)=\(value.localSize.width),\(value.frame.minX),\(value.frame.width),\(value.frame.height) "
+                + "\(part)_y=\(inContent.minY),\(inContent.maxY)"
         }.joined(separator: " ")
         print("SD110_MOBILE_VIEWPORT case=\(prefix) window_w=\(window.bounds.width) parent_w=\(parent.view.bounds.width) "
+              + "scene=\(window.windowScene === scene ? 1 : 0) key=\(window.isKeyWindow ? 1 : 0) stable=\(stable ? 1 : 0) "
               + "host_w=\(view.bounds.width) page_w=\(measurements.surface.width) scroll_w=\(scroll.bounds.width) "
               + "content_w=\(scroll.contentSize.width) left=\(insets.left) right=\(insets.right) "
               + "page_h=\(measurements.surface.height) scroll_h=\(scroll.bounds.height) "
               + "content_h=\(scroll.contentSize.height) top=\(insets.top) bottom=\(insets.bottom) \(fields)")
+        XCTAssertTrue(window.isKeyWindow)
+        XCTAssertTrue(stable)
+        XCTAssertEqual(previous, LayoutFrame(
+            scroll: ObjectIdentifier(scroll), bounds: scroll.bounds, content: scroll.contentSize,
+            surface: measurements.surface, values: values
+        ))
         XCTAssertEqual(measurements.surface.width, size.width, accuracy: 1)
         XCTAssertGreaterThan(measurements.surface.height, 0)
         XCTAssertEqual(scroll.bounds.width, size.width, accuracy: 1)
@@ -188,6 +214,9 @@ final class MobileMonitoringLayoutTests: XCTestCase {
         var scrolled = false
         for part in parts {
             let value = try XCTUnwrap(values[part])
+            let inContent = scroll.convert(value.frame, from: view)
+            XCTAssertGreaterThanOrEqual(inContent.minY, -1)
+            XCTAssertLessThanOrEqual(inContent.maxY, scroll.contentSize.height + 1)
             assertFullText(value, part: part, type: type, width: size.width)
             let frame = try XCTUnwrap(measurements.values[part]?.frame)
             if !viewport(scroll, in: view).contains(frame) {
@@ -201,6 +230,7 @@ final class MobileMonitoringLayoutTests: XCTestCase {
                 attach(view, name: "\(prefix)-\(part)")
             }
             let visible = try XCTUnwrap(measurements.values[part]?.frame)
+            XCTAssertEqual(scroll.convert(visible, from: view).midY, inContent.midY, accuracy: 1)
             XCTAssertTrue(viewport(scroll, in: view).contains(visible), "\(part) cannot scroll fully into view.")
             XCTAssertNotNil(view.hitTest(CGPoint(x: visible.midX, y: visible.midY), with: nil))
         }
@@ -269,6 +299,14 @@ final class MobileMonitoringLayoutTests: XCTestCase {
         attachment.lifetime = .keepAlways
         add(attachment)
     }
+}
+
+private struct LayoutFrame: Equatable {
+    let scroll: ObjectIdentifier
+    let bounds: CGRect
+    let content: CGSize
+    let surface: CGRect
+    let values: [MobileMonitoringLayoutPart: MobileMonitoringLayoutValue]
 }
 
 @MainActor
