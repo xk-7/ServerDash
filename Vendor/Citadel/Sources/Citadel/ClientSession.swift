@@ -112,6 +112,7 @@ public struct SSHClientSettings: Sendable {
     internal var channelHandlers: [ChannelHandler & Sendable] = []
     public var connectTimeout: TimeAmount = .seconds(30)
     public var authenticationTimeout: TimeAmount = .seconds(60)
+    @_spi(ServerDash) public var onAuthenticationFailure: (@Sendable () -> Void)?
 
     public init(
         host: String,
@@ -229,15 +230,21 @@ final class SSHClientSession: Sendable {
         .channelOption(ChannelOptions.socket(SocketOptionLevel(SOL_SOCKET), SO_REUSEADDR), value: 1)
         .channelOption(ChannelOptions.socket(SocketOptionLevel(IPPROTO_TCP), TCP_NODELAY), value: 1)
         
-        return try await bootstrap.connect(host: settings.host, port: settings.port).flatMap { channel in
-            channel.pipeline.handler(type: ClientHandshakeHandler.self).flatMap { handshakeHandler in
+        // Attach to the handshake on the winning TCP channel immediately. An
+        // authentication error does not imply that NIOSSH closed the socket.
+        let (channel, authentication) = try await bootstrap.connect(host: settings.host, port: settings.port).map { channel in
+            let authentication = channel.pipeline.handler(type: ClientHandshakeHandler.self).flatMap { handshakeHandler in
                 handshakeHandler.authenticated
             }.flatMap {
                 channel.pipeline.handler(type: NIOSSHHandler.self)
             }.map { sshHandler in
                 SSHClientSession(channel: channel, inboundChannelHandler: inboundChannelHandler, sshHandler: sshHandler)
             }
+            return (channel, authentication)
         }.get()
+        return try await settings.awaitAuthentication(
+            authentication, close: { channel.close(promise: nil) }, closeFuture: channel.closeFuture
+        )
     }
     
     /// Creates a new SSH session on a new channel. This will connect to the given host and port.
@@ -278,6 +285,40 @@ final class SSHClientSession: Sendable {
         return try await connect(
             settings: settings
         )
+    }
+}
+
+extension SSHClientSettings {
+    /// ServerDash must retain its connection slot until ownership transfers
+    /// to a session or the failed transport has actually finished closing.
+    @_spi(ServerDash)
+    public func awaitAuthentication<Session: Sendable>(
+        _ authentication: EventLoopFuture<Session>,
+        close: () -> Void,
+        closeFuture: EventLoopFuture<Void>
+    ) async throws -> Session {
+        // A suspended peer may never finish authentication. Race cancellation
+        // against the handshake without altering the handler's own promise.
+        let result = authentication.eventLoop.makePromise(of: Session.self)
+        authentication.cascade(to: result)
+        do {
+            let session = try await withTaskCancellationHandler {
+                try await result.futureResult.get()
+            } onCancel: {
+                result.fail(CancellationError())
+            }
+            try Task.checkCancellation()
+            return session
+        } catch {
+            onAuthenticationFailure?()
+            close()
+            // Cancellation must not interrupt this final wait. Even a second
+            // close on an already-closed channel preserves the original error.
+            await withCheckedContinuation { continuation in
+                closeFuture.whenComplete { _ in continuation.resume() }
+            }
+            throw error
+        }
     }
 }
 

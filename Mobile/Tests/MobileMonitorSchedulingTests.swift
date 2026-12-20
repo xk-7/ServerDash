@@ -1,10 +1,89 @@
 import Combine
+@preconcurrency import Citadel
 import Foundation
+import NIOCore
 import XCTest
 @testable import ServerDashMobile
 
 @MainActor
 final class MobileMonitorSchedulingTests: XCTestCase {
+    func testRejectedHostKeyRetainsOneOrThreeSlotsUntilTransportClose() async throws {
+        for limit in [1, 3] { try await verifyHeldChannels(limit: limit, reason: .rejected) }
+    }
+
+    func testAuthenticationTimeoutRetainsOneOrThreeSlotsUntilTransportClose() async throws {
+        for limit in [1, 3] { try await verifyHeldChannels(limit: limit, reason: .timeout) }
+    }
+
+    func testBackgroundCancellationRetainsOneOrThreeSlotsUntilTransportClose() async throws {
+        for limit in [1, 3] { try await verifyHeldChannels(limit: limit, reason: .background) }
+    }
+
+    private func verifyHeldChannels(limit: Int, reason: HandshakeEngine.Reason) async throws {
+        let first = (0..<limit).map { server("held-\($0)") }
+        let next = server("queued")
+        let channels = first.map { _ in HeldHandshakeChannel() }
+        let engine = HandshakeEngine(reason: reason, channels: Dictionary(uniqueKeysWithValues: zip(first.map(\.id), channels)))
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("held-handshake-\(UUID())")
+        let broker = MobileHostTrustBroker(store: TrustedHostFileStore(knownHostsURL: url))
+        let runtime = MobileRuntime(engine: engine, trustBroker: broker, maxConcurrentMonitors: limit)
+        defer {
+            channels.forEach { $0.release() }
+            runtime.suspendForBackground()
+            try? FileManager.default.removeItem(at: url)
+        }
+        func submit(_ host: ServerRecord) {
+            XCTAssertNotNil(runtime.refresh(server: host, identities: [], keys: [], routes: [], automatic: true))
+        }
+        for host in first + [next] { submit(host) }
+        for _ in 0..<400 {
+            if await engine.attempts.count >= limit { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        if reason == .background {
+            // The peer never completes authentication. Cancellation must start
+            // closing immediately and a foreground replacement must still wait.
+            runtime.suspendForBackground()
+            XCTAssertTrue(runtime.refreshingServerIDs.isEmpty)
+            runtime.resumeFromBackground()
+            submit(next)
+        }
+        for _ in 0..<400 {
+            if channels.allSatisfy({ $0.closeRequests > 0 }) { break }
+            if await engine.attempts.contains(next.id) { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let waiting = await engine.attempts
+        XCTAssertEqual(Set(waiting), Set(first.map(\.id)))
+        XCTAssertEqual(waiting.count, limit)
+        XCTAssertEqual(channels.map(\.closeRequests), Array(repeating: 1, count: limit))
+        XCTAssertTrue(runtime.refreshingServerIDs.contains(next.id))
+        XCTAssertNil(runtime.statuses[next.id])
+        XCTAssertNil(broker.pending)
+        channels[0].release()
+        for _ in 0..<400 {
+            if runtime.statuses[next.id] == .online { break }
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let outstanding = await engine.heldAtNextConnect
+        XCTAssertEqual(outstanding, limit - 1)
+        XCTAssertEqual(runtime.statuses[next.id], .online)
+        for channel in channels.dropFirst() { channel.release() }
+        for _ in 0..<400 where !runtime.refreshingServerIDs.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        XCTAssertTrue(runtime.refreshingServerIDs.isEmpty)
+        for host in first {
+            XCTAssertNil(host.lastSuccessfulMonitorAt)
+            switch reason {
+            case .rejected: XCTAssertEqual(runtime.manualFailures[host.id], .untrustedHost)
+            case .timeout: XCTAssertEqual(runtime.errors[host.id], .timeout)
+            case .background: XCTAssertNil(runtime.errors[host.id])
+            }
+        }
+        let finalAttempts = await engine.attempts
+        XCTAssertEqual(finalAttempts.count, limit + 1)
+        XCTAssertEqual(finalAttempts.last, next.id)
+    }
+
     func testTenAutomaticRoundsAndBatchesKeepManualHoldsAcrossBackground() async throws {
         let fixture = ScheduleFixture()
         defer { fixture.cleanUp() }
@@ -234,6 +313,48 @@ final class MobileMonitorSchedulingTests: XCTestCase {
 
     private func server(_ name: String) -> ServerRecord {
         ServerRecord(name: name, host: "\(name).example.test", username: "tester", authentication: .password)
+    }
+}
+
+private actor HandshakeEngine: RemoteConnectionEngine {
+    enum Reason: Sendable { case rejected, timeout, background }
+
+    nonisolated let capabilities = PlatformCapabilities.mobile
+    private let reason: Reason
+    private let channels: [UUID: HeldHandshakeChannel]
+    private(set) var attempts: [UUID] = []
+    private(set) var heldAtNextConnect: Int?
+
+    init(reason: Reason, channels: [UUID: HeldHandshakeChannel]) {
+        self.reason = reason
+        self.channels = channels
+    }
+
+    func connect(_ config: ServerConnectionConfig, trustHandler: @escaping RemoteHostTrustHandler) async throws -> any RemoteSession {
+        attempts.append(config.id)
+        guard let channel = channels[config.id] else {
+            heldAtNextConnect = channels.values.filter { !$0.released }.count
+            return try await ScheduleEngine().connect(config, trustHandler: trustHandler)
+        }
+        switch reason {
+        case .rejected:
+            do {
+                _ = try await trustHandler(ScheduleEngine.presentation(config))
+                XCTFail("An unknown key was accepted")
+                channel.authentication.fail(RemoteConnectionFailure.hostKeyRejected)
+            } catch {
+                channel.authentication.fail(error)
+            }
+        case .timeout: channel.authentication.fail(AuthenticationTimeout())
+        case .background: break
+        }
+        do {
+            try await channel.authenticate()
+            XCTFail("A failed handshake produced a session")
+            throw RemoteConnectionFailure.sessionClosed
+        } catch let error as AuthenticationTimeout {
+            throw CitadelRemoteConnectionEngine.map(error)
+        }
     }
 }
 

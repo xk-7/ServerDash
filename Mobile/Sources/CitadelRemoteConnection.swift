@@ -1,4 +1,4 @@
-@preconcurrency import Citadel
+@_spi(ServerDash) @preconcurrency import Citadel
 import Crypto
 import Foundation
 import NIOCore
@@ -43,6 +43,7 @@ struct CitadelRemoteConnectionEngine: RemoteConnectionEngine {
             Int64(max(60, config.connectTimeout.rounded(.up) + 30))
         )
         settings.algorithms = authentication.algorithms
+        settings.onAuthenticationFailure = { validator.cancel() }
 
         do {
             let client = try await withTaskCancellationHandler {
