@@ -135,6 +135,8 @@ struct ContentView: View {
         nonmutating set { appState.route = newValue }
     }
     @State private var dashboardScrollAnchor: UUID?
+    // Keep the latest retry local to this window across dashboard navigation.
+    @State private var dashboardRetries = DashboardRetryState()
     @State private var machineScrollAnchor: UUID?
     @State private var machineSelection = Set<String>()
 
@@ -178,6 +180,7 @@ struct ContentView: View {
 
     var body: some View {
         lifecycleView
+            .onDisappear { dashboardRetries.clear() }
     }
 
     private var navigationView: some View {
@@ -351,6 +354,7 @@ struct ContentView: View {
                 DashboardOverviewView(
                     servers: servers,
                     scrollAnchor: $dashboardScrollAnchor,
+                    retries: $dashboardRetries,
                     onSelect: { server in
                         openServerDetail(
                             server,

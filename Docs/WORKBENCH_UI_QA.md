@@ -414,7 +414,22 @@ SFTP 重试和监控调度的新增测试主要使用注入执行器与受控 ac
 
 在 GitHub Actions 的 **macOS → Run workflow** 选择待验收分支，勾选 **Run the full signed ServerDashMacQA UI suite**。也可在仓库中执行 `gh workflow run macos.yml --ref '验收分支名' -f 'run_mac_ui=true'`。默认关闭，推送和拉取请求不会运行这一步。
 
-在 **Strict build and tests → Run signed Mac UI tests** 确认该步骤执行成功。它在同一台临时托管 Mac 上配置屏幕，用独立的 DerivedData 构建并验证 ad-hoc 签名，串行执行整个 `ServerDashMacQA` 方案。结果必须与测试源码中的方法一一对应，1.0.9 候选版的 25 项原有测试和 15 项新增测试均须通过，不能重复或跳过。新增方法也会纳入核对。日志只报告阶段、屏幕尺寸、退出码、测试计数和源码内的失败方法名，不上传 UI 原始日志、截图或结果包。
+在 **Strict build and tests → Run signed Mac UI tests** 确认该步骤执行成功。它在同一台临时托管 Mac 上配置屏幕，用独立的 DerivedData 构建并验证 ad-hoc 签名，串行执行整个 `ServerDashMacQA` 方案。结果必须与测试源码中的方法一一对应，1.0.9 的 40 项和本版所有新增方法均须通过，不能重复、遗漏或跳过。日志只报告阶段、屏幕尺寸、退出码、测试计数和源码内的失败方法名，不上传 UI 原始日志、截图或结果包。
+
+### 1.0.10 候选版范围重试明细
+
+在独立的 `ServerDashMacQA` 方案中运行完整 `ServerDashMacQAUITests`。以下场景均使用 `--fixture-page dashboard --fixture-monitoring-trace -ApplePersistenceIgnoreState YES`。采集由离线夹具控制，真实调度、点击、窗口和滚动仍由应用执行。
+
+| `--fixture-attention` | 操作和检查 |
+| --- | --- |
+| `held` | 搜索 `alpha`，选择“需要处理”，重试当前范围，在等待期间改搜 `beta`。加上 `--fixture-finish-on-sheet`，从“重试中”打开明细，确认窗口内结果自动更新。未加此参数时从“监控采集”菜单完成采集。核对 2 成功、0 未成功、2 跳过，关闭摘要后从“更多刷新选项”重开，再从详情和历史返回。核对原四行、顺序、指纹及认证原因，确认没有额外采集。 |
+| `privacy` | 使用 900 × 620 深色窗口。查看后隐藏地址、更换第二台目标并重开。核对可见文案与辅助功能树均未泄露地址和原始诊断，更换后的行没有可操作入口。 |
+| `five` | 使用宽窗，先让一台需处理主机保持忙碌，另一台正在排队时由独立检查提交有效样本。逐台核对成功、失败、忙碌、指纹保护和其他检查恢复，共 1 成功、1 未成功、3 跳过。 |
+| `scale` | 使用 `--fixture-width 1440 --fixture-height 900 --fixture-theme light`。按名称排列的 1,000 台主机中，第 1 台首次超时，第 2 至 400 台需核对指纹，余下 600 台待检测。点击范围重试，等待 1 成功、0 未成功、399 跳过，然后打开明细并滚动。 |
+
+范围重试按钮为 `dashboard.attention.retry`，摘要为 `dashboard.attention.result`。明细标识使用 `dashboard.retry.details.` 前缀。入口为 `open`，面板为 `sheet`，滚动区为 `list`，序号为 `ordinal.1` 至 `ordinal.400`，行和详情按钮分别为 `row.<UUID>`、`detail.<UUID>`。千台夹具首末行 UUID 末段分别为 `000000000001` 和 `000000000400`，共同前缀为 `00000000-0000-4000-8000-`。用 `close` 或 Esc 关闭，在 `dashboard.refresh.options` 中选择 `reopen`。
+
+`testDashboardRetryDetailsMeasureThousandHostOpenAndScroll` 分开测量从首次点击明细到首行按钮可操作的时间，以及从滚轮事件到新的行号完整可见的时间。核对 `SD110_RETRY_UI` 数值和本次结果包中的打开与滚动截图。耗时包含 XCTest 和辅助功能查询往返。目录、查询、缓存及状态更新的四项性能基准另外比较。
 
 ### 1.0.9 候选版仪表盘验收要点
 

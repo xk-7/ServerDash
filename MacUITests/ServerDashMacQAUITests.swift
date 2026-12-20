@@ -1009,6 +1009,293 @@ final class ServerDashMacQAUITests: XCTestCase {
         assertTrace("手动：1,1,1,1,1,1,0,0", in: app)
     }
 
+    func testDashboardRetryDetailsPreserveOriginalRowsAcrossNavigation() {
+        let app = launch(
+            page: "dashboard", width: 1440, height: 900,
+            extraArguments: ["--fixture-attention", "held", "--fixture-monitoring-trace",
+                             "--fixture-finish-on-sheet", "-ApplePersistenceIgnoreState", "YES"]
+        )
+        defer { app.terminate() }
+        assertTrace("手动：1,1,1,1,1,1,0,0", in: app)
+        assertAttentionCount(5, in: app)
+        searchDashboard("alpha", in: app)
+        app.buttons["dashboard.attention.toggle"].firstMatch.click()
+        assertAttentionCount(4, in: app)
+        assertRetryCount(2, in: app)
+        app.buttons["dashboard.attention.retry"].firstMatch.click()
+        assertTrace("手动：2,2,1,1,1,1,0,0", in: app)
+        let summary = app.descendants(matching: .any)["dashboard.attention.result"].firstMatch
+        XCTAssertTrue(waitForLabel("重试中", on: summary, timeout: 5))
+        searchDashboard("beta", in: app)
+        assertAttentionCount(1, in: app)
+        // Showing the sheet releases the held replies. An already presented
+        // sheet must receive the terminal result without a close and reopen.
+        openRetryDetails("重试中", in: app)
+        assertFourRetryRows(in: app)
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(waitForNonExistence(app.sheets.firstMatch))
+        XCTAssertTrue(waitForLabel("成功 2 台 · 未成功 0 台 · 跳过 2 台", on: summary, timeout: 5))
+        let dismiss = retryElement("dismissSummary", in: app)
+        XCTAssertTrue(waitForHittable(dismiss, timeout: 5))
+        dismiss.click()
+        XCTAssertTrue(waitForNonExistence(summary))
+
+        // Both recovered hosts have left the live list. Reopening must use
+        // the original members even after dismissing the inline summary.
+        searchDashboard("alpha", in: app)
+        assertAttentionCount(2, in: app)
+        XCTAssertFalse(card("detail", 1, in: app).exists)
+        reopenRetryDetails(in: app)
+        assertFourRetryRows(in: app)
+        showRetryRow(1, in: app)
+        let detail = retryElement("detail", host: 1, in: app)
+        XCTAssertTrue(waitForHittable(detail, timeout: 5))
+        detail.click()
+        XCTAssertTrue(app.buttons["monitor.refresh"].firstMatch.waitForExistence(timeout: 5))
+        let back = app.buttons["返回仪表盘"].firstMatch
+        XCTAssertTrue(waitForHittable(back, timeout: 5))
+        back.click()
+        assertAttentionCount(2, in: app)
+
+        reopenRetryDetails(in: app)
+        assertFourRetryRows(in: app)
+        showRetryRow(1, in: app)
+        let history = retryElement("history", host: 1, in: app)
+        XCTAssertTrue(waitForHittable(history, timeout: 5))
+        history.click()
+        let sheet = app.sheets.firstMatch
+        XCTAssertTrue(sheet.descendants(matching: .any)["history.chart"].firstMatch.waitForExistence(timeout: 10))
+        sheet.buttons["完成"].firstMatch.click()
+        XCTAssertTrue(waitForNonExistence(sheet))
+        assertTrace("手动：2,2,1,1,1,1,0,0；自动：0,0,0,0,0,0,0,0", in: app)
+        XCTAssertEqual(app.alerts.count, 0)
+    }
+
+    func testDashboardRetryDetailsRespectPrivacyAndChangedTargets() {
+        let app = launchAttention("privacy", width: 900, theme: "dark")
+        defer { app.terminate() }
+        assertWindow(in: app, minimumWidth: 895, minimumHeight: 615)
+        searchDashboard("alpha", in: app)
+        assertAttentionCount(4, in: app)
+        assertRetryCount(2, in: app)
+        app.buttons["dashboard.attention.retry"].firstMatch.click()
+        openRetryDetails("成功 2 台 · 未成功 0 台 · 跳过 2 台", in: app)
+        assertRetryScope(4, summary: "成功 2 台 · 未成功 0 台 · 跳过 2 台", in: app)
+        assertRetryRow(1, contains: ["198.51.100.41", "收到有效新样本"], in: app)
+        XCTAssertTrue(waitForHittable(retryElement("detail", host: 2, in: app), timeout: 5))
+        closeRetryDetails(in: app)
+        monitoringCommand("隐藏地址", in: app)
+        monitoringCommand("更换第二台目标", in: app)
+        reopenRetryDetails(in: app)
+        assertFourRetryRows(in: app)
+        showRetryRow(2, in: app)
+        XCTAssertTrue(waitForLabel("无法确认原目标", on: retryElement("row", host: 2, in: app), timeout: 5))
+        for action in ["detail", "history", "credentials", "trustedHosts"] {
+            XCTAssertFalse(retryElement(action, host: 2, in: app).exists)
+        }
+        XCTAssertTrue(retryElement("detail", host: 1, in: app).exists)
+        let tree = app.sheets.firstMatch.debugDescription
+        for sensitive in ["198.51.100.41", "203.0.113.72", "192.0.2.", "qa-private-"] {
+            XCTAssertFalse(tree.contains(sensitive), "The hidden address or raw diagnostic reached the sheet's AX tree.")
+        }
+        closeRetryDetails(in: app)
+        assertTrace("手动：2,2,1,1,1,1,0,0；自动：0,0,0,0,0,0,0,0", in: app)
+    }
+
+    func testDashboardRetryDetailsSeparateFiveHostOutcomes() {
+        let app = launch(
+            page: "dashboard", width: 1440, height: 900, theme: "dark",
+            extraArguments: ["--fixture-attention", "five", "--fixture-monitoring-trace", "-ApplePersistenceIgnoreState", "YES"]
+        )
+        defer { app.terminate() }
+        // The busy check and three other healthy checks are already running.
+        assertTrace("手动：1,1,2,1,1,2,2,2；自动：0,0,0,0,0,0,0,0", in: app)
+        assertAttentionCount(5, in: app)
+        assertRetryCount(3, in: app)
+        app.buttons["dashboard.attention.retry"].firstMatch.click()
+        let summary = "成功 1 台 · 未成功 1 台 · 跳过 3 台"
+        openRetryDetails(summary, in: app)
+        assertRetryScope(5, summary: summary, in: app)
+        assertRetryRow(1, contains: ["alpha-primary", "成功", "收到有效新样本"], in: app)
+        assertRetryRow(2, contains: ["alpha-replica", "未成功", "采集超时"], in: app)
+        assertRetryRow(3, contains: ["alpha-login", "跳过", "正在刷新，本次未执行"], in: app)
+        assertRetryRow(4, contains: ["alpha-keys", "跳过", "主机指纹已变化"], in: app)
+        assertRetryRow(5, contains: ["beta-worker", "跳过", "其他检查已恢复，本次未执行"], in: app)
+        closeRetryDetails(in: app)
+        monitoringCommand("完成采集", in: app)
+        assertAttentionCount(2, in: app)
+        assertTrace("手动：2,2,2,1,1,2,2,2；自动：0,0,0,0,0,0,0,0", in: app)
+    }
+
+    func testDashboardRetryDetailsMeasureThousandHostOpenAndScroll() throws {
+        let app = launch(
+            page: "dashboard", width: 1440, height: 900,
+            extraArguments: ["--fixture-attention", "scale", "--fixture-monitoring-trace", "-ApplePersistenceIgnoreState", "YES"]
+        )
+        defer { app.terminate() }
+        assertTrace("手动：1；自动：0", in: app)
+        assertAttentionCount(400, in: app)
+        assertRetryCount(1, in: app)
+        app.buttons["dashboard.attention.retry"].firstMatch.click()
+        let result = app.descendants(matching: .any)["dashboard.attention.result"].firstMatch
+        let expected = "成功 1 台 · 未成功 0 台 · 跳过 399 台"
+        XCTAssertTrue(waitForLabel(expected, on: result, timeout: 10))
+        let open = retryElement("open", in: app)
+        let firstAction = retryElement("detail", host: 1, in: app)
+        XCTAssertTrue(waitForHittable(open, timeout: 5))
+        // End-to-end UI times include XCTest's event and AX round trips.
+        // Stop the first clock only when the real first action can be hit.
+        let opening = ContinuousClock.now
+        open.click()
+        XCTAssertTrue(firstAction.waitForExistence(timeout: 10))
+        XCTAssertTrue(waitForHittable(firstAction, timeout: 10))
+        let openMS = elapsedMilliseconds(since: opening)
+        assertRetryScope(400, summary: expected, in: app)
+        assertRetryRow(1, contains: ["QA 0001", "成功", "收到有效新样本"], in: app)
+        let list = retryElement("list", in: app)
+        let before = try visibleRetryOrdinals(in: list)
+        XCTAssertTrue(before.contains(1))
+        attachRetryEvidence(app, name: "retry-1000-open")
+
+        // Use a real wheel event. A new fully visible ordinal and its host
+        // must be on screen. An offscreen AX node is insufficient.
+        let delta = -list.frame.height * 1.5
+        let scrolling = ContinuousClock.now
+        list.scroll(byDeltaX: 0, deltaY: delta)
+        let anchor = try XCTUnwrap(try firstNewRetryOrdinal(in: list, excluding: before))
+        let scrollMS = elapsedMilliseconds(since: scrolling)
+        XCTAssertGreaterThan(anchor, before.max() ?? 0)
+        XCTAssertLessThanOrEqual(anchor, 400)
+        let row = retryElement("row", host: anchor, in: app)
+        XCTAssertTrue(list.frame.intersects(row.frame))
+        XCTAssertTrue(waitForLabel(String(format: "QA %04d", anchor), on: row, timeout: 5))
+        XCTAssertTrue(waitForLabel("主机指纹已变化", on: row, timeout: 5))
+        attachRetryEvidence(app, name: "retry-1000-scroll")
+        closeRetryDetails(in: app)
+        assertTrace("手动：2；自动：0", in: app)
+        let metrics = "SD110_RETRY_UI hosts=1000 rows=400 open_ms=\(openMS) scroll_ms=\(scrollMS) anchor=\(anchor)"
+        print(metrics)
+        let attachment = XCTAttachment(string: metrics)
+        attachment.name = "retry-1000-timing"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
+    private func retryElement(_ part: String, host: Int? = nil, in app: XCUIApplication) -> XCUIElement {
+        let suffix = host.map { String(format: ".00000000-0000-4000-8000-%012d", $0) } ?? ""
+        return app.descendants(matching: .any)["dashboard.retry.details.\(part)\(suffix)"].firstMatch
+    }
+
+    private func openRetryDetails(_ summary: String, in app: XCUIApplication) {
+        let result = app.descendants(matching: .any)["dashboard.attention.result"].firstMatch
+        XCTAssertTrue(waitForLabel(summary, on: result, timeout: 10))
+        let open = retryElement("open", in: app)
+        XCTAssertTrue(waitForHittable(open, timeout: 5))
+        open.click()
+    }
+
+    private func reopenRetryDetails(in app: XCUIApplication) {
+        chooseDashboardMenu("dashboard.refresh.options", item: "上次重试结果", in: app)
+        XCTAssertTrue(app.sheets.firstMatch.waitForExistence(timeout: 5))
+    }
+
+    private func closeRetryDetails(in app: XCUIApplication) {
+        let close = retryElement("close", in: app)
+        XCTAssertTrue(waitForHittable(close, timeout: 5))
+        close.click()
+        XCTAssertTrue(waitForNonExistence(app.sheets.firstMatch))
+    }
+
+    private func assertRetryScope(_ count: Int, summary: String, in app: XCUIApplication) {
+        let sheet = app.sheets.firstMatch
+        XCTAssertTrue(sheet.waitForExistence(timeout: 5))
+        XCTAssertTrue(retryElement("sheet", in: app).waitForExistence(timeout: 5))
+        let scope = retryElement("scope", in: app)
+        XCTAssertTrue(waitForLabel("操作时间", on: scope, timeout: 5))
+        XCTAssertTrue(waitForLabel("原范围 \(count) 台", on: scope, timeout: 5))
+        XCTAssertTrue(waitForLabel(summary, on: retryElement("summary", in: app), timeout: 5))
+        XCTAssertTrue(waitForHittable(retryElement("close", in: app), timeout: 5))
+        XCTAssertTrue(app.windows.firstMatch.frame.insetBy(dx: -2, dy: -2).contains(sheet.frame))
+        XCTAssertFalse(sheet.debugDescription.contains("qa-private-"))
+    }
+
+    private func assertFourRetryRows(in app: XCUIApplication) {
+        assertRetryScope(4, summary: "成功 2 台 · 未成功 0 台 · 跳过 2 台", in: app)
+        assertRetryRow(1, contains: ["alpha-primary", "成功", "收到有效新样本"], in: app)
+        assertRetryRow(2, contains: ["alpha-replica", "成功", "收到有效新样本"], in: app)
+        assertRetryRow(3, contains: ["alpha-login", "跳过", "认证失败"], in: app)
+        XCTAssertTrue(retryElement("credentials", host: 3, in: app).exists)
+        assertRetryRow(4, contains: ["alpha-keys", "跳过", "主机指纹已变化"], in: app)
+        XCTAssertTrue(retryElement("trustedHosts", host: 4, in: app).exists)
+        XCTAssertFalse(retryElement("row", host: 5, in: app).exists)
+    }
+
+    private func assertRetryRow(_ host: Int, contains strings: [String], in app: XCUIApplication) {
+        showRetryRow(host, in: app)
+        let row = retryElement("row", host: host, in: app)
+        let ordinal = retryElement("ordinal.\(host)", in: app)
+        XCTAssertTrue(ordinal.waitForExistence(timeout: 5))
+        XCTAssertTrue(ordinal.frame.minY < row.frame.maxY && ordinal.frame.maxY > row.frame.minY,
+                      "The numbered row must still refer to the original host.")
+        for string in strings {
+            XCTAssertTrue(waitForLabel(string, on: row, timeout: 5), "Expected host \(host) to show \(string).")
+        }
+    }
+
+    private func showRetryRow(_ host: Int, in app: XCUIApplication) {
+        let list = retryElement("list", in: app)
+        XCTAssertTrue(list.waitForExistence(timeout: 5))
+        let row = retryElement("row", host: host, in: app)
+        for _ in 0..<5 {
+            let viewport = list.frame
+            if row.exists, !row.frame.isEmpty {
+                if viewport.minY <= row.frame.minY && row.frame.maxY <= viewport.maxY { return }
+                list.scroll(byDeltaX: 0, deltaY: viewport.midY - row.frame.midY)
+            } else {
+                let direction: CGFloat = host <= 2 ? 1 : -1
+                list.scroll(byDeltaX: 0, deltaY: direction * 0.6 * viewport.height)
+            }
+        }
+        XCTFail("Host \(host) did not become visible in retry details.")
+    }
+
+    private func visibleRetryOrdinals(in list: XCUIElement) throws -> Set<Int> {
+        let prefix = "dashboard.retry.details.ordinal."
+        let root = try list.snapshot()
+        var pending = root.children
+        var visible = Set<Int>()
+        while let element = pending.popLast() {
+            pending.append(contentsOf: element.children)
+            if element.identifier.hasPrefix(prefix), !element.frame.isEmpty,
+               root.frame.contains(element.frame), let index = Int(element.identifier.dropFirst(prefix.count)) {
+                visible.insert(index)
+            }
+        }
+        return visible
+    }
+
+    private func firstNewRetryOrdinal(in list: XCUIElement, excluding previous: Set<Int>) throws -> Int? {
+        let deadline = ContinuousClock.now + .seconds(5)
+        repeat {
+            let current = try visibleRetryOrdinals(in: list)
+            if let anchor = current.subtracting(previous).min() { return anchor }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+        } while ContinuousClock.now < deadline
+        return nil
+    }
+
+    private func elapsedMilliseconds(since start: ContinuousClock.Instant) -> Int64 {
+        let duration = (ContinuousClock.now - start).components
+        return duration.seconds * 1_000 + duration.attoseconds / 1_000_000_000_000_000
+    }
+
+    private func attachRetryEvidence(_ app: XCUIApplication, name: String) {
+        let attachment = XCTAttachment(screenshot: app.screenshot())
+        attachment.name = name
+        attachment.lifetime = .keepAlways
+        add(attachment)
+    }
+
     private func launchAttention(
         _ scenario: String = "mixed", width: Int = 1440, theme: String = "light", trace: Bool = true
     ) -> XCUIApplication {
