@@ -199,16 +199,18 @@ struct MobileServerDetailView: View {
                 )
 
                 Button(action: refresh) {
-                    Label {
+                    MobileMonitoringLabel(
+                        systemImage: "arrow.clockwise",
+                        stackedAlignment: typeSize.isAccessibilitySize ? .center : nil
+                    ) {
                         Text("刷新这台服务器")
                             .font(.body)
                             .lineLimit(nil)
                             .fixedSize(horizontal: false, vertical: true)
                             .monitoringLayoutProbe(.refresh, text: "刷新这台服务器")
-                    } icon: {
-                        Image(systemName: "arrow.clockwise")
                     }
-                    .frame(maxWidth: .infinity, minHeight: 44)
+                    .frame(minWidth: 0, maxWidth: .infinity, minHeight: 44)
+                    .contentShape(Rectangle())
                 }
                 .buttonStyle(.borderedProminent)
                 .accessibilityIdentifier("mobile.monitor.refresh")
@@ -263,9 +265,10 @@ struct MobileServerDetailView: View {
                     }
                 }
             }
-            .padding()
-            .frame(maxWidth: 760)
-            .frame(maxWidth: .infinity)
+            .padding(16)
+            // Allocate the column from the scroll viewport before measuring
+            // its text. Leave height unconstrained so every line can scroll.
+            .containerRelativeFrame(.horizontal) { width, _ in min(width, 760) }
         }
         .background(Color.appGround)
         .navigationTitle(MobileMonitoringPresentation.displayName(
