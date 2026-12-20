@@ -329,6 +329,97 @@ final class MobileMonitorTrustTests: XCTestCase {
         XCTAssertTrue(store.allKeys().isEmpty)
     }
 
+    func testDamagedTrustFileIsNeverPresentedAsFirstUse() async throws {
+        let other = "other.example.test ssh-ed25519 b3RoZXI=\n"
+        let previous = "[monitor.example.test]:2222 ssh-ed25519 b2xk\n"
+        for bytes in [
+            Data((other + previous).utf8) + Data([0xff]),
+            Data((other + "[monitor.example.test]:2222 ssh-ed25519 !broken!\n").utf8)
+        ] {
+            let fixture = makeFixture()
+            let url = fixture.store.knownHostsURL
+            try bytes.write(to: url)
+            try await fixture.batch(.automatic)
+            XCTAssertEqual(fixture.runtime.manualFailures[fixture.server.id], .trustStore)
+            XCTAssertEqual(try Data(contentsOf: url), bytes)
+            XCTAssertNotNil(fixture.start())
+            try await until { fixture.broker.pending != nil || fixture.runtime.refreshingServerIDs.isEmpty }
+            if let unexpected = fixture.broker.pending {
+                XCTFail("An unreadable trust record must not offer first-use approval")
+                fixture.broker.respond(.trustAndStore, requestID: unexpected.id)
+            }
+            try await until { fixture.runtime.refreshingServerIDs.isEmpty }
+            XCTAssertEqual(fixture.prompts, 0)
+            XCTAssertEqual(fixture.runtime.errors[fixture.server.id], .trustStore)
+            XCTAssertEqual(try Data(contentsOf: url), bytes)
+            await fixture.assertActivity(connects: 2, callbacks: 2, commands: 0)
+        }
+    }
+
+    func testTrustFileBecomingUnreadableBeforeAnswerBlocksOnceAndSave() async throws {
+        for decision in [RemoteHostTrustDecision.trustOnce, .trustAndStore] {
+            let fixture = makeFixture()
+            XCTAssertNotNil(fixture.start())
+            let request = try await fixture.waitForPrompt()
+            let bytes = Data([0xc3, 0x28])
+            try bytes.write(to: fixture.store.knownHostsURL)
+            fixture.broker.respond(decision, requestID: request.id)
+            try await until { fixture.runtime.refreshingServerIDs.isEmpty }
+            XCTAssertEqual(fixture.runtime.manualFailures[fixture.server.id], .trustStore)
+            XCTAssertEqual(try Data(contentsOf: fixture.store.knownHostsURL), bytes)
+            await fixture.assertActivity(connects: 1, callbacks: 1, commands: 0)
+        }
+    }
+
+    func testUnreadableFileAtQueueHeadCannotBecomeAFirstUsePrompt() async throws {
+        let fixture = makeFixture()
+        let first = Task { try await fixture.broker.evaluate(fixture.key("first")) }
+        defer { first.cancel() }
+        let visible = try await fixture.waitForPrompt()
+        let check = TrustCheck()
+        let waiting = Task {
+            try await fixture.broker.evaluate(
+                fixture.key("wire"), requestID: UUID(), interactive: true, isCurrent: { check.isCurrent() }
+            )
+        }
+        defer { waiting.cancel() }
+        try await until { check.calls > 0 }
+        // A directory predictably fails a file read even on privileged test hosts.
+        try FileManager.default.createDirectory(at: fixture.store.knownHostsURL, withIntermediateDirectories: false)
+        fixture.broker.respond(.reject, requestID: visible.id)
+        let rejected = try await first.value
+        XCTAssertEqual(rejected, .reject)
+        XCTAssertNil(fixture.broker.pending)
+        if fixture.broker.pending != nil { fixture.broker.rejectAll() }
+        do {
+            _ = try await waiting.value
+            XCTFail("Unreadable storage cannot be treated as an empty trust file")
+        } catch {
+            XCTAssertEqual(error as? MobileMonitoringFailure, .trustStore)
+        }
+        XCTAssertEqual(fixture.prompts, 1)
+    }
+
+    func testRestoredOldKeyRequiresNewExplicitReplacementAndPreservesOtherRows() async throws {
+        let fixture = makeFixture()
+        XCTAssertNotNil(fixture.start())
+        let firstUse = try await fixture.waitForPrompt()
+        XCTAssertFalse(firstUse.changed)
+        let previous = fixture.key("previous")
+        let other = "other.example.test ssh-ed25519 b3RoZXI=\nunrelated.example.test ssh-ed25519 !broken!\n"
+        let restored = Data((other + previous.keyLine + "\n").utf8)
+        try restored.write(to: fixture.store.knownHostsURL)
+        fixture.broker.respond(.trustAndStore, requestID: firstUse.id)
+        try await until { fixture.runtime.refreshingServerIDs.isEmpty }
+        XCTAssertEqual(fixture.runtime.manualFailures[fixture.server.id], .hostKeyChanged)
+        XCTAssertEqual(try Data(contentsOf: fixture.store.knownHostsURL), restored)
+        await fixture.assertActivity(connects: 1, callbacks: 1, commands: 0)
+        try await fixture.answer(.trustAndStore, previous: previous.fingerprint)
+        XCTAssertEqual(fixture.storedFingerprint, fixture.key("wire").fingerprint)
+        XCTAssertTrue(try Data(contentsOf: fixture.store.knownHostsURL).starts(with: other.utf8))
+        await fixture.assertActivity(connects: 2, callbacks: 2, commands: 1)
+    }
+
     func testRetiredValidatorCancelsItsPendingPromptAndRejectsFutureCallbacks() async throws {
         let fixture = makeFixture()
         let key = fixture.key("wire")

@@ -317,6 +317,54 @@ final class TrustedHostStoreTests: XCTestCase {
         )
     }
 
+    func testDamagedKnownHostsCannotBeScannedAsNewOrRewritten() async throws {
+        let config = makeConfig(host: "fixture.example.test", port: 22)
+        let new = SSHHostKeyProbe(
+            host: config.host, port: config.port, algorithm: "ED25519", fingerprint: "unused-by-store",
+            keyLine: "\(config.host) ssh-ed25519 bmV3"
+        )
+        let other = "other.example.test ssh-ed25519 b3RoZXI=\n"
+        for bytes in [
+            Data((other + "\(config.host) ssh-ed25519 b2xk\n").utf8) + Data([0xff]),
+            Data((other + "\(config.host) ssh-ed25519 !broken!\n").utf8)
+        ] {
+            try bytes.write(to: temporaryURL)
+            do {
+                _ = try await store.inspect(config, forceScan: false) { _, _, _ in
+                    XCTFail("Local trust could not be read")
+                    return new
+                }
+                XCTFail("A damaged trust file cannot establish first use")
+            } catch SSHValidationError.hostKeyUnavailable {}
+            for replacing in [false, true] {
+                try bytes.write(to: temporaryURL)
+                XCTAssertThrowsError(try store.trust(new, replacing: replacing))
+                XCTAssertEqual(try Data(contentsOf: temporaryURL), bytes)
+            }
+        }
+    }
+
+    func testTrustWriterRechecksRestoredKeyAndAllowsIdenticalAliasRepair() throws {
+        let host = "fixture.example.test"
+        let initial = Data("[\(host)]:22\tssh-ed25519\tb2xk\n".utf8)
+        try initial.write(to: temporaryURL)
+        let previous = try XCTUnwrap(store.existingFingerprint(host: host, port: 22))
+        let new = SSHHostKeyProbe(
+            host: host, port: 22, algorithm: "ED25519", fingerprint: "unused-by-store",
+            keyLine: "\(host) ssh-ed25519 bmV3"
+        )
+        XCTAssertThrowsError(try store.trust(new))
+        XCTAssertThrowsError(try store.trust(new, replacing: true, expectedFingerprint: "stale"))
+        XCTAssertEqual(try Data(contentsOf: temporaryURL), initial)
+        try store.trust(SSHHostKeyProbe(
+            host: host, port: 22, algorithm: "ED25519", fingerprint: previous,
+            keyLine: "\(host) ssh-ed25519 b2xk"
+        ))
+        XCTAssertTrue(store.hasUsableHostName(host: host, port: 22))
+        try store.trust(new, replacing: true, expectedFingerprint: previous)
+        XCTAssertEqual(store.existingFingerprint(host: host, port: 22), TrustedHostStore.fingerprint(for: new.keyLine))
+    }
+
     func testClassifyUsesStoredFingerprintAsOldValue() throws {
         let old = SSHHostKeyProbe(
             host: "changed.example.com",

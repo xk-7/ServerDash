@@ -102,7 +102,7 @@ final class MobileHostTrustBroker: ObservableObject {
         try Task.checkCancellation()
         guard isCurrent() else { throw CancellationError() }
         let id = UUID()
-        guard let request = prompt(for: presentation, id: id) else { return .trustOnce }
+        guard let request = try prompt(for: presentation, id: id) else { return .trustOnce }
         guard interactive else { throw request.failure }
 
         // Cancellation can arrive off the main actor. Invalidate the answer
@@ -131,8 +131,10 @@ final class MobileHostTrustBroker: ObservableObject {
     }
 
     /// A nil prompt means the exact key from this handshake is already trusted.
-    private func prompt(for presentation: RemoteHostKeyPresentation, id: UUID) -> PendingRequest? {
-        let stored = store.existingKeys(host: presentation.host, port: presentation.port)
+    private func prompt(for presentation: RemoteHostKeyPresentation, id: UUID) throws -> PendingRequest? {
+        guard let stored = try? store.keysForValidation(host: presentation.host, port: presentation.port) else {
+            throw MobileMonitoringFailure.trustStore
+        }
         let fingerprint = presentation.fingerprint
         if stored.contains(where: {
             $0.algorithm == presentation.algorithm && $0.fingerprint == fingerprint
@@ -187,17 +189,19 @@ final class MobileHostTrustBroker: ObservableObject {
 
         // Another prompt or the trusted-hosts editor may have changed this
         // record. Never apply a "save" answer as an implicit replacement.
-        guard let latest = prompt(for: current.presentation, id: current.id) else {
-            current.continuation.resume(returning: .trustOnce)
-            return
-        }
-        guard latest.oldFingerprint == pending.oldFingerprint else {
-            current.continuation.resume(throwing: latest.failure)
-            return
-        }
         do {
+            guard let latest = try prompt(for: current.presentation, id: current.id) else {
+                current.continuation.resume(returning: .trustOnce)
+                return
+            }
+            guard latest.oldFingerprint == pending.oldFingerprint else {
+                current.continuation.resume(throwing: latest.failure)
+                return
+            }
             if decision == .trustAndStore {
-                try store.trust(current.presentation.probe, replacing: pending.changed)
+                try store.trust(
+                    current.presentation.probe, replacing: pending.changed, expectedFingerprint: pending.oldFingerprint
+                )
             }
             current.continuation.resume(returning: decision)
         } catch {
@@ -222,12 +226,16 @@ final class MobileHostTrustBroker: ObservableObject {
             }
             // A preceding decision for the same host can change this prompt
             // from first use to replacement, or make it unnecessary.
-            guard let request = prompt(for: next.presentation, id: next.id) else {
-                next.continuation.resume(returning: .trustOnce)
-                continue
+            do {
+                guard let request = try prompt(for: next.presentation, id: next.id) else {
+                    next.continuation.resume(returning: .trustOnce)
+                    continue
+                }
+                current = next
+                pending = request
+            } catch {
+                next.continuation.resume(throwing: error)
             }
-            current = next
-            pending = request
         }
     }
 }

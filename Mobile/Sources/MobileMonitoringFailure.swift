@@ -63,7 +63,7 @@ enum MobileMonitoringFailure: LocalizedError, Hashable, Sendable {
         switch self {
         case .untrustedHost: "需确认主机身份"
         case .hostKeyChanged: "主机指纹已变化"
-        case .trustStore: "无法保存主机指纹"
+        case .trustStore: "无法读取或保存可信主机记录"
         case .authentication: "凭据未通过认证"
         case .keychain: "钥匙串不可用"
         case .missingCredential: "缺少连接凭据"
