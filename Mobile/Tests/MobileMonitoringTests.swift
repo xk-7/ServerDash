@@ -4,6 +4,45 @@ import XCTest
 
 @MainActor
 final class MobileMonitoringTests: XCTestCase {
+    func testInvalidPrimaryAndFallbackMemoryCannotClearAnAuthenticationHold() async throws {
+        let engine = ControlledMonitorEngine()
+        let runtime = MobileRuntime(engine: engine, trustBroker: isolatedBroker())
+        let host = makeServers(1)[0]
+        let commands = [SSHMonitoringService.remoteCommand, SSHMonitoringService.fallbackRemoteCommand]
+        XCTAssertNotNil(refresh(host, runtime))
+        try await session(0, from: engine).reply(.failure(.authenticationFailed))
+        await eventually { runtime.refreshingServerIDs.isEmpty }
+        XCTAssertEqual(runtime.manualFailures[host.id], .authentication)
+
+        XCTAssertNotNil(refresh(host, runtime))
+        let invalid = try await session(1, from: engine)
+        await invalid.reply(.success("cpu=12\nmem_total_kb=bad\n"), fallback: "serverdash_protocol=1\nmem_total_kb=0\n")
+        await eventually { runtime.refreshingServerIDs.isEmpty }
+        let attempts = await invalid.commands
+        XCTAssertEqual(attempts, commands)
+        XCTAssertEqual(runtime.manualFailures[host.id], .authentication)
+        XCTAssertEqual(runtime.errors[host.id], .collection)
+        XCTAssertEqual(runtime.statuses[host.id], .failed)
+        XCTAssertNil(runtime.snapshots[host.id])
+        XCTAssertNil(host.lastSuccessfulMonitorAt)
+        XCTAssertNil(host.lastConnectedAt)
+        XCTAssertEqual(host.verificationStatus, .unverified)
+        XCTAssertFalse(runtime.canRetryMonitor(host))
+        XCTAssertNil(runtime.refresh(server: host, identities: [], keys: [], routes: [], automatic: true))
+
+        XCTAssertNotNil(refresh(host, runtime))
+        let repaired = try await session(2, from: engine)
+        await repaired.reply(.success("mem_total_kb=bad\n"), fallback: "serverdash_protocol=1\nmem_total_kb=1024\n")
+        await eventually { runtime.refreshingServerIDs.isEmpty }
+        let recovery = await repaired.commands
+        XCTAssertEqual(recovery, commands)
+        XCTAssertEqual(runtime.snapshots[host.id]?.memoryTotalBytes, 1_048_576)
+        XCTAssertEqual(runtime.snapshots[host.id]?.cpuUsage, 0)
+        XCTAssertEqual(runtime.statuses[host.id], .online)
+        XCTAssertNil(runtime.manualFailures[host.id])
+        XCTAssertNotNil(host.lastSuccessfulMonitorAt)
+    }
+
     func testConcurrencyLimitDeduplicationAndQueueDrain() async throws {
         let engine = ControlledMonitorEngine()
         let runtime = MobileRuntime(engine: engine, trustBroker: isolatedBroker(), maxConcurrentMonitors: 2)
@@ -263,6 +302,8 @@ private actor ControlledMonitorEngine: RemoteConnectionEngine {
 
 private actor ControlledMonitorSession: RemoteSession {
     let serverID: UUID
+    private(set) var commands: [String] = []
+    private var fallback: String?
     private(set) var closed = false
     private(set) var hasStartedCommand = false
     private(set) var isClosing = false
@@ -287,6 +328,10 @@ private actor ControlledMonitorSession: RemoteSession {
 
     func execute(_ command: String, timeout: TimeInterval, maxOutputBytes: Int) async throws -> RemoteCommandResult {
         hasStartedCommand = true
+        commands.append(command)
+        if command == SSHMonitoringService.fallbackRemoteCommand, let fallback {
+            return RemoteCommandResult(stdout: Data(fallback.utf8), stderr: Data(), exitCode: 0)
+        }
         if let result { return try result.get() }
         return try await withCheckedThrowingContinuation { waiter = $0 }
     }
@@ -296,6 +341,17 @@ private actor ControlledMonitorSession: RemoteSession {
         let value: Result<RemoteCommandResult, Error> = fail
             ? .failure(RemoteConnectionFailure.unsupported("Fixture failure"))
             : .success(RemoteCommandResult(stdout: Data("cpu=12\nmem_total_kb=1024\n".utf8), stderr: Data(), exitCode: 0))
+        complete(value)
+    }
+
+    func reply(_ first: Result<String, RemoteConnectionFailure>, fallback: String? = nil) {
+        guard result == nil else { return }
+        self.fallback = fallback
+        complete(first.map { RemoteCommandResult(stdout: Data($0.utf8), stderr: Data(), exitCode: 0) }
+            .mapError { $0 as Error })
+    }
+
+    private func complete(_ value: Result<RemoteCommandResult, Error>) {
         result = value
         waiter?.resume(with: value)
         waiter = nil

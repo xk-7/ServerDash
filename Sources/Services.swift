@@ -911,19 +911,27 @@ enum SSHMonitoringService {
     }
 
     static func collect(_ config: ServerConnectionConfig) async throws -> ServerSnapshot {
+        try await collect(serverID: config.id) { command in
+            try await run(config, command: command)
+        }
+    }
+
+    static func collect(
+        serverID: UUID, execute: @Sendable (String) async throws -> String
+    ) async throws -> ServerSnapshot {
         let interval = PerformanceTrace.begin(.monitorCollect)
         defer { PerformanceTrace.end(interval) }
-        if await MonitoringCompatibilityRegistry.shared.requiresFallback(for: config.id) {
-            let output = try await run(config, command: fallbackRemoteCommand)
+        if await MonitoringCompatibilityRegistry.shared.requiresFallback(for: serverID) {
+            let output = try await execute(fallbackRemoteCommand)
             return try MonitoringResponseParser.parse(output)
         }
 
         do {
-            let output = try await run(config, command: remoteCommand)
+            let output = try await execute(remoteCommand)
             return try MonitoringResponseParser.parse(output)
         } catch MonitoringError.invalidResponse {
-            await MonitoringCompatibilityRegistry.shared.markFallbackRequired(for: config.id)
-            let output = try await run(config, command: fallbackRemoteCommand)
+            await MonitoringCompatibilityRegistry.shared.markFallbackRequired(for: serverID)
+            let output = try await execute(fallbackRemoteCommand)
             return try MonitoringResponseParser.parse(output)
         }
     }
@@ -1142,6 +1150,11 @@ enum MonitoringResponseParser {
         }
 
         let memoryTotal = number(values["mem_total_kb"]) * 1024
+        // The fallback prints zero when /proc/meminfo is unavailable. Both
+        // collectors need a usable total before this can count as a sample.
+        guard memoryTotal.isFinite, memoryTotal > 0 else {
+            throw MonitoringError.invalidResponse("")
+        }
         let memoryAvailable = number(values["mem_available_kb"]) * 1024
         let memoryFree = number(values["mem_free_kb"]) * 1024
         let memoryCached = number(values["mem_cached_kb"]) * 1024

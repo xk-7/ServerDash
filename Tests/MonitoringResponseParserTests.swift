@@ -2,6 +2,80 @@ import XCTest
 @testable import ServerDash
 
 final class MonitoringResponseParserTests: XCTestCase {
+    func testRejectsInvalidRequiredMemoryInBothCollectorPayloads() {
+        for total in ["", "  ", "bad", "0", "-1", "NaN", "inf", "-inf", "1e308"] {
+            for prefix in ["cpu=12\n", "serverdash_protocol=1\n"] {
+                let output = "\(prefix)mem_total_kb=\(total)\nmem_available_kb=512\n"
+                XCTAssertThrowsError(try MonitoringResponseParser.parse(output), "Invalid total: \(total)") { error in
+                    guard case MonitoringError.invalidResponse = error else {
+                        return XCTFail("An invalid total must trigger the existing compatibility fallback.")
+                    }
+                }
+            }
+        }
+    }
+
+    func testCollectorVerifiesBothInitialAndCachedFallbackWithoutRequiringCPU() async throws {
+        let id = UUID()
+        let script = CollectorReplies([
+            "cpu=12\nmem_total_kb=bad\n",
+            "serverdash_protocol=1\nmem_total_kb=1024\n",
+            "serverdash_protocol=1\nmem_total_kb=0\n"
+        ])
+        let sample = try await SSHMonitoringService.collect(serverID: id) { try await script.next($0) }
+        XCTAssertEqual(sample.memoryTotalBytes, 1_048_576)
+        XCTAssertEqual(sample.cpuUsage, 0)
+        do {
+            _ = try await SSHMonitoringService.collect(serverID: id) { try await script.next($0) }
+            XCTFail("The cached compatibility path must also reject a zero total.")
+        } catch MonitoringError.invalidResponse {}
+        let calls = await script.commands
+        XCTAssertEqual(calls, [.primary, .fallback, .fallback])
+    }
+
+    #if DEBUG
+    @MainActor
+    func testInvalidCollectorPairCannotRecoverProtectionOrProduceASuccessfulRetryReceipt() async throws {
+        let app = AppState(
+            trustCoordinator: HostTrustCoordinator(
+                inspector: { _, _ in XCTFail("Unexpected host probe"); throw CancellationError() },
+                truster: { _, _ in XCTFail("Unexpected trust write") }
+            ),
+            monitoringClock: SystemMonitoringClock(),
+            terminalRegistry: TerminalSessionRegistry(attachProcess: false),
+            fileServicesEnabled: false, initialRefreshInterval: 0, observeNetwork: false
+        )
+        defer { _ = app.beginShutdownStateTransition() }
+        let held = ServerRecord(name: "Held", host: "held.example.test", username: "test")
+        let retry = ServerRecord(name: "Retry", host: "retry.example.test", username: "test")
+        let hosts = [held, retry]
+        for host in hosts { app.initializeRuntime(for: host, synchronizeMonitoring: false) }
+        await app.reconcileMonitoringMembership()
+        app.testMonitoringCollector = { id, _, _ in
+            throw id == held.id ? ConnectionError.authenticationFailed : ConnectionError.timeout
+        }
+        await app.refreshAll(hosts)
+        XCTAssertEqual(app.attentionClock.attention(for: held.id), .failed(.authentication))
+        let invalid = ["mem_total_kb=bad\n", "serverdash_protocol=1\nmem_total_kb=0\n"]
+        let script = CollectorReplies(invalid + invalid)
+        app.testMonitoringCollector = { id, _, _ in
+            try await SSHMonitoringService.collect(serverID: id) { try await script.next($0) }
+        }
+        await app.refresh(held)
+        XCTAssertEqual(app.attentionClock.attention(for: held.id), .failed(.authentication))
+        let generation = try XCTUnwrap(app.monitoringGeneration(for: retry))
+        let outcomes = await app.retryMonitoring(batch: .init(serverIDs: [retry.id], generations: [retry.id: generation]))
+        XCTAssertEqual(outcomes, [retry.id: .failure(.invalidResponse)])
+        let calls = await script.commands
+        XCTAssertEqual(calls, [.primary, .fallback, .primary, .fallback])
+        for host in hosts {
+            XCTAssertFalse(app.runtime(for: host).renderState.hasSnapshot)
+            XCTAssertNil(host.lastSuccessfulMonitorAt)
+            XCTAssertNil(host.lastConnectedAt)
+        }
+    }
+    #endif
+
     func testParsesLinuxMonitoringPayload() throws {
         let payload = """
         cpu=17.50
@@ -247,5 +321,23 @@ final class MonitoringResponseParserTests: XCTestCase {
         XCTAssertEqual(process.terminationStatus, 0, error)
         XCTAssertTrue(output.contains("cpu="), output)
         XCTAssertTrue(output.contains("core=0|"), output)
+    }
+}
+
+private actor CollectorReplies {
+    enum Command { case primary, fallback }
+    private(set) var commands: [Command] = []
+    private var outputs: [String]
+
+    init(_ outputs: [String]) { self.outputs = outputs }
+
+    func next(_ command: String) throws -> String {
+        guard !outputs.isEmpty else { throw MonitoringError.commandFailed("Unexpected extra command") }
+        switch command {
+        case SSHMonitoringService.remoteCommand: commands.append(.primary)
+        case SSHMonitoringService.fallbackRemoteCommand: commands.append(.fallback)
+        default: throw MonitoringError.commandFailed("Unexpected collector command")
+        }
+        return outputs.removeFirst()
     }
 }
