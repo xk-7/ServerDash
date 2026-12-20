@@ -667,6 +667,59 @@ final class MobileMonitorConfigurationTests: XCTestCase {
         XCTAssertEqual(f.passwords[f.first.id], "current")
     }
 
+    func testServerDraftRejectsPasswordOnlyRotationBeforeMovingOrOverwritingCredential() throws {
+        for separateContext in [false, true] {
+            for overwrite in [false, true] {
+                let f = try fixture()
+                let context = separateContext ? ModelContext(f.container) : f.context
+                let record = try XCTUnwrap(context.fetch(FetchDescriptor<ServerRecord>()).first { $0.id == f.first.id })
+                var stale = MobileServerDraft(record)
+                if overwrite { stale.password = "stale" }
+                else { stale.host = "different.test" }
+                var pendingOther = MobileServerDraft(f.other)
+                var rotation = MobileServerDraft(f.first)
+                rotation.password = "current"
+                try rotation.save(f.first, in: f.context, runtime: f.runtime, storage: f.storage)
+                XCTAssertThrowsError(try stale.save(record, in: context, runtime: f.runtime, storage: f.storage))
+                XCTAssertEqual(f.passwords[f.first.id], "current")
+                XCTAssertEqual(record.host, "first.test")
+                let fresh = ModelContext(f.container)
+                XCTAssertEqual(try fresh.fetch(FetchDescriptor<ServerRecord>()).first { $0.id == f.first.id }?.host, "first.test")
+                pendingOther.notes = "unrelated"
+                try pendingOther.save(f.other, in: f.context, runtime: f.runtime, storage: f.storage)
+                XCTAssertEqual(f.other.notes, "unrelated")
+            }
+        }
+    }
+
+    func testSharedPasswordOnlyRotationRejectsOldIdentityAndConsumerDrafts() throws {
+        for separateContext in [false, true] {
+            for overwrite in [false, true] {
+                let f = try fixture(shared: true)
+                let context = separateContext ? ModelContext(f.container) : f.context
+                let identity = try XCTUnwrap(context.fetch(FetchDescriptor<IdentityRecord>()).first)
+                let consumer = try XCTUnwrap(context.fetch(FetchDescriptor<ServerRecord>()).first { $0.id == f.first.id })
+                var stale = MobileIdentityDraft(identity)
+                if overwrite { stale.password = "stale" }
+                else { stale.username = "different-login" }
+                var oldConsumer = MobileServerDraft(consumer)
+                oldConsumer.host = "different.test"
+                var rotation = MobileIdentityDraft(f.identity)
+                rotation.password = "current"
+                try rotation.save(f.identity, in: f.context, runtime: f.runtime, storage: f.storage)
+                XCTAssertThrowsError(try stale.save(identity, in: context, runtime: f.runtime, storage: f.storage))
+                XCTAssertThrowsError(try oldConsumer.save(consumer, in: context, runtime: f.runtime, storage: f.storage))
+                XCTAssertEqual(f.passwords[f.identity.id], "current")
+                let fresh = ModelContext(f.container)
+                XCTAssertEqual(try fresh.fetch(FetchDescriptor<IdentityRecord>()).first?.username, "tester")
+                let servers = try fresh.fetch(FetchDescriptor<ServerRecord>())
+                XCTAssertTrue(servers.allSatisfy { $0.username == "tester" })
+                XCTAssertEqual(servers.first { $0.id == f.first.id }?.host, "first.test")
+                XCTAssertEqual(servers.first { $0.id == f.other.id }?.host, "other.test")
+            }
+        }
+    }
+
     func testReentrantEditorAndNewerCredentialAreNeverOverwritten() throws {
         let f = try fixture(shared: true)
         let account = f.identity.id

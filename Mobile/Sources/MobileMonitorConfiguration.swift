@@ -192,6 +192,28 @@ enum MobilePasswordCredential {
     }
 }
 
+/// A password-only edit changes no destination fields. Capture the account
+/// revisions when the form opens, including a server's shared identity.
+/// Check them only before this save starts writing its own marker and secret.
+private struct MobileDraftPasswordRevisions {
+    private let values: [String: UInt64]
+
+    init(account: UUID?, shared: UUID? = nil) {
+        var versions: [String: UInt64] = [:]
+        for case let id? in [account, shared] {
+            let key = CredentialRevisionLedger.keychainKey(id.uuidString)
+            versions[key] = CredentialRevisionLedger.shared.revision(key)
+        }
+        values = versions
+    }
+
+    func validate() throws {
+        for (key, revision) in values where CredentialRevisionLedger.shared.revision(key) != revision {
+            throw MobileEditorError.changed
+        }
+    }
+}
+
 /// SwiftData rollback can clear hasChanges while an already displayed model
 /// still exposes the draft's values. Restore those exact objects as well.
 @MainActor
@@ -231,7 +253,8 @@ struct MobileEditorStorage {
     @MainActor
     fileprivate func commit(
         in context: ModelContext, runtime: MobileRuntime, affected: [ServerRecord],
-        credentialID: UUID, original: MobileEditorTarget?, password: String?, apply: (MobileEditorChanges) -> Void
+        credentialID: UUID, original: MobileEditorTarget?, revisions: MobileDraftPasswordRevisions,
+        password: String?, apply: (MobileEditorChanges) -> Void
     ) throws {
         // A synchronous save notification can re-enter another editor even
         // on the main actor. Keep both the account and model transaction private.
@@ -240,6 +263,7 @@ struct MobileEditorStorage {
         defer { Self.activeAccounts.remove(credentialID) }
         guard Self.activeContexts.insert(contextID).inserted else { throw MobileEditorError.changed }
         defer { Self.activeContexts.remove(contextID) }
+        try revisions.validate()
         if let original, try !original.matchesSavedRecord(id: credentialID, in: context) {
             throw MobileEditorError.changed
         }
@@ -251,6 +275,8 @@ struct MobileEditorStorage {
         if !affected.isEmpty {
             runtime.invalidateMonitorConfiguration(serverIDs: Set(affected.map(\.id)))
         }
+        // Saving pending edits or notifying observers can run synchronous callbacks.
+        try revisions.validate()
         let changes = MobileEditorChanges()
         // New records have a fresh, unreferenced account. Populate it before
         // inserting the model so a failed write never leaves a partial record.
@@ -330,6 +356,7 @@ struct MobileEditorStorage {
 
 struct MobileServerDraft {
     private let original: MobileEditorTarget?
+    private let revisions: MobileDraftPasswordRevisions
     var name: String
     var host: String
     var port: Int
@@ -344,6 +371,7 @@ struct MobileServerDraft {
 
     init(_ server: ServerRecord?) {
         original = server.map(MobileEditorTarget.init)
+        revisions = MobileDraftPasswordRevisions(account: server?.id, shared: server?.identityID)
         name = server?.name ?? ""
         host = server?.host ?? ""
         port = server?.port ?? 22
@@ -386,7 +414,7 @@ struct MobileServerDraft {
         let pausing = value.enableDashboardMonitor && !enableDashboardMonitor
         try storage.commit(
             in: context, runtime: runtime, affected: server != nil && changed ? [value] : [],
-            credentialID: value.id, original: original, password: replacement
+            credentialID: value.id, original: original, revisions: revisions, password: replacement
         ) { changes in
             changes.set(value, \.name, cleanName)
             changes.set(value, \.host, cleanHost)
@@ -406,6 +434,7 @@ struct MobileServerDraft {
 
 struct MobileIdentityDraft {
     private let original: MobileEditorTarget?
+    private let revisions: MobileDraftPasswordRevisions
     var name: String
     var username: String
     var authentication: AuthenticationMethod
@@ -415,6 +444,7 @@ struct MobileIdentityDraft {
 
     init(_ identity: IdentityRecord?) {
         original = identity.map(MobileEditorTarget.init)
+        revisions = MobileDraftPasswordRevisions(account: identity?.id)
         name = identity?.name ?? ""
         username = identity?.username ?? ""
         authentication = identity?.authentication ?? .password
@@ -448,7 +478,7 @@ struct MobileIdentityDraft {
         let affected = changed ? try context.fetch(query) : []
         try storage.commit(
             in: context, runtime: runtime, affected: affected, credentialID: id,
-            original: original, password: replacement
+            original: original, revisions: revisions, password: replacement
         ) { changes in
             changes.set(value, \.name, cleanName)
             changes.set(value, \.username, login)
