@@ -293,6 +293,133 @@ final class MonitoringRetryAppStateTests: XCTestCase {
         XCTAssertEqual(probe.ids, hosts.map(\.id) + [first.id, other.id])
     }
 
+    func testPersistedSharedKeySelectionRejectsQueuedAndRunningRetriesBeforeObserver() async throws {
+        let running = server(), queued = server()
+        let hosts = [running, queued]
+        let selection = try SavedKeySelection(hosts)
+        let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 1_000))
+        let probe = RetryAppProbe()
+        let app = await makeApp(probe, servers: hosts, clock: clock)
+        defer { probe.close(); _ = app.beginShutdownStateTransition() }
+        app.applyResolvedConfigs(selection.resolved)
+        for host in hosts {
+            probe.results[host.id] = .failure(.timeout)
+            await app.refresh(host)
+            clock.advance(by: 1)
+        }
+        let batch = try detailedBatch(hosts, in: app)
+        probe.hold.insert(running.id)
+        let retry = Task { await app.retryMonitoring(batch: batch) }
+        defer { retry.cancel() }
+        try await wait { probe.isWaiting(running.id) && app.isRefreshing(queued) }
+        XCTAssertEqual(probe.ids, [running.id, queued.id, running.id])
+
+        // Neither key account changes. The identity editor has saved the new
+        // selection, but the window's onChange has not delivered its configs.
+        try selection.replaceKey()
+        probe.finish(running.id, with: .success(sample(9)))
+        clock.advance(by: 1)
+        await app.reconcileMonitoringMembership()
+        let outcomes = await retry.value
+        XCTAssertEqual(outcomes[running.id], .skipped(.discarded))
+        XCTAssertEqual(outcomes[queued.id], .skipped(.targetChanged))
+        XCTAssertEqual(probe.ids, [running.id, queued.id, running.id])
+        for host in hosts {
+            XCTAssertNil(host.lastSuccessfulMonitorAt)
+            XCTAssertEqual(app.attentionClock.attention(for: host.id), .failed(.timeout))
+            XCTAssertFalse(app.isRefreshing(host))
+        }
+    }
+
+    func testReopenedRetryCannotOfferActionsForASavedSharedKeyChangeBeforeObserver() async throws {
+        let host = server()
+        let selection = try SavedKeySelection([host])
+        let probe = RetryAppProbe()
+        let app = await makeApp(probe, servers: [host])
+        defer { probe.close(); _ = app.beginShutdownStateTransition() }
+        app.applyResolvedConfigs(selection.resolved)
+        probe.results[host.id] = .failure(.timeout)
+        await app.refresh(host)
+        let scope = DashboardAttentionScope(inputs: [DashboardServerMetadataInput(server: host)], indices: [0])
+        var state = DashboardRetryState()
+        let batch = try XCTUnwrap(state.begin(
+            scope: scope, monitoring: "all", servers: [host], clock: app.attentionClock,
+            generation: { app.monitoringGeneration(for: $0) }
+        ))
+        probe.results[host.id] = .success(sample(2))
+        state.finish(batch, outcomes: await app.retryMonitoring(batch: batch))
+        state.dismissSummary()
+        let row = try XCTUnwrap(state.latest?.rows.first)
+        XCTAssertEqual(row.outcome, .success)
+        let destination = DashboardRetryDestination(batchID: batch.id, serverID: host.id, action: .history)
+        XCTAssertNotNil(destination.resolve(
+            in: state.latest, server: host, generation: app.confirmedMonitoringGeneration(for: host),
+            hideIPInformation: false
+        ))
+
+        try selection.replaceKey()
+        let reopened = DashboardRetryRowPresentation(
+            row: row, server: host, generation: app.monitoringGeneration(for: host), hideIPInformation: false
+        )
+        XCTAssertTrue(reopened.actions.isEmpty)
+        XCTAssertNil(destination.resolve(
+            in: state.latest, server: host, generation: app.confirmedMonitoringGeneration(for: host),
+            hideIPInformation: false
+        ))
+        XCTAssertFalse(selection.container.mainContext.hasChanges)
+        XCTAssertEqual(probe.ids, [host.id, host.id])
+        app.applyResolvedConfigs(selection.resolved)
+        let newGeneration = try XCTUnwrap(app.monitoringGeneration(for: host))
+        XCTAssertNotEqual(newGeneration, batch.generations[host.id])
+        XCTAssertFalse(row.matches(generation: newGeneration))
+    }
+
+    @MainActor private struct SavedKeySelection {
+        let container: ModelContainer
+        let hosts: [ServerRecord]
+        let keys: [SSHKeyRecord]
+        let identity: IdentityRecord
+
+        init(_ hosts: [ServerRecord]) throws {
+            container = try PersistenceController.makeInMemoryContainer()
+            self.hosts = hosts
+            keys = ["K1", "K2"].map {
+                SSHKeyRecord(name: $0, filePath: "", algorithm: "ssh-ed25519",
+                             fingerprint: $0, storageMode: .imported, hasPassphrase: false)
+            }
+            identity = IdentityRecord(name: "Shared", username: "operator", authentication: .privateKey,
+                                      sshKeyID: keys[0].id)
+            let context = container.mainContext
+            for key in keys { context.insert(key) }
+            context.insert(identity)
+            for host in hosts {
+                host.identityID = identity.id
+                context.insert(host)
+            }
+            ConnectionConfigResolver.synchronize(servers: hosts, identities: [identity], keys: keys)
+            try context.save()
+        }
+
+        var resolved: [UUID: ServerConnectionConfig] {
+            Dictionary(uniqueKeysWithValues: hosts.map { host in
+                (host.id, ConnectionConfigResolver.resolve(server: host, identities: [identity], keys: keys))
+            })
+        }
+
+        func replaceKey() throws {
+            let before = hosts.map(\.connectionConfig)
+            let revisions = resolved.mapValues(MonitoringRetryTargetVersion.revisions)
+            identity.sshKeyID = keys[1].id
+            identity.updatedAt = .now
+            ConnectionConfigResolver.synchronize(servers: hosts, identities: [identity], keys: keys)
+            try container.mainContext.save()
+            let saved = try ModelContext(container).fetch(FetchDescriptor<IdentityRecord>())
+            XCTAssertEqual(saved.first?.sshKeyID, keys[1].id)
+            XCTAssertEqual(hosts.map(\.connectionConfig), before)
+            XCTAssertEqual(resolved.mapValues(MonitoringRetryTargetVersion.revisions), revisions)
+        }
+    }
+
     func testKeyMaterialChangedAfterReservationIsCheckedBeforeDispatchAndAtCommit() async throws {
         let key = SSHKeyRecord(
             name: "test", filePath: "", algorithm: "ssh-ed25519",

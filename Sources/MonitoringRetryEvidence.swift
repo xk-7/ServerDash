@@ -1,4 +1,5 @@
 import Foundation
+import SwiftData
 
 /// One transient receipt per submitted row. The submitting task and its
 /// reservation share it until the coordinator settles that row. No retained
@@ -57,6 +58,31 @@ extension ServerConnectionConfig {
             && host == server.host.trimmingCharacters(in: .whitespacesAndNewlines)
             && port == server.port && username == server.username.trimmingCharacters(in: .whitespacesAndNewlines)
             && authentication == server.authentication && privateKeyPath == server.privateKeyPath
+    }
+
+    /// Imported keys share an empty path. Selecting another existing key
+    /// changes neither the server fields nor either keychain revision.
+    @MainActor
+    func matchesStoredMonitoringIdentity(_ server: ServerRecord) -> Bool {
+        guard let identityID = server.identityID, let context = server.modelContext else { return true }
+        do {
+            let identities = try context.fetch(FetchDescriptor<IdentityRecord>(
+                predicate: #Predicate { $0.id == identityID }
+            ))
+            guard identities.count == 1, let identity = identities.first, !identity.isDeleted,
+                  !identityReferenceMissing, identity.sshKeyID == sshKeyID else { return false }
+            var keys: [SSHKeyRecord] = []
+            if let keyID = identity.sshKeyID {
+                keys = try context.fetch(FetchDescriptor<SSHKeyRecord>(predicate: #Predicate { $0.id == keyID }))
+                guard keys.count == 1, keys.first?.isDeleted == false else { return false }
+            }
+            let current = ConnectionConfigResolver.resolve(server: server, identities: identities, keys: keys)
+            return current.username == username && current.authentication == authentication
+                && current.privateKeyPath == privateKeyPath && current.usesImportedKey == usesImportedKey
+                && current.hasPassphrase == hasPassphrase
+        } catch {
+            return false
+        }
     }
 
     /// A local key's implicit account and the editor's explicit host UUID

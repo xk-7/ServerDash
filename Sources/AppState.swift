@@ -1698,7 +1698,8 @@ final class AppState: ObservableObject {
     }
 
     /// Identity tokens are created only for hosts participating in a retry.
-    /// No model fetches, connections or publications are required for a row.
+    /// A shared identity can change before its observer updates the cache.
+    /// Checking it here also protects rows reopened during that interval.
     func monitoringGeneration(for server: ServerRecord) -> UInt64? {
         guard !server.isDeleted, serverRecords[server.id] === server else { return nil }
         return monitoringGeneration(for: server.id)
@@ -1753,6 +1754,10 @@ final class AppState: ObservableObject {
         guard !didShutdown, !removedServerIDs.contains(id), !machinesBeingDeleted.contains(id),
               let server = serverRecords[id], !server.isDeleted,
               let config = configs[id], config.matchesMonitoringRecord(server) else { return nil }
+        guard config.matchesStoredMonitoringIdentity(server) else {
+            retryTargetVersions[id] = nil
+            return nil
+        }
         return (server, config)
     }
 
