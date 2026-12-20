@@ -187,9 +187,12 @@ final class MobileMonitoringLayoutTests: XCTestCase {
         let scroll = try XCTUnwrap(contentScrollView(in: view))
         let prefix = "monitor-\(Int(size.width))-\(type.isAccessibilitySize ? "large" : "default")-\(detail ? "detail" : "card")"
         let insets = scroll.adjustedContentInset
+        // Convert every initial frame before scrolling changes the coordinate transform.
+        var initialContentFrames: [MobileMonitoringLayoutPart: CGRect] = [:]
         let fields = parts.map { part -> String in
             guard let value = values[part] else { return "\(part)=missing" }
             let inContent = scroll.convert(value.frame, from: view)
+            initialContentFrames[part] = inContent
             return "\(part)=\(value.localSize.width),\(value.frame.minX),\(value.frame.width),\(value.frame.height) "
                 + "\(part)_y=\(inContent.minY),\(inContent.maxY)"
         }.joined(separator: " ")
@@ -214,7 +217,7 @@ final class MobileMonitoringLayoutTests: XCTestCase {
         var scrolled = false
         for part in parts {
             let value = try XCTUnwrap(values[part])
-            let inContent = scroll.convert(value.frame, from: view)
+            let inContent = try XCTUnwrap(initialContentFrames[part])
             XCTAssertGreaterThanOrEqual(inContent.minY, -1)
             XCTAssertLessThanOrEqual(inContent.maxY, scroll.contentSize.height + 1)
             assertFullText(value, part: part, type: type, width: size.width)
