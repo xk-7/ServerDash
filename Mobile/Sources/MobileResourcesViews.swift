@@ -418,14 +418,14 @@ struct MobileTrustedHostsView: View {
 
     private var keys: [TrustedHostRow] {
         _ = revision
-        return TrustedHostStore.allKeys().compactMap(TrustedHostRow.init)
+        return TrustedHostFileStore.production.rows()
     }
 
     var body: some View {
         List {
             ForEach(keys) { key in
                 VStack(alignment: .leading, spacing: 5) {
-                    Text(key.host).font(.headline)
+                    Text(key.lookupHost).font(.headline)
                     Text("\(key.algorithm) · \(key.fingerprint)")
                         .font(.caption.monospaced())
                         .foregroundStyle(.secondary)
@@ -435,7 +435,7 @@ struct MobileTrustedHostsView: View {
                 .swipeActions {
                     Button("移除", role: .destructive) {
                         do {
-                            try TrustedHostStore.remove(host: key.host, port: key.port)
+                            try TrustedHostFileStore.production.remove(key)
                             revision = UUID()
                         } catch {
                             errorMessage = error.localizedDescription
@@ -458,27 +458,5 @@ struct MobileTrustedHostsView: View {
             get: { errorMessage != nil },
             set: { if !$0 { errorMessage = nil } }
         )) { Button("好") {} } message: { Text(errorMessage ?? "") }
-    }
-}
-
-private struct TrustedHostRow: Identifiable {
-    let host: String
-    let port: Int
-    let algorithm: String
-    let fingerprint: String
-    var id: String { "\(host):\(port):\(algorithm)" }
-
-    init?(_ value: (algorithm: String, fingerprint: String, line: String)) {
-        guard let marker = value.line.split(separator: " ").first.map(String.init) else { return nil }
-        if marker.hasPrefix("["), let separator = marker.lastIndex(of: "]") {
-            host = String(marker[marker.index(after: marker.startIndex)..<separator])
-            let portText = marker[marker.index(separator, offsetBy: 2)...]
-            port = Int(portText) ?? 22
-        } else {
-            host = marker.split(separator: ",").first.map(String.init) ?? marker
-            port = 22
-        }
-        algorithm = TrustedHostStore.algorithmDisplayName(value.algorithm)
-        fingerprint = value.fingerprint
     }
 }

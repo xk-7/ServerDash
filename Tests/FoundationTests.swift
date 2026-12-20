@@ -365,6 +365,69 @@ final class TrustedHostStoreTests: XCTestCase {
         XCTAssertEqual(store.existingFingerprint(host: host, port: 22), TrustedHostStore.fingerprint(for: new.keyLine))
     }
 
+    func testCatalogDeletionKeepsOtherAliasesPortsAlgorithmsAndFingerprints() throws {
+        let context = try makeCatalogContext()
+        let keyLine = "a ssh-ed25519 bmV3"
+        let record = TrustedHostKey(
+            host: "a", port: 22, algorithm: "ED25519",
+            fingerprint: try XCTUnwrap(TrustedHostStore.fingerprint(for: keyLine)), keyLine: keyLine
+        )
+        context.insert(record)
+        try context.save()
+        let prefix = "# header\r\n\r\n[a]:2222\tssh-ed25519\tbmV3\r\n"
+        let suffix = "\tssh-ed25519\tbmV3 note\r\na ssh-rsa bmV3\na ssh-ed25519 b2xk\nb ssh-rsa b2xk"
+        try Data((prefix + "  alias,A,[a]:22,[a]:2223" + suffix).utf8).write(to: temporaryURL)
+
+        let deletion = try TrustedHostCatalog.Deletion(record, store: store)
+        try deletion.confirm(in: context)
+
+        XCTAssertEqual(try Data(contentsOf: temporaryURL), Data((prefix + "  alias,[a]:2223" + suffix).utf8))
+        XCTAssertTrue(try context.fetch(FetchDescriptor<TrustedHostKey>()).isEmpty)
+    }
+
+    func testCatalogDeletionRejectsUnresolvedAmbiguousOrChangedSelectionWithoutDeletingRecord() throws {
+        let context = try makeCatalogContext()
+        let keyLine = "[a]:2222\tssh-ed25519\tbmV3"
+        let record = TrustedHostKey(
+            host: "a", port: 2222, algorithm: "ED25519",
+            fingerprint: try XCTUnwrap(TrustedHostStore.fingerprint(for: keyLine)), keyLine: keyLine
+        )
+        context.insert(record)
+        try context.save()
+        let other = "a ssh-rsa b2xk\n"
+        for candidate in [
+            "[a]:bad ssh-ed25519 bmV3", "[b]:2222 ssh-ed25519 bmV3", "[a]:2222 ssh-rsa bmV3",
+            "[a]:2222 ssh-ed25519 b2xk", "\(keyLine)\n\(keyLine)"
+        ] {
+            let bytes = Data((other + candidate).utf8)
+            try bytes.write(to: temporaryURL)
+            XCTAssertThrowsError(try TrustedHostCatalog.Deletion(record, store: store))
+            XCTAssertEqual(try Data(contentsOf: temporaryURL), bytes)
+        }
+        let original = Data((other + keyLine).utf8)
+        try original.write(to: temporaryURL)
+        let deletion = try TrustedHostCatalog.Deletion(record, store: store)
+        record.port = 22
+        XCTAssertThrowsError(try deletion.confirm(in: context))
+        XCTAssertEqual(try Data(contentsOf: temporaryURL), original)
+        record.port = 2222
+        let changed = Data((other + "[a]:2222 ssh-ed25519 b2xk").utf8)
+        try changed.write(to: temporaryURL)
+        XCTAssertThrowsError(try deletion.confirm(in: context))
+        XCTAssertEqual(try Data(contentsOf: temporaryURL), changed)
+        XCTAssertEqual(try context.fetch(FetchDescriptor<TrustedHostKey>()).map(\.id), [record.id])
+
+        try original.write(to: temporaryURL)
+        try TrustedHostCatalog.Deletion(record, store: store).confirm(in: context)
+        XCTAssertEqual(try Data(contentsOf: temporaryURL), Data(other.utf8))
+        XCTAssertTrue(try context.fetch(FetchDescriptor<TrustedHostKey>()).isEmpty)
+    }
+
+    private func makeCatalogContext() throws -> ModelContext {
+        let configuration = ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)
+        return ModelContext(try ModelContainer(for: TrustedHostKey.self, configurations: configuration))
+    }
+
     func testClassifyUsesStoredFingerprintAsOldValue() throws {
         let old = SSHHostKeyProbe(
             host: "changed.example.com",

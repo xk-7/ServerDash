@@ -6,7 +6,7 @@ struct TrustedHostsView: View {
     @Environment(\.modelContext) private var modelContext
     @Query(sort: \TrustedHostKey.host) private var hosts: [TrustedHostKey]
     @State private var errorMessage: String?
-    @State private var hostPendingDeletion: TrustedHostKey?
+    @State private var hostPendingDeletion: TrustedHostCatalog.Deletion?
 
     var body: some View {
         GeometryReader { geometry in
@@ -48,11 +48,13 @@ struct TrustedHostsView: View {
             )
         ) {
             Button("删除记录", role: .destructive) {
-                guard let host = hostPendingDeletion else { return }
-                try? TrustedHostStore.remove(host: host.host, port: host.port)
-                modelContext.delete(host)
-                try? modelContext.save()
-                hostPendingDeletion = nil
+                guard let deletion = hostPendingDeletion else { return }
+                defer { hostPendingDeletion = nil }
+                do {
+                    try deletion.confirm(in: modelContext)
+                } catch {
+                    errorMessage = error.localizedDescription
+                }
             }
         }
         .alert("无法更新可信主机", isPresented: Binding(
@@ -93,7 +95,13 @@ struct TrustedHostsView: View {
                 Menu {
                     Button("替换为扫描结果") { replace(host) }
                     Divider()
-                    Button("删除", role: .destructive) { hostPendingDeletion = host }
+                    Button("删除", role: .destructive) {
+                        do {
+                            hostPendingDeletion = try TrustedHostCatalog.Deletion(host)
+                        } catch {
+                            errorMessage = error.localizedDescription
+                        }
+                    }
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
@@ -136,6 +144,29 @@ struct TrustedHostsView: View {
 }
 
 enum TrustedHostCatalog {
+    struct Deletion {
+        private let host: TrustedHostKey
+        private let row: TrustedHostRow
+        private let store: TrustedHostFileStore
+
+        init(_ host: TrustedHostKey, store: TrustedHostFileStore = .production) throws {
+            let matches = store.rows().filter { $0.matches(host) }
+            guard matches.count == 1, let row = matches.first else { throw TrustedHostRow.unavailable }
+            self.host = host
+            self.row = row
+            self.store = store
+        }
+
+        func confirm(in context: ModelContext) throws {
+            guard host.modelContext === context, !host.isDeleted, row.matches(host) else {
+                throw TrustedHostRow.unavailable
+            }
+            try store.remove(row)
+            context.delete(host)
+            try context.save()
+        }
+    }
+
     static func upsert(probe: SSHHostKeyProbe, in context: ModelContext) {
         let existing = try? context.fetch(
             FetchDescriptor<TrustedHostKey>()

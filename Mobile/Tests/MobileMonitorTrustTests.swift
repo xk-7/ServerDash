@@ -84,6 +84,60 @@ final class MobileMonitorTrustTests: XCTestCase {
         }
     }
 
+    func testTrustedHostRemovalUsesSelectedTabSeparatedPortAndKeepsUnrelatedRows() async throws {
+        let store = makeFixture().store
+        let header = "# header\r\n\r\n"
+        let selected = "[a]:2222\tssh-ed25519\tbmV3\r\n"
+        let others = "a,[a]:22 ssh-rsa b2xk\n[a]:2222 ssh-rsa bmV3\n[a]:2222 \tssh-ed25519 b2xk\nb\tssh-ed25519\tbmV3"
+        try Data((header + selected + others).utf8).write(to: store.knownHostsURL)
+        let originalDefault = try XCTUnwrap(store.existingFingerprint(host: "a", port: 22))
+        let rows = store.rows()
+        XCTAssertEqual(rows.count, 5)
+        XCTAssertEqual(Set(rows.map(\.id)).count, rows.count)
+        XCTAssertEqual(rows.last?.lookupHost, "b")
+        let row = try XCTUnwrap(rows.first)
+        XCTAssertEqual(row.host, "a")
+        XCTAssertEqual(row.port, 2222)
+        XCTAssertEqual(row.lookupHost, "[a]:2222")
+        XCTAssertEqual(row.algorithm, "ED25519")
+        XCTAssertEqual(row.fingerprint, TrustedHostStore.fingerprint(for: selected))
+        try store.remove(row)
+        let expected = Data((header + others).utf8)
+        XCTAssertEqual(try Data(contentsOf: store.knownHostsURL), expected)
+        XCTAssertEqual(store.existingFingerprint(host: "a", port: 22), originalDefault)
+        XCTAssertThrowsError(try store.remove(row))
+        XCTAssertEqual(try Data(contentsOf: store.knownHostsURL), expected)
+
+        let defaultLine = "a,[a]:22 ssh-rsa b2xk\n"
+        try Data((selected + defaultLine).utf8).write(to: store.knownHostsURL)
+        try store.remove(XCTUnwrap(store.rows().first))
+        XCTAssertEqual(store.rows().map(\.port), [22])
+        XCTAssertEqual(store.rows().first?.fingerprint, originalDefault)
+        XCTAssertEqual(try Data(contentsOf: store.knownHostsURL), Data(defaultLine.utf8))
+    }
+
+    func testTrustedHostRemovalSkipsMalformedTargetsAndPreservesOtherAliases() async throws {
+        let store = makeFixture().store
+        let invalid = [
+            "[a]", "[a]:", "[a]:0", "[a]:65536", "[a]:bad", "[a]:22x", "[]:22", "a:2222",
+            "[a]:bad,a", "a,,b", "|1|hash|host", "*.test", "!a,b"
+        ].map { "\($0) ssh-ed25519 bmV3\n" }.joined()
+        let prefix = invalid + "a ssh-rsa b2xk\n2001:db8::1 ssh-ed25519 bmV3\n"
+        let original = prefix + "[a]:2222,[2001:db8::1]:2222\tssh-ed25519\tbmV3 # alias"
+        try Data(original.utf8).write(to: store.knownHostsURL)
+        let rows = store.rows()
+        XCTAssertEqual(rows.map(\.lookupHost), ["a", "2001:db8::1", "[a]:2222", "[2001:db8::1]:2222"])
+        let row = try XCTUnwrap(rows.last)
+        try store.remove(row)
+        let remaining = Data((prefix + "[a]:2222\tssh-ed25519\tbmV3 # alias").utf8)
+        XCTAssertEqual(try Data(contentsOf: store.knownHostsURL), remaining)
+        let stale = try XCTUnwrap(store.rows().last)
+        let corrupted = remaining + Data([0xff])
+        try corrupted.write(to: store.knownHostsURL)
+        XCTAssertThrowsError(try store.remove(stale))
+        XCTAssertEqual(try Data(contentsOf: store.knownHostsURL), corrupted)
+    }
+
     func testPausedSingleHostCanRejectTrustOnceThenSaveWithoutEnablingMonitoring() async throws {
         let fixture = makeFixture()
         let server = fixture.server

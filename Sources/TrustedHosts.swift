@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import SwiftData
 
@@ -35,6 +36,76 @@ final class TrustedHostKey {
 
     var lookupHost: String {
         port == 22 ? host : "[\(host)]:\(port)"
+    }
+}
+
+/// One concrete endpoint on one known_hosts line. The original line and its
+/// position distinguish duplicate keys and let a stale selection fail closed.
+struct TrustedHostRow: Identifiable, Hashable {
+    let host: String
+    let port: Int
+    let rawAlgorithm: String
+    let fingerprint: String
+    fileprivate let line: String
+    fileprivate let position: Int
+
+    var id: Self { self }
+    var algorithm: String { TrustedHostStore.algorithmDisplayName(rawAlgorithm) }
+    var lookupHost: String { port == 22 ? host : "[\(host)]:\(port)" }
+
+    func matches(_ record: TrustedHostKey) -> Bool {
+        guard host.caseInsensitiveCompare(record.host) == .orderedSame, port == record.port,
+              algorithm == record.algorithm || rawAlgorithm == record.algorithm,
+              fingerprint == record.fingerprint else { return false }
+        // The catalog stores the original probe, before default-port aliases
+        // and whitespace are normalized in the file.
+        return Self.rows(in: record.keyLine, position: 0).contains {
+            $0.host.caseInsensitiveCompare(host) == .orderedSame && $0.port == port &&
+                $0.rawAlgorithm == rawAlgorithm && $0.fingerprint == fingerprint
+        }
+    }
+
+    fileprivate static func rows(in line: String, position: Int) -> [Self] {
+        guard let key = TrustedHostStore.parsedKey(from: line),
+              let names = line.split(whereSeparator: \.isWhitespace).first else { return [] }
+        var rows: [Self] = []
+        var seen = Set<String>()
+        for name in names.split(separator: ",", omittingEmptySubsequences: false) {
+            // Patterns, hashes and malformed aliases cannot be safely split.
+            guard let (host, port) = endpoint(name) else { return [] }
+            guard seen.insert("[\(host.lowercased())]:\(port)").inserted else { continue }
+            rows.append(Self(
+                host: host, port: port, rawAlgorithm: key.algorithm, fingerprint: key.fingerprint,
+                line: line, position: position
+            ))
+        }
+        return rows
+    }
+
+    private static func endpoint(_ marker: Substring) -> (String, Int)? {
+        let host: Substring
+        let port: Int
+        if marker.hasPrefix("[") {
+            guard let separator = marker.range(of: "]:"),
+                  let value = UInt16(marker[separator.upperBound...]), value != 0,
+                  marker[separator.upperBound...] == String(value) else { return nil }
+            host = marker[marker.index(after: marker.startIndex)..<separator.lowerBound]
+            port = Int(value)
+        } else {
+            host = marker
+            port = 22
+        }
+        guard !host.isEmpty, !host.contains(where: { "[]|*?!#@\\\0".contains($0) }) else { return nil }
+        if host.contains(":") {
+            var address = in6_addr()
+            let literal = host.prefix { $0 != "%" }
+            guard inet_pton(AF_INET6, String(literal), &address) == 1 else { return nil }
+        }
+        return (String(host), port)
+    }
+
+    static var unavailable: SSHValidationError {
+        .hostKeyUnavailable("无法确认选中的可信主机记录，请刷新后重试。")
     }
 }
 
@@ -77,6 +148,15 @@ final class TrustedHostFileStore: @unchecked Sendable {
 
     func allKeys() -> [(algorithm: String, fingerprint: String, line: String)] {
         locked { TrustedHostStore.allKeys(at: knownHostsURL) }
+    }
+
+    func rows() -> [TrustedHostRow] {
+        locked {
+            guard let contents = try? TrustedHostStore.readContents(at: knownHostsURL) else { return [] }
+            return contents.split(whereSeparator: \.isNewline).enumerated().flatMap { index, line in
+                TrustedHostRow.rows(in: String(line), position: index)
+            }
+        }
     }
 
     func existingFingerprint(host: String, port: Int) -> String? {
@@ -151,9 +231,9 @@ final class TrustedHostFileStore: @unchecked Sendable {
         }
     }
 
-    func remove(host: String, port: Int) throws {
+    func remove(_ row: TrustedHostRow) throws {
         try locked {
-            try TrustedHostStore.remove(host: host, port: port, at: knownHostsURL)
+            try TrustedHostStore.remove(row, at: knownHostsURL)
         }
     }
 
@@ -206,7 +286,7 @@ enum TrustedHostStore {
         TrustedHostFileStore.production.existingKeys(host: host, port: port)
     }
 
-    private static func readContents(at url: URL) throws -> String? {
+    fileprivate static func readContents(at url: URL) throws -> String? {
         do {
             return try String(contentsOf: url, encoding: .utf8)
         } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
@@ -411,20 +491,45 @@ enum TrustedHostStore {
         )
     }
 
-    static func remove(host: String, port: Int) throws {
-        try TrustedHostFileStore.production.remove(host: host, port: port)
+    fileprivate static func remove(_ row: TrustedHostRow, at knownHostsURL: URL) throws {
+        guard let contents = try readContents(at: knownHostsURL) else { throw TrustedHostRow.unavailable }
+        let updated = try removingAliases(host: row.host, port: row.port, from: contents, selected: row)
+        try updated.write(to: knownHostsURL, atomically: true, encoding: .utf8)
     }
 
-    fileprivate static func remove(host: String, port: Int, at knownHostsURL: URL) throws {
-        guard FileManager.default.fileExists(atPath: knownHostsURL.path) else { return }
-        let contents = try String(contentsOf: knownHostsURL, encoding: .utf8)
-        let filtered = contents
-            .split(whereSeparator: \.isNewline)
-            .map(String.init)
-            .filter { !matches(host: host, port: port, line: $0) }
-            .joined(separator: "\n")
-        try (filtered + (filtered.isEmpty ? "" : "\n"))
-            .write(to: knownHostsURL, atomically: true, encoding: .utf8)
+    /// Replacement and alias repair detach the endpoint from every old key.
+    /// Explicit removal applies only to the selected line. Preserve every
+    /// other alias, key, comment and line ending verbatim.
+    private static func removingAliases(
+        host: String, port: Int, from contents: String, selected: TrustedHostRow? = nil
+    ) throws -> String {
+        let markers = hostMarkers(host, port: port).map { $0.lowercased() }
+        var result = ""
+        var cursor = contents.startIndex
+        for (position, line) in contents.split(whereSeparator: \.isNewline).enumerated() {
+            if let selected, selected.position != position { continue }
+            let raw = String(line)
+            guard matches(host: host, port: port, line: raw) else { continue }
+            guard let names = line.split(whereSeparator: \.isWhitespace).first,
+                  let target = TrustedHostRow.rows(in: raw, position: position).first(where: {
+                      $0.host.lowercased() == host.lowercased() && $0.port == port
+                  }) else { throw TrustedHostRow.unavailable }
+            if let selected, target != selected || !line.utf8.elementsEqual(selected.line.utf8) {
+                throw TrustedHostRow.unavailable
+            }
+            let remaining = names.split(separator: ",").filter { !markers.contains($0.lowercased()) }
+            if remaining.isEmpty {
+                result += contents[cursor..<line.startIndex]
+                cursor = line.endIndex == contents.endIndex ? line.endIndex : contents.index(after: line.endIndex)
+            } else {
+                result += contents[cursor..<names.startIndex]
+                result += remaining.joined(separator: ",")
+                cursor = names.endIndex
+            }
+        }
+        if selected != nil, cursor == contents.startIndex { throw TrustedHostRow.unavailable }
+        result += contents[cursor...]
+        return result
     }
 
     static func normalizedKeyLine(_ line: String, host: String, port: Int) -> String {
@@ -436,7 +541,7 @@ enum TrustedHostStore {
         return "\(ordered.joined(separator: ",")) \(fields[1]) \(fields[2])"
     }
 
-    private static func parsedKey(from line: String) -> (algorithm: String, fingerprint: String, line: String)? {
+    fileprivate static func parsedKey(from line: String) -> (algorithm: String, fingerprint: String, line: String)? {
         guard !line.hasPrefix("#") else { return nil }
         let fields = line.split(whereSeparator: \.isWhitespace)
         guard fields.count >= 3, let digest = fingerprint(for: line) else { return nil }
