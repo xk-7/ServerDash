@@ -1700,11 +1700,17 @@ final class AppState: ObservableObject {
         _ = await submitMonitoring(ids, scope: failedOnly ? .failed : .all)
     }
 
-    /// The caller freezes the ordered intersection of the current filters at click time.
-    /// A later filter or selection change cannot expand this request.
+    /// A card retry has no dashboard batch to display, but it needs the same
+    /// target proof at reservation, dispatch and completion as a range retry.
     @discardableResult
-    func retryMonitoring(serverIDs: [UUID]) async -> [UUID: Bool] {
-        await submitMonitoring(serverIDs, scope: .attention)
+    func retryMonitoring(serverIDs: [UUID], generations: [UUID: UInt64] = [:]) async -> [UUID: Bool] {
+        let inspection = serverIDs.count > 1 ? MonitoringRetryInspection() : nil
+        var evidence: [UUID: MonitoringRetryEvidence] = [:]
+        for id in serverIDs where evidence[id] == nil {
+            let version = generations[id] ?? monitoringGeneration(for: id, inspecting: inspection)
+            evidence[id] = MonitoringRetryEvidence(generation: version)
+        }
+        return await submitMonitoring(serverIDs, scope: .attention, evidence: evidence)
     }
 
     /// Identity tokens are created only for hosts participating in a retry.

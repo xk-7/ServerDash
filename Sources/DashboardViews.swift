@@ -211,8 +211,9 @@ struct DashboardOverviewView: View {
                                 onSelect: { onSelect(server) },
                                 onOpenTerminal: { onOpenTerminal(server) },
                                 onRetry: {
+                                    guard let generation = appState.monitoringGeneration(for: server) else { return }
                                     let id = server.id
-                                    Task { await appState.retryMonitoring(serverIDs: [id]) }
+                                    Task { await appState.retryMonitoring(serverIDs: [id], generations: [id: generation]) }
                                 },
                                 onCheckCredentials: { onCheckCredentials(server) },
                                 onReviewTrustedHosts: { onReviewTrustedHosts(server) },

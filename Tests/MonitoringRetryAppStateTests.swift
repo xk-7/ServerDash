@@ -450,6 +450,79 @@ final class MonitoringRetryAppStateTests: XCTestCase {
         }
     }
 
+    func testCardRetryConfirmsSharedKeyAtDispatchAndBeforeWritingHistory() async throws {
+        enum Change: CaseIterable { case beforeRetry, afterClick, queued, returningSample, returningFailure, unchanged }
+        for change in Change.allCases {
+            let host = server()
+            let selection = try SavedKeySelection([host])
+            let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 1_000))
+            let probe = RetryAppProbe()
+            let history = MacMonitoringHistoryService(container: selection.container, clock: clock)
+            let app = await makeApp(probe, servers: [host], clock: clock, history: history)
+            defer { probe.close(); _ = app.beginShutdownStateTransition() }
+            app.applyResolvedConfigs(selection.resolved)
+            let prior = sample(1, cpu: 13)
+            app.applyValidatedSnapshot(prior, to: host)
+            probe.results[host.id] = .failure(.timeout)
+            await app.refresh(host)
+            XCTAssertEqual(app.attentionClock.attention(for: host.id), .failed(.timeout))
+            let connected = host.lastConnectedAt
+            let fresh = sample(9, cpu: 79)
+            probe.results[host.id] = .success(fresh)
+            if change == .beforeRetry { try selection.replaceKey() }
+            let captured: [UUID: UInt64]
+            if change == .afterClick || change == .unchanged {
+                captured = [host.id: try XCTUnwrap(app.monitoringGeneration(for: host))]
+                if change == .afterClick {
+                    try selection.replaceKey()
+                    app.applyResolvedConfigs(selection.resolved)
+                }
+            } else {
+                captured = [:]
+            }
+            if change != .queued { clock.advance(by: 1) }
+            if change == .returningSample || change == .returningFailure { probe.hold.insert(host.id) }
+
+            // Leave observation pending except when testing an observer that
+            // ran between the button press and the start of its async task.
+            let retry = Task {
+                if captured.isEmpty { return await app.retryMonitoring(serverIDs: [host.id]) }
+                return await app.retryMonitoring(serverIDs: [host.id], generations: captured)
+            }
+            defer { retry.cancel() }
+            switch change {
+            case .queued:
+                try await wait { app.isRefreshing(host) }
+                try selection.replaceKey()
+                clock.advance(by: 1)
+                await app.reconcileMonitoringMembership()
+            case .returningSample, .returningFailure:
+                try await wait { probe.isWaiting(host.id) }
+                try selection.replaceKey()
+                probe.finish(host.id, with: change == .returningSample ? .success(fresh) : .failure(.authenticationFailed))
+            case .beforeRetry, .afterClick, .unchanged:
+                break
+            }
+            let results = await retry.value
+            let unchanged = change == .unchanged
+            let dispatched = change != .beforeRetry && change != .afterClick && change != .queued
+            XCTAssertEqual(probe.ids, Array(repeating: host.id, count: dispatched ? 2 : 1), "\(change)")
+            XCTAssertEqual(results, unchanged ? [host.id: true] : [:], "\(change)")
+            XCTAssertFalse(app.isRefreshing(host))
+            XCTAssertEqual(app.attentionClock.attention(for: host.id), unchanged ? .healthy : .failed(.timeout))
+            XCTAssertEqual(app.snapshot(for: host).cpuUsage, unchanged ? fresh.cpuUsage : prior.cpuUsage)
+            let expected = unchanged ? [prior.capturedAt, fresh.capturedAt] : [prior.capturedAt]
+            XCTAssertEqual(app.history(for: host).map(\.date), expected, "\(change)")
+            try selection.container.mainContext.save()
+            let reader = ModelContext(selection.container)
+            let saved = try XCTUnwrap(reader.fetch(FetchDescriptor<ServerRecord>()).first)
+            XCTAssertEqual(saved.lastSuccessfulMonitorAt, expected.last)
+            if !unchanged { XCTAssertEqual(saved.lastConnectedAt, connected) }
+            let samples = try reader.fetch(FetchDescriptor<MonitoringSampleRecord>())
+            XCTAssertEqual(samples.map(\.capturedAt).sorted(), expected, "\(change)")
+        }
+    }
+
     func testReopenedRetryCannotOfferActionsForASavedSharedKeyChangeBeforeObserver() async throws {
         let host = server()
         let selection = try SavedKeySelection([host])
@@ -1404,7 +1477,8 @@ final class MonitoringRetryAppStateTests: XCTestCase {
         servers: [ServerRecord],
         clock: any MonitoringClock = SystemMonitoringClock(),
         interval: TimeInterval = 0,
-        trust: HostTrustCoordinator? = nil
+        trust: HostTrustCoordinator? = nil,
+        history: MacMonitoringHistoryService? = nil
     ) async -> AppState {
         let app = AppState(
             trustCoordinator: trust ?? HostTrustCoordinator(
@@ -1414,6 +1488,7 @@ final class MonitoringRetryAppStateTests: XCTestCase {
             monitoringClock: clock,
             terminalRegistry: TerminalSessionRegistry(attachProcess: false),
             fileServicesEnabled: false,
+            monitoringHistoryService: history,
             initialRefreshInterval: interval,
             observeNetwork: false
         )
