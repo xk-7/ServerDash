@@ -360,6 +360,342 @@ final class MobileMonitorConfigurationTests: XCTestCase {
         XCTAssertFalse(f.context.hasChanges)
     }
 
+    func testModelAndPasswordRestoreFailureNeverExposeReplacementToOriginalServer() async throws {
+        try await checkDoubleFailure(shared: false)
+    }
+
+    func testSharedIdentityDoubleFailureProtectsEveryConsumerAcrossReload() async throws {
+        try await checkDoubleFailure(shared: true)
+    }
+
+    private func checkDoubleFailure(shared: Bool) async throws {
+        let f = try fixture(shared: shared)
+        let account = shared ? f.identity.id : f.first.id
+        let consumers = shared ? [f.first, f.second] : [f.first]
+        let time = Date(timeIntervalSince1970: 100)
+        f.passwords[account] = "original"
+        if shared {
+            let key = SSHKeyRecord(name: "fixture", filePath: "", algorithm: "test", fingerprint: "test",
+                                   storageMode: .imported)
+            f.context.insert(key)
+            f.identity.authentication = .keyThenPassword
+            f.identity.sshKeyID = key.id
+        }
+        let keys = try f.context.fetch(FetchDescriptor<SSHKeyRecord>())
+        for server in consumers {
+            server.authentication = f.identity.authentication
+            server.lastSuccessfulMonitorAt = time
+            server.verificationStatus = .monitorReady
+        }
+        try f.context.save()
+        for server in consumers { f.start(server, automatic: true, keys: keys) }
+        f.start(f.other)
+        let running = try await f.command(0)
+        var storage = f.storage
+        let write = storage.writePassword
+        var sawReplacement = false
+        var attemptedRestore = false
+        storage.writePassword = { value, id in
+            if value == "original" {
+                attemptedRestore = true
+                throw EditTestError.rejected
+            }
+            if value == "replacement" { sawReplacement = true }
+            try write(value, id)
+        }
+        storage.save = { _ in throw EditTestError.rejected }
+        if shared {
+            var edit = MobileIdentityDraft(f.identity)
+            edit.username = "new-login"
+            edit.password = "replacement"
+            XCTAssertThrowsError(try edit.save(f.identity, in: f.context, runtime: f.runtime, storage: storage))
+        } else {
+            var edit = MobileServerDraft(f.first)
+            edit.host = "new.test"
+            edit.password = "replacement"
+            XCTAssertThrowsError(try edit.save(f.first, in: f.context, runtime: f.runtime, storage: storage))
+        }
+        XCTAssertTrue(attemptedRestore)
+        XCTAssertFalse(sawReplacement)
+        XCTAssertTrue(f.passwords[account]?.isEmpty == true)
+        XCTAssertEqual(f.runtime.refreshingServerIDs, [f.other.id])
+        await running.finish(shared ? .authentication : .sample)
+        let unaffected = try await f.command(1)
+        XCTAssertEqual(unaffected.config.id, f.other.id)
+        await unaffected.finish()
+        try await waitUntil { f.runtime.refreshingServerIDs.isEmpty }
+        XCTAssertEqual(f.runtime.statuses[f.other.id], .online)
+        for server in consumers {
+            XCTAssertEqual(server.lastSuccessfulMonitorAt, time)
+            XCTAssertEqual(server.verificationStatus, .monitorReady)
+            XCTAssertNil(f.runtime.statuses[server.id])
+            XCTAssertNil(f.runtime.errors[server.id])
+            XCTAssertNil(f.runtime.snapshots[server.id])
+        }
+        let reloaded = ModelContext(f.container)
+        let records = try reloaded.fetch(FetchDescriptor<ServerRecord>()).filter { $0.id != f.other.id }
+        let identity = try XCTUnwrap(reloaded.fetch(FetchDescriptor<IdentityRecord>()).first)
+        let reloadedKeys = try reloaded.fetch(FetchDescriptor<SSHKeyRecord>())
+        XCTAssertEqual(identity.username, "tester")
+        XCTAssertEqual(records.first { $0.id == f.first.id }?.host, "first.test")
+        XCTAssertTrue(records.allSatisfy { $0.username == "tester" })
+
+        // New runtimes have no in-memory hold. Each origin must independently
+        // stop at the production credential gate before a transport starts.
+        let targets = records.filter { ($0.identityID ?? $0.id) == account }
+        XCTAssertEqual(targets.count, consumers.count)
+        let engine = EditorCredentialEngine { f.passwords[$0] }
+        let runtime = MobileRuntime(engine: engine, trustBroker: MobileHostTrustBroker(store: f.store))
+        for automatic in [true, false] {
+            let fresh = MobileRuntime(engine: engine, trustBroker: MobileHostTrustBroker(store: f.store))
+            await fresh.refreshAll(servers: targets, identities: [identity], keys: reloadedKeys, routes: [], automatic: automatic)
+            for server in targets { XCTAssertEqual(fresh.manualFailures[server.id], .missingCredential) }
+        }
+        for server in targets {
+            XCTAssertNotNil(runtime.refresh(server: server, identities: [identity], keys: reloadedKeys, routes: []))
+        }
+        try await waitUntil { runtime.refreshingServerIDs.isEmpty }
+        for server in targets { XCTAssertEqual(runtime.manualFailures[server.id], .missingCredential) }
+        let attempts = await engine.attempts
+        let connected = await engine.connected
+        XCTAssertEqual(attempts, targets.count * 3)
+        XCTAssertTrue(connected.isEmpty)
+
+        if shared {
+            var repair = MobileIdentityDraft(identity)
+            repair.password = "repaired"
+            try repair.save(identity, in: reloaded, runtime: runtime, storage: f.storage)
+        } else {
+            let server = try XCTUnwrap(targets.first)
+            var repair = MobileServerDraft(server)
+            repair.password = "repaired"
+            try repair.save(server, in: reloaded, runtime: runtime, storage: f.storage)
+        }
+        await runtime.refreshAll(servers: targets, identities: [identity], keys: reloadedKeys, routes: [], automatic: true)
+        let beforeConfirmation = await engine.attempts
+        XCTAssertEqual(beforeConfirmation, attempts)
+        for server in targets {
+            XCTAssertEqual(runtime.manualFailures[server.id], .configurationChanged)
+            XCTAssertNotNil(runtime.refresh(server: server, identities: [identity], keys: reloadedKeys, routes: []))
+        }
+        try await waitUntil { runtime.refreshingServerIDs.isEmpty }
+        for server in targets {
+            XCTAssertNil(runtime.manualFailures[server.id])
+            XCTAssertEqual(runtime.statuses[server.id], .online)
+        }
+        let repaired = await engine.connected
+        XCTAssertEqual(Set(repaired), Set(targets.map(\.id)))
+    }
+
+    func testEmptyPasswordBlocksBothPasswordModesButDoesNotDisableKeyOnlyLogin() throws {
+        let f = try fixture()
+        for authentication in [AuthenticationMethod.password, .keyThenPassword] {
+            f.first.authentication = authentication
+            let config = f.first.connectionConfig
+            XCTAssertThrowsError(try MobilePasswordCredential.read(for: config) { _ in "" }) { error in
+                XCTAssertEqual(error as? RemoteConnectionFailure, .missingCredential)
+            }
+            XCTAssertThrowsError(try MobilePasswordCredential.read(for: config) { _ in throw EditTestError.rejected })
+            XCTAssertEqual(try MobilePasswordCredential.read(for: config) { _ in "valid" }, "valid")
+            if authentication == .keyThenPassword {
+                XCTAssertNil(try MobilePasswordCredential.read(for: config) { _ in nil })
+            } else {
+                XCTAssertThrowsError(try MobilePasswordCredential.read(for: config) { _ in nil })
+            }
+        }
+        f.first.authentication = .privateKey
+        XCTAssertNil(try MobilePasswordCredential.read(for: f.first.connectionConfig) { _ in
+            XCTFail("Private-key-only authentication must not look up a password")
+            return nil
+        })
+    }
+
+    func testMarkerWriteOrVerificationFailureCannotCommitANewDestination() throws {
+        for failure in ["write", "partial", "unchanged", "read"] {
+            let f = try fixture()
+            let id = f.first.id
+            f.passwords[id] = "original"
+            var draft = MobileServerDraft(f.first)
+            draft.host = "new.test"
+            draft.password = "replacement"
+            var storage = f.storage
+            let write = storage.writePassword
+            storage.writePassword = { value, account in
+                if value.isEmpty {
+                    if failure == "write" { throw EditTestError.rejected }
+                    if failure == "unchanged" { return }
+                    try write(value, account)
+                    if failure == "partial" { throw EditTestError.rejected }
+                } else {
+                    XCTAssertEqual(value, "original")
+                    try write(value, account)
+                }
+            }
+            var reads = 0
+            storage.readPassword = { account in
+                reads += 1
+                if failure == "read", reads == 2 { throw EditTestError.rejected }
+                return f.passwords[account]
+            }
+            storage.save = { _ in XCTFail("Model saved without first disabling the credential") }
+            XCTAssertThrowsError(try draft.save(f.first, in: f.context, runtime: f.runtime, storage: storage))
+            XCTAssertEqual(f.first.host, "first.test")
+            XCTAssertEqual(f.passwords[id], "original")
+            XCTAssertFalse(f.context.hasChanges)
+        }
+    }
+
+    func testFinalWriteFailureCompensatesModelBeforeReenablingOriginalPassword() throws {
+        let f = try fixture()
+        let id = f.first.id
+        f.passwords[id] = "original"
+        let time = Date(timeIntervalSince1970: 100)
+        f.first.lastSuccessfulMonitorAt = time
+        var draft = MobileServerDraft(f.first)
+        draft.host = "new.test"
+        draft.password = "replacement"
+        var saves = 0
+        var storage = f.storage
+        storage.save = { context in
+            XCTAssertTrue(f.passwords[id]?.isEmpty == true)
+            try context.save()
+            saves += 1
+        }
+        let write = storage.writePassword
+        storage.writePassword = { value, account in
+            if value == "replacement" {
+                XCTAssertEqual(saves, 1)
+                throw EditTestError.rejected
+            }
+            if value == "original" { XCTAssertEqual(saves, 2) }
+            try write(value, account)
+        }
+        XCTAssertThrowsError(try draft.save(f.first, in: f.context, runtime: f.runtime, storage: storage))
+        XCTAssertEqual(saves, 2)
+        XCTAssertEqual(f.first.host, "first.test")
+        XCTAssertEqual(f.first.lastSuccessfulMonitorAt, time)
+        XCTAssertEqual(f.passwords[id], "original")
+        let stored = try ModelContext(f.container).fetch(FetchDescriptor<ServerRecord>())
+        XCTAssertEqual(stored.first { $0.id == id }?.host, "first.test")
+    }
+
+    func testUncertainFinalWriteAndFailedCompensationNeverRestoreOldDestination() throws {
+        for failure in ["unreadable", "committed", "compensation"] {
+            let f = try fixture(shared: true)
+            let id = f.identity.id
+            f.passwords[id] = "original"
+            var draft = MobileIdentityDraft(f.identity)
+            draft.username = "new-login"
+            draft.password = "replacement"
+            var storage = f.storage
+            let write = storage.writePassword
+            var attempted = false
+            storage.writePassword = { value, account in
+                XCTAssertNotEqual(value, "original")
+                if value == "replacement" {
+                    attempted = true
+                    if failure != "compensation" { try write(value, account) }
+                    throw EditTestError.rejected
+                }
+                try write(value, account)
+            }
+            storage.readPassword = { account in
+                if attempted, failure == "unreadable" { throw EditTestError.rejected }
+                return f.passwords[account]
+            }
+            storage.save = { context in
+                if attempted { throw EditTestError.rejected }
+                try context.save()
+            }
+            XCTAssertThrowsError(try draft.save(f.identity, in: f.context, runtime: f.runtime, storage: storage))
+            XCTAssertTrue(attempted)
+            XCTAssertEqual(f.identity.username, "new-login")
+            XCTAssertEqual(f.first.username, "new-login")
+            XCTAssertEqual(f.second.username, "new-login")
+            XCTAssertEqual(f.other.username, "tester")
+            XCTAssertEqual(f.passwords[id], failure == "compensation" ? "" : "replacement")
+            let reload = ModelContext(f.container)
+            XCTAssertEqual(try reload.fetch(FetchDescriptor<IdentityRecord>()).first?.username, "new-login")
+            let consumers = try reload.fetch(FetchDescriptor<ServerRecord>()).filter { $0.identityID == id }
+            XCTAssertEqual(consumers.count, 2)
+            XCTAssertTrue(consumers.allSatisfy { $0.username == "new-login" })
+        }
+    }
+
+    func testNewServerAndIdentityNeverLeavePartialModelsAfterWriteOrSaveFailure() throws {
+        let f = try fixture()
+        var server = MobileServerDraft(nil)
+        server.host = "new.test"
+        server.username = "login"
+        server.password = "new"
+        var identity = MobileIdentityDraft(nil)
+        identity.name = "New"
+        identity.username = "login"
+        identity.password = "new"
+        for failDuringWrite in [true, false] {
+            var storage = f.storage
+            let write = storage.writePassword
+            storage.writePassword = { value, id in
+                try write(value, id)
+                if failDuringWrite { throw EditTestError.rejected }
+            }
+            storage.save = { _ in throw EditTestError.rejected }
+            XCTAssertThrowsError(try server.save(nil, in: f.context, runtime: f.runtime, storage: storage))
+            XCTAssertThrowsError(try identity.save(nil, in: f.context, runtime: f.runtime, storage: storage))
+            XCTAssertTrue(f.passwords.isEmpty)
+            XCTAssertFalse(f.context.hasChanges)
+            XCTAssertEqual(try f.context.fetchCount(FetchDescriptor<ServerRecord>()), 3)
+            XCTAssertEqual(try f.context.fetchCount(FetchDescriptor<IdentityRecord>()), 1)
+        }
+    }
+
+    func testOldEditorCannotMoveANewerPasswordBackToItsOriginalTarget() throws {
+        let f = try fixture()
+        var sameContext = MobileServerDraft(f.first)
+        sameContext.notes = "metadata"
+        let secondContext = ModelContext(f.container)
+        let old = try XCTUnwrap(secondContext.fetch(FetchDescriptor<ServerRecord>()).first { $0.id == f.first.id })
+        var stale = MobileServerDraft(old)
+        stale.password = "old"
+        var updated = MobileServerDraft(f.first)
+        updated.host = "replacement.test"
+        updated.password = "current"
+        try updated.save(f.first, in: f.context, runtime: f.runtime, storage: f.storage)
+        XCTAssertThrowsError(try sameContext.save(f.first, in: f.context, runtime: f.runtime, storage: f.storage))
+        XCTAssertThrowsError(try stale.save(old, in: secondContext, runtime: f.runtime, storage: f.storage))
+        XCTAssertEqual(f.first.host, "replacement.test")
+        XCTAssertEqual(f.passwords[f.first.id], "current")
+    }
+
+    func testReentrantEditorAndNewerCredentialAreNeverOverwritten() throws {
+        let f = try fixture(shared: true)
+        let account = f.identity.id
+        f.passwords[account] = "original"
+        var draft = MobileIdentityDraft(f.identity)
+        draft.username = "new-login"
+        draft.password = "replacement"
+        var storage = f.storage
+        var reentered = false
+        let write = storage.writePassword
+        storage.writePassword = { value, id in
+            if value.isEmpty {
+                reentered = true
+                var nested = MobileIdentityDraft(f.identity)
+                nested.password = "other"
+                XCTAssertThrowsError(try nested.save(f.identity, in: f.context, runtime: f.runtime, storage: f.storage))
+            }
+            try write(value, id)
+        }
+        storage.save = { context in
+            try context.save()
+            f.passwords[account] = "newer"
+        }
+        XCTAssertThrowsError(try draft.save(f.identity, in: f.context, runtime: f.runtime, storage: storage))
+        XCTAssertTrue(reentered)
+        XCTAssertEqual(f.passwords[account], "newer")
+        XCTAssertEqual(f.identity.username, "new-login")
+    }
+
     private func fixture(shared: Bool = false, verifyHost: Bool = false) throws -> EditorFixture {
         let fixture = try EditorFixture(shared: shared, verifyHost: verifyHost)
         addTeardownBlock { await fixture.close() }
@@ -451,6 +787,25 @@ private final class EditorFixture {
         runtime.suspendForBackground()
         for attempt in await engine.attempts { await attempt.finish() }
         try? FileManager.default.removeItem(at: url)
+    }
+}
+
+private actor EditorCredentialEngine: RemoteConnectionEngine {
+    nonisolated let capabilities = PlatformCapabilities.mobile
+    private let lookup: @MainActor @Sendable (UUID) -> String?
+    private(set) var attempts = 0
+    private(set) var connected: [UUID] = []
+
+    init(lookup: @escaping @MainActor @Sendable (UUID) -> String?) { self.lookup = lookup }
+
+    func connect(_ config: ServerConnectionConfig, trustHandler: @escaping RemoteHostTrustHandler) async throws -> any RemoteSession {
+        attempts += 1
+        let value = await lookup(config.credentialID)
+        _ = try MobilePasswordCredential.read(for: config) { _ in value }
+        connected.append(config.id)
+        let session = EditorAttempt(config)
+        await session.finish()
+        return session
     }
 }
 

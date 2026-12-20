@@ -131,9 +131,8 @@ enum MobileSSHKeyCodec {
         username: String? = nil
     ) throws -> MobileAuthenticationFactory {
         let username = username ?? config.username.trimmingCharacters(in: .whitespacesAndNewlines)
-        // A stale credential of an unused kind must not put a valid target on hold.
-        let password = config.authentication.usesPassword
-            ? try KeychainService.password(for: config.credentialID) : nil
+        // Check for an unfinished password edit before even loading a fallback key.
+        let password = try MobilePasswordCredential.read(for: config)
         let key = config.authentication.usesPrivateKey ? try loadPrivateKey(for: config) : nil
         let algorithms = key?.requiresRSARegistration == true ? rsaAlgorithms() : SSHAlgorithms()
 

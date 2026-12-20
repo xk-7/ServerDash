@@ -130,7 +130,7 @@ struct MobileMonitorSource {
 
 private enum MobileEditorError: LocalizedError {
     case invalidEndpoint, missingUsername, missingIdentity, missingIdentityName, missingKey
-    case removed, passwordRestoreFailed
+    case removed, changed, passwordRestoreFailed, passwordCommitUnconfirmed
 
     var errorDescription: String? {
         switch self {
@@ -140,8 +140,55 @@ private enum MobileEditorError: LocalizedError {
         case .missingIdentityName: "请输入名称和用户名。"
         case .missingKey: "请选择已导入的私钥。"
         case .removed: "此配置已删除，请关闭编辑器后重试。"
-        case .passwordRestoreFailed: "保存失败，无法恢复本机密码。请检查钥匙串并重新设置密码。"
+        case .passwordRestoreFailed: "无法恢复本机密码。请检查钥匙串，在编辑器中重新填写密码并保存，再单台刷新。"
+        case .changed: "连接配置正在保存或已更改，请重新打开编辑器后确认。"
+        case .passwordCommitUnconfirmed: "连接配置已保存，但无法确认本机密码。请重新打开编辑器设置密码后单台刷新。"
         }
+    }
+}
+
+/// Bind a draft to the destination it was opened for. A second window must
+/// not write an older address back onto a newly rotated credential.
+private enum MobileEditorTarget: Equatable {
+    case server(PersistentIdentifier, String, Int, String, AuthenticationMethod, UUID?)
+    case identity(PersistentIdentifier, String, AuthenticationMethod, UUID?)
+
+    init(_ server: ServerRecord) {
+        self = .server(server.persistentModelID, server.host, server.port, server.username,
+                       server.authentication, server.identityID)
+    }
+
+    init(_ identity: IdentityRecord) {
+        self = .identity(identity.persistentModelID, identity.username, identity.authentication, identity.sshKeyID)
+    }
+
+    @MainActor
+    func matchesSavedRecord(id: UUID, in context: ModelContext) throws -> Bool {
+        let saved = ModelContext(context.container)
+        switch self {
+        case .server:
+            let query = FetchDescriptor<ServerRecord>(predicate: #Predicate { $0.id == id })
+            return try saved.fetch(query).first.map(Self.init) == self
+        case .identity:
+            let query = FetchDescriptor<IdentityRecord>(predicate: #Predicate { $0.id == id })
+            return try saved.fetch(query).first.map(Self.init) == self
+        }
+    }
+}
+
+/// An empty Keychain value disables authentication during an account update.
+/// Unlike an absent optional password, it must also block key-first login.
+enum MobilePasswordCredential {
+    static func read(
+        for config: ServerConnectionConfig,
+        using lookup: (UUID) throws -> String? = { try KeychainService.password(for: $0) }
+    ) throws -> String? {
+        guard config.authentication.usesPassword else { return nil }
+        let value = try lookup(config.credentialID)
+        guard value != "", value != nil || config.authentication == .keyThenPassword else {
+            throw RemoteConnectionFailure.missingCredential
+        }
+        return value
     }
 }
 
@@ -149,19 +196,23 @@ private enum MobileEditorError: LocalizedError {
 /// still exposes the draft's values. Restore those exact objects as well.
 @MainActor
 private final class MobileEditorChanges {
-    private var undo: [() -> Void] = []
+    private var edits: [(undo: () -> Void, redo: () -> Void)] = []
 
     func set<Record: PersistentModel, Value: Equatable>(
         _ record: Record, _ key: ReferenceWritableKeyPath<Record, Value>, _ value: Value
     ) {
         let original = record[keyPath: key]
         guard value != original else { return }
-        undo.append { record[keyPath: key] = original }
+        edits.append(({ record[keyPath: key] = original }, { record[keyPath: key] = value }))
         record[keyPath: key] = value
     }
 
     func restore() {
-        for action in undo.reversed() { action() }
+        for edit in edits.reversed() { edit.undo() }
+    }
+
+    func reapply() {
+        for edit in edits { edit.redo() }
     }
 }
 
@@ -169,6 +220,9 @@ private final class MobileEditorChanges {
 /// cannot run between changing a credential and invalidating its consumers.
 /// Tests supply an in-memory password store and a failing model save.
 struct MobileEditorStorage {
+    @MainActor private static var activeAccounts: Set<UUID> = []
+    @MainActor private static var activeContexts: Set<ObjectIdentifier> = []
+
     var readPassword: (UUID) throws -> String? = { try KeychainService.password(for: $0) }
     var writePassword: (String, UUID) throws -> Void = { try KeychainService.savePassword($0, for: $1) }
     var removePassword: (UUID) throws -> Void = { try KeychainService.deletePassword(for: $0) }
@@ -177,20 +231,38 @@ struct MobileEditorStorage {
     @MainActor
     fileprivate func commit(
         in context: ModelContext, runtime: MobileRuntime, affected: [ServerRecord],
-        credentialID: UUID, password: String?, apply: (MobileEditorChanges) -> Void
+        credentialID: UUID, original: MobileEditorTarget?, password: String?, apply: (MobileEditorChanges) -> Void
     ) throws {
+        // A synchronous save notification can re-enter another editor even
+        // on the main actor. Keep both the account and model transaction private.
+        let contextID = ObjectIdentifier(context)
+        guard Self.activeAccounts.insert(credentialID).inserted else { throw MobileEditorError.changed }
+        defer { Self.activeAccounts.remove(credentialID) }
+        guard Self.activeContexts.insert(contextID).inserted else { throw MobileEditorError.changed }
+        defer { Self.activeContexts.remove(contextID) }
+        if let original, try !original.matchesSavedRecord(id: credentialID, in: context) {
+            throw MobileEditorError.changed
+        }
+        let isNew = original == nil
         // A failed edit must not roll back an unrelated host's pending sample.
         if context.hasChanges { try context.save() }
         let previous = try password.flatMap { _ in try readPassword(credentialID) }
+        guard !isNew || previous == nil else { throw MobileEditorError.passwordRestoreFailed }
         if !affected.isEmpty {
             runtime.invalidateMonitorConfiguration(serverIDs: Set(affected.map(\.id)))
         }
         let changes = MobileEditorChanges()
-        var wrotePassword = false
+        // New records have a fresh, unreferenced account. Populate it before
+        // inserting the model so a failed write never leaves a partial record.
+        // For a reused account, first remove the usable credential. Even if the
+        // app stops between stores, neither destination can use the other's password.
+        let staged = password.map { isNew ? $0 : "" }
         do {
-            if let password {
-                try writePassword(password, credentialID)
-                wrotePassword = true
+            if let staged {
+                try writePassword(staged, credentialID)
+                guard let actual = try readPassword(credentialID), actual.utf8.elementsEqual(staged.utf8) else {
+                    throw MobileEditorError.passwordRestoreFailed
+                }
             }
             apply(changes)
             for server in affected {
@@ -204,24 +276,60 @@ struct MobileEditorStorage {
         } catch {
             changes.restore()
             context.rollback()
-            if wrotePassword, let password {
-                do {
-                    // Never overwrite a subsequent change made by another writer.
-                    guard try readPassword(credentialID) == password else {
-                        throw MobileEditorError.passwordRestoreFailed
-                    }
-                    if let previous { try writePassword(previous, credentialID) }
-                    else { try removePassword(credentialID) }
-                } catch {
+            if let staged {
+                if let original, (try? original.matchesSavedRecord(id: credentialID, in: context)) != true {
                     throw MobileEditorError.passwordRestoreFailed
                 }
+                try restore(previous, replacing: staged, for: credentialID)
             }
             throw error
+        }
+
+        guard !isNew, let password else { return }
+        guard (try? readPassword(credentialID)) == "" else {
+            throw MobileEditorError.passwordCommitUnconfirmed
+        }
+        do {
+            try writePassword(password, credentialID)
+        } catch {
+            // A failed write can have taken effect. Reverting the model could
+            // now send the new password to the old endpoint. Only compensate
+            // when the account is positively known to still be disabled.
+            guard (try? readPassword(credentialID)) == "" else {
+                throw MobileEditorError.passwordCommitUnconfirmed
+            }
+            changes.restore()
+            do {
+                try save(context)
+            } catch {
+                changes.reapply()
+                context.rollback()
+                throw MobileEditorError.passwordCommitUnconfirmed
+            }
+            try restore(previous, replacing: "", for: credentialID)
+            throw error
+        }
+    }
+
+    private func restore(_ previous: String?, replacing staged: String, for id: UUID) throws {
+        do {
+            let current = try readPassword(id)
+            if current == nil && previous == nil { return }
+            if let current, let previous, current.utf8.elementsEqual(previous.utf8) { return }
+            // Never overwrite a subsequent change made by another writer.
+            guard let current, current.utf8.elementsEqual(staged.utf8) else {
+                throw MobileEditorError.passwordRestoreFailed
+            }
+            if let previous { try writePassword(previous, id) }
+            else { try removePassword(id) }
+        } catch {
+            throw MobileEditorError.passwordRestoreFailed
         }
     }
 }
 
 struct MobileServerDraft {
+    private let original: MobileEditorTarget?
     var name: String
     var host: String
     var port: Int
@@ -235,6 +343,7 @@ struct MobileServerDraft {
     var enableDashboardMonitor: Bool
 
     init(_ server: ServerRecord?) {
+        original = server.map(MobileEditorTarget.init)
         name = server?.name ?? ""
         host = server?.host ?? ""
         port = server?.port ?? 22
@@ -255,6 +364,7 @@ struct MobileServerDraft {
         storage: MobileEditorStorage = MobileEditorStorage()
     ) throws {
         if let server, server.isDeleted || server.modelContext !== context { throw MobileEditorError.removed }
+        guard original == server.map(MobileEditorTarget.init) else { throw MobileEditorError.changed }
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanHost.isEmpty, (1...65_535).contains(port) else { throw MobileEditorError.invalidEndpoint }
@@ -276,7 +386,7 @@ struct MobileServerDraft {
         let pausing = value.enableDashboardMonitor && !enableDashboardMonitor
         try storage.commit(
             in: context, runtime: runtime, affected: server != nil && changed ? [value] : [],
-            credentialID: value.id, password: replacement
+            credentialID: value.id, original: original, password: replacement
         ) { changes in
             changes.set(value, \.name, cleanName)
             changes.set(value, \.host, cleanHost)
@@ -295,6 +405,7 @@ struct MobileServerDraft {
 }
 
 struct MobileIdentityDraft {
+    private let original: MobileEditorTarget?
     var name: String
     var username: String
     var authentication: AuthenticationMethod
@@ -303,6 +414,7 @@ struct MobileIdentityDraft {
     var notes: String
 
     init(_ identity: IdentityRecord?) {
+        original = identity.map(MobileEditorTarget.init)
         name = identity?.name ?? ""
         username = identity?.username ?? ""
         authentication = identity?.authentication ?? .password
@@ -316,6 +428,7 @@ struct MobileIdentityDraft {
         storage: MobileEditorStorage = MobileEditorStorage()
     ) throws {
         if let identity, identity.isDeleted || identity.modelContext !== context { throw MobileEditorError.removed }
+        guard original == identity.map(MobileEditorTarget.init) else { throw MobileEditorError.changed }
         let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
         let login = username.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !cleanName.isEmpty, !login.isEmpty else { throw MobileEditorError.missingIdentityName }
@@ -334,7 +447,8 @@ struct MobileIdentityDraft {
         let query = FetchDescriptor<ServerRecord>(predicate: #Predicate { $0.identityID == id })
         let affected = changed ? try context.fetch(query) : []
         try storage.commit(
-            in: context, runtime: runtime, affected: affected, credentialID: id, password: replacement
+            in: context, runtime: runtime, affected: affected, credentialID: id,
+            original: original, password: replacement
         ) { changes in
             changes.set(value, \.name, cleanName)
             changes.set(value, \.username, login)

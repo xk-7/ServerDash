@@ -59,7 +59,7 @@ struct MobileMachinesView: View {
                                 .font(.caption2)
                                 .foregroundStyle(.tertiary)
                         }
-                        if server.credentialReadiness == .needsConfiguration {
+                        if runtime.manualFailures[server.id] == .missingCredential || server.credentialReadiness == .needsConfiguration {
                             Label("凭据待配置", systemImage: "exclamationmark.key.fill")
                                 .font(.caption2.weight(.medium))
                                 .foregroundStyle(.orange)
@@ -232,8 +232,10 @@ struct MobileServerDetailView: View {
                 .buttonStyle(.plain)
                 .disabled(server.credentialReadiness == .needsConfiguration)
 
-                if server.credentialReadiness == .needsConfiguration {
-                    Label("连接凭据尚未配置。请编辑服务器，填写密码或选择已导入密钥的共享身份。",
+                if runtime.manualFailures[server.id] == .missingCredential || server.credentialReadiness == .needsConfiguration {
+                    Label(server.identityID == nil
+                          ? "请编辑服务器，重新填写密码或选择已配置的共享身份。保存后刷新这台服务器。"
+                          : "请在“身份”中重新设置密码或检查私钥，也可以编辑服务器选择其他身份。保存后刷新这台服务器。",
                           systemImage: "exclamationmark.key.fill")
                         .font(.callout)
                         .foregroundStyle(.orange)
