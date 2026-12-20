@@ -73,6 +73,52 @@ final class MonitoringRetryAppStateTests: XCTestCase {
         XCTAssertEqual(state.latest, record)
     }
 
+    func testSavedEditorAndSSHOnlyValidationCannotRecoverAQueuedMonitorRetry() async throws {
+        for status in [ServerVerificationStatus.unverified, .sshReady] {
+            let container = try PersistenceController.makeInMemoryContainer()
+            let context = container.mainContext
+            let host = server()
+            context.insert(host)
+            try context.save()
+            let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 1_000))
+            let probe = RetryAppProbe()
+            let app = await makeApp(probe, servers: [host], clock: clock)
+            defer { probe.close(); _ = app.beginShutdownStateTransition() }
+            if status == .sshReady { app.applyValidatedSnapshot(sample(1), to: host) }
+            probe.results[host.id] = .failure(.timeout)
+            await app.refresh(host)
+            let previous = host.lastSuccessfulMonitorAt
+            let batch = try detailedBatch([host], in: app)
+            let retry = Task { await app.retryMonitoring(batch: batch) }
+            defer { retry.cancel() }
+            try await wait { app.isRefreshing(host) }
+
+            host.notes = "Saved without collecting a sample"
+            let advanced = SSHAdvancedSettingsDraft.legacyDefault
+            var config = host.connectionConfig
+            config.advancedSettings = advanced
+            config.connectTimeout = TimeInterval(advanced.connectTimeout)
+            config.sshKeyID = host.id
+            try ServerEditorPersistence.saveEditor(
+                host, status: status, advanced: advanced, config: config, credentialsChanged: false,
+                context: context, appState: app
+            )
+            clock.advance(by: 1)
+            await app.reconcileMonitoringMembership()
+            let results = await retry.value
+            let persisted = try XCTUnwrap(ModelContext(container).fetch(FetchDescriptor<ServerRecord>()).first)
+            XCTAssertEqual(persisted.notes, host.notes)
+            XCTAssertEqual(persisted.verificationStatus, status)
+            XCTAssertEqual(persisted.lastSuccessfulMonitorAt, previous)
+            XCTAssertEqual(previous, status == .sshReady ? sample(1).capturedAt : nil)
+            XCTAssertEqual(results, [host.id: .skipped(.targetChanged)])
+            XCTAssertEqual(app.attentionClock.attention(for: host.id), .failed(.timeout))
+            XCTAssertFalse(app.isRefreshing(host))
+            XCTAssertEqual(probe.ids, [host.id])
+        }
+    }
+
+    // Inject samples only here to exercise attribution independently of editor actions.
     func testEditorPersistenceAttributesOnlyAValidatedSampleForTheOriginalQueuedTarget() async throws {
         enum Edit: CaseIterable { case matching, moved, rotated, alteredSettings, sshOnly, invalid }
         for edit in Edit.allCases {

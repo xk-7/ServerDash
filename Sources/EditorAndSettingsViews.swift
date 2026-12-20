@@ -189,6 +189,20 @@ struct ServerEditorRecordConflictError: LocalizedError {
 /// Never retire a live reservation until the model commit has succeeded.
 @MainActor
 enum ServerEditorPersistence {
+    /// Neither pressing Save nor testing SSH collects a monitoring sample.
+    /// Keep these editor actions separate from a validated monitor result.
+    static func saveEditor(
+        _ record: ServerRecord, status: ServerVerificationStatus, advanced: SSHAdvancedSettingsDraft,
+        config: @autoclosure () -> ServerConnectionConfig, credentialsChanged: Bool,
+        context: ModelContext, appState: AppState
+    ) throws {
+        record.verificationStatus = status
+        try save(
+            record, advanced: advanced, config: config(), credentialsChanged: credentialsChanged,
+            snapshot: nil, context: context, appState: appState
+        )
+    }
+
     static func save(
         _ record: ServerRecord, advanced: SSHAdvancedSettingsDraft,
         config: @autoclosure () -> ServerConnectionConfig, credentialsChanged: Bool,
@@ -592,7 +606,7 @@ struct ServerEditorView: View {
                     credentialMutations,
                     coordinationKeys: credentialCoordinationKeys
                 ) {
-                    try commit(snapshot: nil, status: .unverified)
+                    try commit(status: .unverified)
                 }
             } catch {
                 errorMessage = error.localizedDescription
@@ -622,7 +636,7 @@ struct ServerEditorView: View {
                 credentialMutations,
                 coordinationKeys: credentialCoordinationKeys
             ) {
-                try commit(snapshot: nil, status: .unverified)
+                try commit(status: .unverified)
             }
         case .testSSH:
             let testedConfig = draftConfig
@@ -641,7 +655,7 @@ struct ServerEditorView: View {
                     try await SSHConnectionTester.test(testedConfig)
                 }
                 try validateConnectionDependencies(expectedVersion)
-                try commit(snapshot: nil, status: .sshReady)
+                try commit(status: .sshReady)
                 return elapsed
             }
             statusNote = "SSH 测试成功，配置已保存。"
@@ -732,7 +746,7 @@ struct ServerEditorView: View {
         )
     }
 
-    private func commit(snapshot: ServerSnapshot?, status: ServerVerificationStatus) throws {
+    private func commit(status: ServerVerificationStatus) throws {
         try advanced.validate()
         let record: ServerRecord
         if let server {
@@ -765,7 +779,6 @@ struct ServerEditorView: View {
             record.identityID = selectedIdentityID
             record.enableDashboardMonitor = enableDashboardMonitor
             record.defaultSFTPPath = defaultSFTPPath.isEmpty ? "." : defaultSFTPPath
-            record.verificationStatus = status
         } else {
             record = ServerRecord(
                 id: draftID,
@@ -779,7 +792,6 @@ struct ServerEditorView: View {
                 tagsText: tagsText,
                 notes: notes,
                 identityID: selectedIdentityID,
-                verificationStatus: status,
                 enableDashboardMonitor: enableDashboardMonitor,
                 defaultSFTPPath: defaultSFTPPath.isEmpty ? "." : defaultSFTPPath
             )
@@ -787,9 +799,9 @@ struct ServerEditorView: View {
         }
 
         do {
-            try ServerEditorPersistence.save(
-                record, advanced: advanced, config: draftConfig,
-                credentialsChanged: !credentialMutations.isEmpty, snapshot: snapshot,
+            try ServerEditorPersistence.saveEditor(
+                record, status: status, advanced: advanced, config: draftConfig,
+                credentialsChanged: !credentialMutations.isEmpty,
                 context: modelContext, appState: appState
             )
             baseline = ServerEditorBaseline(record)
