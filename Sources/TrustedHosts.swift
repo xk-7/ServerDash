@@ -469,12 +469,8 @@ enum TrustedHostStore {
                 offered.contains { $0.algorithm == old.algorithm && $0.fingerprint == old.fingerprint }
             }) else { throw SSHValidationError.invalidHostKey }
         }
-        contents = contents
-            .split(whereSeparator: \.isNewline)
-            .map(String.init)
-            .filter { !matches(host: probe.host, port: probe.port, line: $0) }
-            .joined(separator: "\n")
-        if !contents.isEmpty && !contents.hasSuffix("\n") {
+        contents = try removingAliases(host: probe.host, port: probe.port, from: contents)
+        if let last = contents.last, !last.isNewline {
             contents.append("\n")
         }
         var seen = Set<String>()
@@ -670,8 +666,12 @@ final class HostTrustCoordinator {
     private var queue: [QueuedRequest] = []
     private let inspector: Inspector
     private let truster: Truster
+    private let hasUsableHostName: @Sendable (String, Int) -> Bool
 
     init(
+        hasUsableHostName: @escaping @Sendable (String, Int) -> Bool = { host, port in
+            TrustedHostStore.hasUsableHostName(host: host, port: port)
+        },
         inspector: @escaping Inspector = { config, forceScan in
             try await SSHConnectionValidator.inspect(config, forceScan: forceScan)
         },
@@ -679,6 +679,7 @@ final class HostTrustCoordinator {
             try await SSHConnectionValidator.trust(probe, replacing: replacing)
         }
     ) {
+        self.hasUsableHostName = hasUsableHostName
         self.inspector = inspector
         self.truster = truster
     }
@@ -707,7 +708,7 @@ final class HostTrustCoordinator {
         case .trusted(let probe):
             // Background monitoring must never write trust data, including
             // alias repairs. OpenSSH still enforces the existing known hosts.
-            if interactive, !TrustedHostStore.hasUsableHostName(host: config.host, port: config.port) {
+            if interactive, !hasUsableHostName(config.host, config.port) {
                 try await truster(probe, false)
             }
         case .unknown(let probe):

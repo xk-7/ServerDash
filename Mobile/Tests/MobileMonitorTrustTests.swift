@@ -116,6 +116,37 @@ final class MobileMonitorTrustTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: store.knownHostsURL), Data(defaultLine.utf8))
     }
 
+    func testExplicitReplacementAndRemovalPreserveCoLocatedAliasKeyAndComment() async throws {
+        for separator in [" ", "\t"] {
+            let fixture = makeFixture()
+            let store = fixture.store
+            let previous = fixture.key("previous")
+            let fields = "\(separator)ssh-ed25519\(separator)\(previous.keyBlob.base64EncodedString()) note for B\r\n"
+            let initial = Data(("b.example,[\(previous.host)]:\(previous.port)" + fields).utf8)
+            let other = Data(("b.example" + fields).utf8)
+            try initial.write(to: store.knownHostsURL)
+            try await fixture.answer(.trustAndStore, previous: previous.fingerprint)
+            XCTAssertEqual(fixture.storedFingerprint, fixture.key("wire").fingerprint)
+            XCTAssertEqual(store.existingKeys(host: "b.example", port: 22).map(\.fingerprint), [previous.fingerprint])
+            XCTAssertTrue(try Data(contentsOf: store.knownHostsURL).starts(with: other))
+            await fixture.assertActivity(connects: 1, callbacks: 1, commands: 1)
+
+            try initial.write(to: store.knownHostsURL)
+            let row = try XCTUnwrap(store.rows().first { $0.host == previous.host })
+            try store.remove(row)
+            XCTAssertEqual(try Data(contentsOf: store.knownHostsURL), other)
+            XCTAssertEqual(store.existingKeys(host: "b.example", port: 22).map(\.fingerprint), [previous.fingerprint])
+
+            let unsafe = Data(("b.example,[bad]:oops,[\(previous.host)]:\(previous.port)" + fields).utf8)
+            try unsafe.write(to: store.knownHostsURL)
+            XCTAssertTrue(store.rows().isEmpty)
+            try await fixture.answer(.trustAndStore, previous: previous.fingerprint)
+            XCTAssertEqual(fixture.runtime.manualFailures[fixture.server.id], .trustStore)
+            XCTAssertEqual(try Data(contentsOf: store.knownHostsURL), unsafe)
+            await fixture.assertActivity(connects: 2, callbacks: 2, commands: 1)
+        }
+    }
+
     func testTrustedHostRemovalSkipsMalformedTargetsAndPreservesOtherAliases() async throws {
         let store = makeFixture().store
         let invalid = [

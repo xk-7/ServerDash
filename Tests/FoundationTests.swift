@@ -701,6 +701,48 @@ final class TrustedHostStoreTests: XCTestCase {
 
 @MainActor
 final class HostTrustCoordinatorTests: XCTestCase {
+    func testInteractiveAliasRepairPreservesOtherHostKeyAndCommentAndRefusesUnsafeSplits() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let store = TrustedHostFileStore(knownHostsURL: url)
+        let config = makeConfig("a.example")
+        let coordinator = HostTrustCoordinator(
+            hasUsableHostName: { store.hasUsableHostName(host: $0, port: $1) },
+            inspector: { config, forceScan in
+                try await store.inspect(config, forceScan: forceScan) { _, _, _ in
+                    XCTFail("The existing key should be used without scanning")
+                    throw SSHValidationError.invalidHostKey
+                }
+            },
+            truster: { probe, replacing in
+                XCTAssertFalse(replacing)
+                try store.trust(probe, replacing: replacing)
+            }
+        )
+        for separator in [" ", "\t"] {
+            let fields = "\(separator)ssh-ed25519\(separator)b2xk note for B\r\n"
+            let initial = Data(("b.example,[a.example]:22" + fields).utf8)
+            try initial.write(to: url)
+            let old = try XCTUnwrap(store.existingFingerprint(host: "b.example", port: 22))
+            try await coordinator.authorize(config, source: .monitoring, interactive: false)
+            XCTAssertEqual(try Data(contentsOf: url), initial)
+            try await coordinator.authorize(config, source: .terminal)
+            XCTAssertNil(coordinator.current)
+            XCTAssertTrue(store.hasUsableHostName(host: config.host, port: config.port))
+            XCTAssertEqual(store.existingFingerprint(host: config.host, port: config.port), old)
+            XCTAssertEqual(store.existingKeys(host: "b.example", port: 22).map(\.fingerprint), [old])
+            XCTAssertTrue(try Data(contentsOf: url).starts(with: ("b.example" + fields).utf8))
+
+            let unsafe = Data(("b.example,[bad]:oops,[a.example]:22" + fields).utf8)
+            try unsafe.write(to: url)
+            do {
+                try await coordinator.authorize(config, source: .terminal)
+                XCTFail("An unresolved alias cannot be rewritten")
+            } catch SSHValidationError.hostKeyUnavailable {}
+            XCTAssertEqual(try Data(contentsOf: url), unsafe)
+        }
+    }
+
     func testConcurrentRequestsStayFIFOAndResumeTheirOwnOperations() async throws {
         let configs = ["first.test", "second.test", "third.test"].map(makeConfig)
         let coordinator = HostTrustCoordinator(
