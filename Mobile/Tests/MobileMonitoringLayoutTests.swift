@@ -83,8 +83,14 @@ final class MobileMonitoringLayoutTests: XCTestCase {
         let parts: [MobileMonitoringLayoutPart] = [.reason, .lastSuccess, action]
         let root = NavigationStack {
             surface(detail: detail, server: server, runtime: runtime)
+                .onGeometryChange(for: CGRect.self) { geometry in
+                    geometry.frame(in: .named(MobileMonitoringLayoutKey.coordinateSpace))
+                } action: { measurements.surface = $0 }
+                .frame(width: size.width)
                 .onPreferenceChange(MobileMonitoringLayoutKey.self) { values in
-                    Task { @MainActor in measurements.values = values }
+                    // A queued write from an earlier sizing pass must not
+                    // overwrite the frame currently displayed by UIKit.
+                    measurements.values = values
                 }
         }
         .environmentObject(runtime)
@@ -95,15 +101,21 @@ final class MobileMonitoringLayoutTests: XCTestCase {
         .frame(width: size.width, height: size.height)
         .coordinateSpace(name: MobileMonitoringLayoutKey.coordinateSpace)
 
-        let host = UIHostingController(rootView: AnyView(root))
-        let window = UIWindow(frame: CGRect(origin: .zero, size: size))
-        // Constrain a child controller explicitly. A simulator may stretch
-        // its root view controller to its own screen, ignoring UIWindow.frame.
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        let scene = try XCTUnwrap(scenes.first { $0.activationState == .foregroundActive }
+            ?? scenes.first { $0.activationState == .foregroundInactive })
+        let window = UIWindow(windowScene: scene)
         let parent = UIViewController()
         window.rootViewController = parent
-        parent.addChild(host)
+        // Install the real navigation hierarchy only after the panel has
+        // its final size and traits. The window itself can be screen-sized.
+        let host = UIHostingController(rootView: AnyView(EmptyView()))
         host.safeAreaRegions = []
+        host.traitOverrides.horizontalSizeClass = .compact
+        host.traitOverrides.preferredContentSizeCategory = type.isAccessibilitySize ? .accessibilityExtraLarge : .large
+        parent.addChild(host)
         let view = try XCTUnwrap(host.view)
+        view.frame = CGRect(origin: .zero, size: size)
         view.translatesAutoresizingMaskIntoConstraints = false
         parent.view.addSubview(view)
         NSLayoutConstraint.activate([
@@ -122,12 +134,25 @@ final class MobileMonitoringLayoutTests: XCTestCase {
             host.removeFromParent()
             window.rootViewController = nil
         }
-        parent.view.layoutIfNeeded()
-        view.layoutIfNeeded()
-        for _ in 0..<100 {
-            if parts.allSatisfy({ measurements.values[$0]?.frame.isEmpty == false }) { break }
-            try await Task.sleep(for: .milliseconds(20))
+        func layout() {
+            window.layoutIfNeeded()
+            parent.view.layoutIfNeeded()
             view.layoutIfNeeded()
+        }
+        layout()
+        XCTAssertTrue(view.window === window)
+        XCTAssertEqual(view.bounds.width, size.width, accuracy: 1)
+        XCTAssertEqual(view.bounds.height, size.height, accuracy: 1)
+        host.rootView = AnyView(root)
+        view.setNeedsLayout()
+        var previous: [MobileMonitoringLayoutPart: MobileMonitoringLayoutValue] = [:]
+        for _ in 0..<100 {
+            layout()
+            let values = measurements.values
+            if values == previous, !measurements.surface.isEmpty,
+               parts.allSatisfy({ values[$0]?.frame.isEmpty == false }) { break }
+            previous = values
+            try await Task.sleep(for: .milliseconds(20))
         }
         let values = measurements.values
         let reason = try XCTUnwrap(values[.reason])
@@ -144,6 +169,21 @@ final class MobileMonitoringLayoutTests: XCTestCase {
 
         let scroll = try XCTUnwrap(contentScrollView(in: view))
         let prefix = "monitor-\(Int(size.width))-\(type.isAccessibilitySize ? "large" : "default")-\(detail ? "detail" : "card")"
+        let insets = scroll.adjustedContentInset
+        let fields = parts.map { part -> String in
+            guard let value = values[part] else { return "\(part)=missing" }
+            return "\(part)=\(value.localSize.width),\(value.frame.minX),\(value.frame.width),\(value.frame.height)"
+        }.joined(separator: " ")
+        print("SD110_MOBILE_VIEWPORT case=\(prefix) window_w=\(window.bounds.width) parent_w=\(parent.view.bounds.width) "
+              + "host_w=\(view.bounds.width) page_w=\(measurements.surface.width) scroll_w=\(scroll.bounds.width) "
+              + "content_w=\(scroll.contentSize.width) left=\(insets.left) right=\(insets.right) "
+              + "page_h=\(measurements.surface.height) scroll_h=\(scroll.bounds.height) "
+              + "content_h=\(scroll.contentSize.height) top=\(insets.top) bottom=\(insets.bottom) \(fields)")
+        XCTAssertEqual(measurements.surface.width, size.width, accuracy: 1)
+        XCTAssertGreaterThan(measurements.surface.height, 0)
+        XCTAssertEqual(scroll.bounds.width, size.width, accuracy: 1)
+        XCTAssertGreaterThan(scroll.bounds.height, 0)
+        XCTAssertGreaterThan(viewport(scroll, in: view).width, 0)
         attach(view, name: "\(prefix)-initial")
         var scrolled = false
         for part in parts {
@@ -174,6 +214,8 @@ final class MobileMonitoringLayoutTests: XCTestCase {
         _ value: MobileMonitoringLayoutValue, part: MobileMonitoringLayoutPart,
         type: DynamicTypeSize, width: CGFloat
     ) {
+        XCTAssertGreaterThan(value.localSize.width, 0)
+        XCTAssertEqual(value.localSize.width, value.frame.width, accuracy: 1)
         XCTAssertGreaterThan(value.frame.width, 0)
         XCTAssertGreaterThanOrEqual(value.frame.minX, 0)
         XCTAssertLessThanOrEqual(value.frame.maxX, width)
@@ -204,12 +246,18 @@ final class MobileMonitoringLayoutTests: XCTestCase {
         var pending = [view]
         var scrolls: [UIScrollView] = []
         while let candidate = pending.popLast() {
-            if let scroll = candidate as? UIScrollView, !scroll.isHidden, !scroll.bounds.isEmpty {
+            guard !candidate.isHidden, candidate.alpha > 0, candidate.window === view.window else { continue }
+            if let scroll = candidate as? UIScrollView, !scroll.bounds.isEmpty,
+               !viewport(scroll, in: view).isEmpty {
                 scrolls.append(scroll)
             }
             pending.append(contentsOf: candidate.subviews)
         }
-        return scrolls.max { $0.contentSize.height < $1.contentSize.height }
+        func visibleArea(_ scroll: UIScrollView) -> CGFloat {
+            let frame = viewport(scroll, in: view)
+            return frame.width * frame.height
+        }
+        return scrolls.max { visibleArea($0) < visibleArea($1) }
     }
 
     private func attach(_ view: UIView, name: String) {
@@ -225,6 +273,7 @@ final class MobileMonitoringLayoutTests: XCTestCase {
 
 @MainActor
 private final class LayoutMeasurements {
+    var surface = CGRect.zero
     var values: [MobileMonitoringLayoutPart: MobileMonitoringLayoutValue] = [:]
 }
 

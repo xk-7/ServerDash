@@ -194,27 +194,6 @@ struct MobileServerBrowserMenu: View {
     }
 }
 
-/// Keep the symbol on its own line when the detail view needs the full
-/// column for large text. The title still wraps at the proposed width.
-struct MobileMonitoringLabel<Title: View>: View {
-    let systemImage: String
-    let stackedAlignment: HorizontalAlignment?
-    @ViewBuilder var title: () -> Title
-
-    var body: some View {
-        if let stackedAlignment {
-            VStack(alignment: stackedAlignment, spacing: 6) {
-                Image(systemName: systemImage).accessibilityHidden(true)
-                title()
-                    .frame(minWidth: 0, maxWidth: .infinity,
-                           alignment: Alignment(horizontal: stackedAlignment, vertical: .center))
-            }
-        } else {
-            Label { title() } icon: { Image(systemName: systemImage) }
-        }
-    }
-}
-
 struct MobileServerStatusCard: View {
     let server: ServerRecord
     let snapshot: ServerSnapshot?
@@ -314,22 +293,21 @@ struct MobileServerStatusCard: View {
 
     @ViewBuilder
     private func monitoringDetails(_ monitoring: MobileMonitoringPresentation) -> some View {
-        let stacked: HorizontalAlignment? = isDetail && typeSize.isAccessibilitySize ? .leading : nil
         if let reason = monitoring.reason {
-            MobileMonitoringLabel(systemImage: "exclamationmark.circle", stackedAlignment: stacked) {
+            Label {
                 Text(reason).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
                     .monitoringLayoutProbe(.reason, text: reason)
-            }
+            } icon: { Image(systemName: "exclamationmark.circle") }
             .font(.subheadline.weight(.medium)).foregroundStyle(Color.appError)
         }
         if let latest = monitoring.latestAttemptText {
             Text(latest).font(.subheadline).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
         }
         if let timestamp = monitoring.lastSuccessText {
-            MobileMonitoringLabel(systemImage: "clock", stackedAlignment: stacked) {
+            Label {
                 Text(timestamp).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
                     .monitoringLayoutProbe(.lastSuccess, text: timestamp)
-            }
+            } icon: { Image(systemName: "clock") }
             .font(.caption).foregroundStyle(.secondary)
         } else if !server.enableDashboardMonitor {
             Text("自动监控已暂停，可手动刷新").font(.caption).foregroundStyle(.secondary)

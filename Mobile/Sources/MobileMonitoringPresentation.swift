@@ -89,6 +89,7 @@ enum MobileMonitoringLayoutPart: Hashable, Sendable {
 
 struct MobileMonitoringLayoutValue: Equatable, Sendable {
     let frame: CGRect
+    let localSize: CGSize
     let text: String
     let isEnabled: Bool
 }
@@ -115,7 +116,9 @@ private struct MobileMonitoringLayoutProbe: ViewModifier {
                 GeometryReader { geometry in
                     let frame = geometry.frame(in: .named(MobileMonitoringLayoutKey.coordinateSpace))
                     Color.clear.preference(key: MobileMonitoringLayoutKey.self, value: [
-                        part: MobileMonitoringLayoutValue(frame: frame, text: text, isEnabled: enabled)
+                        part: MobileMonitoringLayoutValue(
+                            frame: frame, localSize: geometry.size, text: text, isEnabled: enabled
+                        )
                     ])
                 }
             }
