@@ -474,12 +474,14 @@ private struct DashboardRetryButton: View {
     }
 
     private func submit() {
-        guard let batch = retries.begin(
+        guard let batch = retries.prepare(
             scope: scope, monitoring: monitoring, servers: servers, clock: appState.attentionClock,
             generation: { appState.monitoringGeneration(for: $0) }
         ) else { return }
         Task { [appState, state = $retries] in
-            let outcomes = await appState.retryMonitoring(batch: batch)
+            let outcomes = await appState.retryMonitoring(batch: batch) {
+                state.wrappedValue.accept(batch)
+            }
             state.wrappedValue.finish(batch, outcomes: outcomes)
         }
     }

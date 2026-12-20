@@ -6,6 +6,66 @@ import XCTest
 #if DEBUG
 @MainActor
 final class MonitoringRetryAppStateTests: XCTestCase {
+    func testWindowReplacesResultsOnlyAfterTheSchedulerMakesItsFirstReservation() async throws {
+        enum Boundary: CaseIterable { case suspended, cancelled, noLongerEligible, suspendedAfterReservation }
+        for boundary in Boundary.allCases {
+            let host = server()
+            let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 1_000))
+            let probe = RetryAppProbe()
+            let app = await makeApp(probe, servers: [host], clock: clock)
+            defer { probe.close(); _ = app.beginShutdownStateTransition() }
+            probe.results[host.id] = .failure(.timeout)
+            await app.refresh(host)
+            let scope = DashboardAttentionScope(inputs: [DashboardServerMetadataInput(server: host)], indices: [0])
+            var window = DashboardRetryState()
+            func prepare() throws -> DashboardRetryState.Batch {
+                try XCTUnwrap(window.prepare(
+                    scope: scope, monitoring: "all", servers: [host], clock: app.attentionClock,
+                    generation: { app.monitoringGeneration(for: $0) }
+                ))
+            }
+            clock.advance(by: 1)
+            let first = try prepare()
+            let firstResults = await app.retryMonitoring(batch: first) { window.accept(first) }
+            window.finish(first, outcomes: firstResults)
+            let completed = try XCTUnwrap(window.latest)
+            XCTAssertEqual(completed.rows.first?.outcome, .failure(.timeout))
+            let next = try prepare()
+            XCTAssertEqual(window.latest, completed)
+            if boundary == .suspended { app.setMonitoringSleeping(true) }
+            if boundary == .noLongerEligible { host.enableDashboardMonitor = false }
+            var accepted = 0
+            let task = Task {
+                if boundary == .cancelled { withUnsafeCurrentTask { $0?.cancel() } }
+                return await app.retryMonitoring(batch: next) {
+                    accepted += 1
+                    window.accept(next)
+                }
+            }
+            defer { task.cancel() }
+            if boundary == .suspendedAfterReservation {
+                try await wait { app.isRefreshing(host) }
+                XCTAssertEqual(window.latest?.id, next.id)
+                XCTAssertTrue(window.latest?.isRunning == true)
+                app.setMonitoringSleeping(true)
+            }
+            let outcomes = await task.value
+            window.finish(next, outcomes: outcomes)
+            if boundary == .suspendedAfterReservation {
+                XCTAssertEqual(accepted, 1)
+                XCTAssertEqual(window.latest?.id, next.id)
+                XCTAssertEqual(window.latest?.rows.first?.outcome, .skipped(.suspended))
+                XCTAssertEqual(window.summary, .init(succeeded: 0, unsuccessful: 0, skipped: 1))
+            } else {
+                XCTAssertEqual(accepted, 0, "\(boundary)")
+                XCTAssertEqual(window.latest, completed, "\(boundary)")
+                XCTAssertEqual(window.summary, completed.summary)
+            }
+            XCTAssertEqual(probe.ids, [host.id, host.id])
+            XCTAssertFalse(app.isRefreshing(host))
+        }
+    }
+
     func testFiveHostRetryCapturesActualAttemptsClickExclusionsAndQueuedRecovery() async throws {
         let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 1_000))
         let success = server(), authentication = server(), busy = server(), key = server(), recovered = server()

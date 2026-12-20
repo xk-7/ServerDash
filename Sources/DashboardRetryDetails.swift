@@ -25,11 +25,22 @@ extension DashboardRetryState {
         scope: DashboardAttentionScope, monitoring: String, servers: [ServerRecord],
         clock: MonitoringAttentionClock, now: Date = .now, generation: @escaping @MainActor (ServerRecord) -> UInt64?
     ) -> Batch? {
+        guard let batch = prepare(
+            scope: scope, monitoring: monitoring, servers: servers, clock: clock, now: now, generation: generation
+        ) else { return nil }
+        accept(batch)
+        return batch
+    }
+
+    @MainActor mutating func prepare(
+        scope: DashboardAttentionScope, monitoring: String, servers: [ServerRecord],
+        clock: MonitoringAttentionClock, now: Date = .now, generation: @escaping @MainActor (ServerRecord) -> UInt64?
+    ) -> Batch? {
         // The visible grid is throttled. Read membership and busy flags from
         // the same live clock turn, in the directory order at this click.
         let selection = scope.selection(monitoring: monitoring, clock: clock)
         let targets = retryServerIndex(servers)
-        return begin(selection, suspended: clock.isSuspended, now: now) { id in
+        return prepare(selection, suspended: clock.isSuspended, now: now) { id in
             guard let server = targets[id], let generation = generation(server) else { return nil }
             return DashboardRetryTarget(
                 name: server.name, host: server.host, generation: generation,

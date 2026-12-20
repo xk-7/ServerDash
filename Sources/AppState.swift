@@ -1761,12 +1761,17 @@ final class AppState: ObservableObject {
         return (server, config)
     }
 
-    func retryMonitoring(batch: DashboardRetryState.Batch) async -> [UUID: DashboardRetryOutcome] {
+    func retryMonitoring(
+        batch: DashboardRetryState.Batch, onFirstReservation: () -> Void = {}
+    ) async -> [UUID: DashboardRetryOutcome] {
         var evidence: [UUID: MonitoringRetryEvidence] = [:]
         for id in batch.serverIDs where evidence[id] == nil {
             evidence[id] = MonitoringRetryEvidence(generation: batch.generations[id])
         }
-        _ = await submitMonitoring(batch.serverIDs, scope: .attention, batch: batch.id, evidence: evidence)
+        _ = await submitMonitoring(
+            batch.serverIDs, scope: .attention, batch: batch.id, evidence: evidence,
+            onFirstReservation: onFirstReservation
+        )
         return evidence.mapValues { $0.outcome }
     }
 
@@ -1791,7 +1796,7 @@ final class AppState: ObservableObject {
 
     private func submitMonitoring(
         _ requested: [UUID], scope: RefreshScope, batch: UUID = UUID(),
-        evidence: [UUID: MonitoringRetryEvidence] = [:]
+        evidence: [UUID: MonitoringRetryEvidence] = [:], onFirstReservation: () -> Void = {}
     ) async -> [UUID: Bool] {
         guard !requested.isEmpty else { return [:] }
         guard !didShutdown, !attentionClock.isSuspended else {
@@ -1833,6 +1838,7 @@ final class AppState: ObservableObject {
             generations[id] = generation
             ids.append(id)
             monitoringReservations[id] = MonitoringReservation(batch: batch, scope: scope, evidence: receipt)
+            if ids.count == 1 { onFirstReservation() }
             setRefreshing(true, serverID: id)
         }
         guard !ids.isEmpty else {

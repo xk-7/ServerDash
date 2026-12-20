@@ -132,8 +132,8 @@ struct DashboardRetryRow: Identifiable, Equatable, Sendable {
     }
 }
 
-/// Owned by one window. Only the latest batch retains rows. For older work
-/// we need only the reservation owner, so a late reply cannot free newer work.
+/// Owned by one window. Until the scheduler responds, each click holds a
+/// frozen candidate. Only the most recent accepted batch keeps its rows.
 struct DashboardRetryState {
     struct Batch: Sendable {
         let id: UUID
@@ -184,6 +184,9 @@ struct DashboardRetryState {
     }
 
     private var owners: [UUID: UUID] = [:]
+    private var pending: [UUID: (order: UInt64, record: Record)] = [:]
+    private var clickOrder: UInt64 = 0
+    private var acceptedOrder: UInt64 = 0
     private var summaryDismissed = false
     private(set) var latest: Record?
     var summary: Summary? { summaryDismissed ? nil : latest?.summary }
@@ -192,9 +195,19 @@ struct DashboardRetryState {
         owners.isEmpty ? selection.retryIDs : selection.retryIDs.filter { owners[$0] == nil }
     }
 
-    /// The dashboard supplies a live lookup. ID-only callers retain the
-    /// original summary API, with no generation that could authorize navigation.
+    /// Synchronous callers that already own the submission can start it at once.
     mutating func begin(
+        _ selection: DashboardAttentionSelection, suspended: Bool, now: Date = .now,
+        target: ((UUID) -> DashboardRetryTarget?)? = nil
+    ) -> Batch? {
+        guard let batch = prepare(selection, suspended: suspended, now: now, target: target) else { return nil }
+        accept(batch)
+        return batch
+    }
+
+    /// Block duplicate clicks immediately, without replacing a running or
+    /// completed record until the first scheduler reservation is established.
+    mutating func prepare(
         _ selection: DashboardAttentionSelection, suspended: Bool, now: Date = .now,
         target: ((UUID) -> DashboardRetryTarget?)? = nil
     ) -> Batch? {
@@ -227,13 +240,33 @@ struct DashboardRetryState {
         guard !ids.isEmpty else { return nil }
         let batch = Batch(serverIDs: ids, generations: generations, attentionCount: rows.count)
         for id in ids { owners[id] = batch.id }
-        latest = Record(id: batch.id, startedAt: now, rows: rows)
-        summaryDismissed = false
+        clickOrder += 1
+        pending[batch.id] = (clickOrder, Record(id: batch.id, startedAt: now, rows: rows))
         return batch
     }
 
-    mutating func finish(_ batch: Batch, outcomes: [UUID: DashboardRetryOutcome]) {
+    mutating func accept(_ batch: Batch) {
+        // Tasks can run out of click order, and wall-clock dates can repeat.
+        guard let candidate = pending.removeValue(forKey: batch.id), candidate.order > acceptedOrder else { return }
+        acceptedOrder = candidate.order
+        latest = candidate.record
+        summaryDismissed = false
+    }
+
+    mutating func reject(_ batch: Batch) {
+        guard pending.removeValue(forKey: batch.id) != nil else { return }
+        release(batch)
+    }
+
+    private mutating func release(_ batch: Batch) {
         for id in batch.serverIDs where owners[id] == batch.id { owners[id] = nil }
+    }
+
+    mutating func finish(_ batch: Batch, outcomes: [UUID: DashboardRetryOutcome]) {
+        // No acceptance means the scheduler made zero reservations, regardless
+        // of the returned exclusion reasons. Leave the prior summary untouched.
+        pending[batch.id] = nil
+        release(batch)
         guard latest?.id == batch.id, latest?.isRunning == true else { return }
         latest?.finish(with: outcomes)
     }
