@@ -3,6 +3,7 @@
 
 import json
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -209,6 +210,22 @@ class ReleaseDestinationTests(unittest.TestCase):
         self.assert_rejected(PHONE, release=True)
         self.assertEqual(marker.read_text(), "keep")
         self.assertEqual(self.calls.read_text().splitlines(), [f"{self.tools}/xcrun simctl list --json"])
+
+    def test_default_release_uses_current_app_version_and_notice(self):
+        # A stale default can otherwise keep selecting the previous release's directory.
+        project = (SCRIPTS.parent / "project.yml").read_text()
+        versions = re.findall(r'^\s*MARKETING_VERSION: "(\d+\.\d+\.\d+)"$', project, re.M)
+        self.assertEqual(len(versions), 3)
+        self.assertEqual(len(set(versions)), 1)
+        notice = SCRIPTS.parent / f"Docs/RELEASE_NOTES_{versions[0]}.md"
+        self.assertIn(versions[0], notice.read_text())
+        shutil.copyfile(notice, self.root / "Docs" / notice.name)
+        (self.root / "Scripts/dev-doctor.sh").write_text('echo "$*" > "$HOME/calls"\nexit 36\n')
+        result = subprocess.run(["/bin/bash", "Scripts/" + RELEASE], cwd=self.root,
+                                env=dict(PATH=str(self.tools), HOME=str(self.root), TMPDIR=str(self.root)),
+                                capture_output=True, text=True, timeout=10)
+        self.assertEqual(result.returncode, 36, result.stderr)
+        self.assertEqual(self.calls.read_text(), f"--release {versions[0]}\n")
 
     def test_ineligible_destination_stops_release_before_rdp_or_compilation(self):
         self.available = HEADER + destination(PAD_ID)

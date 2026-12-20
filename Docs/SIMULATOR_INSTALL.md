@@ -1,9 +1,9 @@
 # ServerDash iPhone / iPad Simulator 安装说明
 
-ServerDash 1.0.9（Build 14）的两个 ZIP 仅供 Mac 上的 Xcode 模拟器使用，不能安装到实体 iPhone 或 iPad。
+**1.0.10（Build 15）尚未发布。** 本说明适用于该版本的本地测试包和已发布的 1.0.9（Build 14）。两个 ZIP 仅供 Mac 上的 Xcode 模拟器使用，不能安装到实体 iPhone 或 iPad。
 
 1. 在 Mac 上用 Xcode 26 启动一个运行 iOS 或 iPadOS 18 及以上版本的 iPhone 或 iPad 模拟器。
-2. 核对下载文件的 SHA-256 校验值，解压对应的 ZIP，打开包含 `ServerDashMobile.app` 和 `安装说明.md` 的文件夹。
+2. 用同一版本随附的 SHA-256 清单核对文件，解压对应的 ZIP，打开包含 `ServerDashMobile.app` 和 `安装说明.md` 的文件夹。
 3. 将 `ServerDashMobile.app` 拖入已启动的模拟器。也可以在终端中进入上述文件夹，确保只启动了目标模拟器，然后运行以下命令。
 
 ```bash

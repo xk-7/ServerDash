@@ -4,6 +4,8 @@
 
 ServerDash is a native macOS, iPhone, and iPad monitoring, SSH terminal, and SFTP client for Linux VPS hosts. It is built with SwiftUI, requires macOS 14 or iOS/iPadOS 18, and does not require a server-side agent.
 
+**1.0.10 (build 15) is in development and has not been released.** The [candidate notes](Docs/RELEASE_NOTES_1.0.10.md) cover mobile monitoring and per-host Mac retry results. Downloads below are for 1.0.9.
+
 ## Download [ServerDash 1.0.9](https://github.com/xk-7/ServerDash/releases/tag/v1.0.9) (build 14)
 
 **[macOS universal DMG](https://github.com/xk-7/ServerDash/releases/download/v1.0.9/ServerDash-1.0.9-macOS.dmg)** · [SHA-256 checksums](https://github.com/xk-7/ServerDash/releases/download/v1.0.9/ServerDash-1.0.9-SHA256SUMS.txt) · [Offline release notes](https://github.com/xk-7/ServerDash/releases/download/v1.0.9/ServerDash-1.0.9-Release-Notice.md)
@@ -82,12 +84,15 @@ Mixed-protocol host configuration files can also be exported/imported locally wi
 - Reorderable and hideable monitoring cards with automatic capability-based visibility.
 - Shared dashboard/machine search, group/tag/monitoring filters, and name/group/creation-date sorting on all three platforms. Space-separated terms match across names, addresses, usernames, tags, and notes without changing monitoring scope. Retry failed monitoring from the Mac toolbar (`⌘⇧R`).
 - On the Mac dashboard, **Needs attention** counts monitored SSH hosts with failed or overdue samples in the selected group and its subgroups, filtered by tag and search text. Retry one host or all eligible hosts in the current results. Scoped retries and both global shortcuts skip busy hosts and those awaiting credential, Keychain or host-key review. Refresh All (⌘R) includes paused hosts for a one-time refresh. Retry Failed (⇧⌘R) only retries enabled monitors with collection failures.
+- In the 1.0.10 candidate, **View details** shows each host in the original scope and explains any skipped or discarded result. Reopen the last result from the refresh menu after changing filters or returning from a host. Each window keeps just its latest submitted batch in memory. Start a new retry from the current dashboard.
 - On Mac, `⌘F` focuses dashboard or machine search, preserving input and focus across window resizing. Multi-selected SSH hosts can enable or pause automatic monitoring together; pausing retains snapshots, history, and sessions, and still allows a single manual refresh.
 - Capability probing, SSH latency, last-success timestamps, data age, and stale-data indicators.
 - The Mac monitoring coordinator provides per-server deduplication, priority scheduling, capped retry backoff, low-power behavior, and configurable 1–60 second refresh intervals or manual mode.
 - Independent per-server runtime state, incremental fleet summaries, explicit first-snapshot waiting UI, and preservation of the last successful data after a collection failure.
 - Mobile distinguishes online, attention-needed, pending, and paused hosts, with pull-to-refresh, failed-host retry, direct server creation, network rates, and stale-data labels. iPad uses an adaptive grid; accessibility text sizes switch cards to a vertical layout.
-- Mobile monitoring is owned by the root view and continues when switching pages in the foreground. At most three hosts collect concurrently, with per-host deduplication and slots held until SSH closes. Choose manual mode or a 5/15/30/60-second delay after each completed round; failed-host backoff caps at five minutes and manual refresh bypasses it.
+- Mobile monitoring continues when switching pages in the foreground. At most three hosts collect concurrently, with per-host deduplication and slots held until SSH closes. Choose manual mode or a 5/15/30/60-second delay after each completed round. Temporary failures back off for up to five minutes.
+- In the 1.0.10 candidate, automatic and bulk checks, including pull-to-refresh, stop on an unknown or changed host key without prompting. They skip hosts awaiting trust, authentication or Keychain review. Verify the fingerprint or fix the credentials, then refresh that server from its details. Only a valid sample clears the hold. Editing a connection or shared credential invalidates affected requests and pending prompts.
+- Automatic mode marks mobile samples overdue after three refresh intervals or 60 seconds, whichever is longer. Returning to the foreground gives the same grace period. A failure is visible immediately. Manual mode keeps the last success time without aging samples into failures.
 - Pause individual hosts in the mobile editor. Deleting a host cancels its queued/running monitoring and closes its terminal; late results cannot restore deleted state. Cancelling a host-trust request dismisses that request and unblocks the next host.
 
 ### Local Monitoring History and Data Gaps
@@ -225,6 +230,8 @@ The project uses local `Vendor/SwiftTerm`, `Vendor/Citadel`, `Vendor/swift-nio-s
 
 ## Development Status
 
+Version **1.0.10 (build 15, unreleased)** adds a manual recovery path for mobile monitoring and a per-window record of the most recent scoped retry on Mac. The storage schema, credential formats and pinned dependencies are unchanged.
+
 Version **1.0.9 (build 14)** adds the **Needs attention** filter and scoped retries to the Mac dashboard. The Mac terminal now displays a local shell’s final output before reporting its exit. Pending input from a stopped session can no longer reach a new session. The release script checks both Simulator destinations before compilation and marks Chinese filenames as UTF-8 in the ZIPs. See the [1.0.9 release notes](Docs/RELEASE_NOTES_1.0.9.md).
 
 Version 1.0.8 (build 13) improves how the connection route, SSH tunnel, batch command and GIF export sheets fit in smaller Mac windows. It also gives the terminal workspace, appearance settings and preview distinct accessibility labels. The packaging script standardizes file permissions on the copies used for the DMG and Simulator ZIPs. Mobile features and Mac RDP dependencies are unchanged from 1.0.7. See the [1.0.8 release notes](Docs/RELEASE_NOTES_1.0.8.md).
@@ -235,7 +242,7 @@ Version 1.0.6 (build 11) was a stability update to 1.0.5: deleting machines keep
 
 Version 1.0.5 (build 10) refined native macOS layout, stable group/tag filters, SFTP selection and scroll retention, editor search/undo, and local Shell validation. Batched startup queries, incremental history maintenance and cached browser/search/highlight work reduce repeated computation while preserving monitoring cadence and connection lifecycles. Swift 5.9, complete strict-concurrency checking, SwiftData V5 and mobile features are unchanged; RDP remains in development. See the [1.0.5 release notes](Docs/RELEASE_NOTES_1.0.5.md), [scoped performance results](Docs/MAC_PERFORMANCE_QA.md), and [macOS workbench acceptance record](Docs/WORKBENCH_UI_QA.md).
 
-The universal `ServerDashMobile` target builds for iPhone and iPad Simulator. Its focused suite currently contains 65 tests, including 41 shared session-migration cases for format mapping, malformed-input handling, duplicate detection, skipped-session reporting, ZIP traversal/symlink hardening, secret omission, Keychain authorization, cancellation, and rollback; the remaining tests cover connection contracts, local Citadel password/key/PTY integration, actionable authentication-error mapping, host trust and cancellation, monitoring concurrency/backoff, background recovery/deletion cleanup, metadata search, fleet summaries, card rendering, platform capability gating, and secret redaction. The vendored NIOSSH suite adds two malformed-ECDSA-signature regression tests. Physical-device SSH/SFTP and accessibility checks remain explicitly unexecuted; see the [mobile device checklist](Docs/MOBILE_DEVICE_TEST_CHECKLIST.md).
+The `ServerDashMobile` tests cover shared session migration and terminal behavior, Citadel connections, trust decisions, foreground monitoring, editing, and adaptive layouts. The 1.0.9 baseline contains 106 mobile tests. The separate 357-test NIOSSH baseline includes both malformed-ECDSA-signature regressions. Simulator layouts do not establish physical-device SSH/SFTP or VoiceOver coverage. See the [mobile device checklist](Docs/MOBILE_DEVICE_TEST_CHECKLIST.md).
 
 The existing macOS S11 professional SSH routes and tunnels remain available and continue to use system OpenSSH. Production multi-hop, authenticated proxies, Remote Forward, hardware keys, and long-running stability still require isolated or real-device validation.
 
@@ -343,13 +350,13 @@ intentional diagnostic build and are always reported: `SERVERDASH_ALLOW_DIRTY=1`
 branch, and legacy-worktree overrides are listed by the
 `./Scripts/dev-doctor.sh --help` command.
 
-Build the macOS, iPhone Simulator, and iPad Simulator GitHub Release artifacts, plus an unsigned iOS Device Release compile check:
+Build the candidate macOS, iPhone Simulator, and iPad Simulator packages and compile the unsigned iOS Device Release target using the release checks above. This command does not publish packages.
 
 ```bash
-./Scripts/build-release-artifacts.sh 1.0.9
+./Scripts/build-release-artifacts.sh 1.0.10
 ```
 
-The build requires available **iPhone 17 Pro** and **iPad Air 11-inch (M3)** Simulator destinations on compatible iOS runtimes. The script selects each by UDID and stops if either is missing. It writes artifacts and SHA-256 checksums to `dist/v1.0.9/`. See the [Simulator installation guide](Docs/SIMULATOR_INSTALL.md) and [1.0.9 release notes](Docs/RELEASE_NOTES_1.0.9.md).
+The build requires available **iPhone 17 Pro** and **iPad Air 11-inch (M3)** Simulator destinations on compatible iOS runtimes. The script selects each by UDID and stops if either is missing. The default is 1.0.10. Packages and SHA-256 checksums go to `dist/v1.0.10/`. See the [Simulator installation guide](Docs/SIMULATOR_INSTALL.md) and [candidate notes](Docs/RELEASE_NOTES_1.0.10.md).
 
 ## Project Layout
 

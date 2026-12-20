@@ -27,9 +27,12 @@ assumption that SSH sessions can remain alive indefinitely in the background.
    `31cdc3c3391a10460dedf1170530cf651d2ca496` malformed-ECDSA-signature fix for
    GHSA-998x-vgvp-xwpc. Real mobile SSH delivery is blocked if this regression
    test fails or the patch cannot be maintained safely.
-5. Host-key verification always fails closed. The SSH handshake pauses for an
-   explicit decision when a key is unknown or changed. A rejection closes the
-   connection. There is no global accept-all mode.
+5. Host-key verification always fails closed. Starting with the 1.0.10
+   candidate, automatic and bulk monitoring compare the key from the SSH
+   handshake with saved trust and stop on an unknown or changed key. Only
+   an explicit single-host refresh, terminal or SFTP connection can request
+   a decision. Rejection stops the connection. Trust for one connection
+   never changes the saved key. Replacement requires explicit consent.
 6. Mobile authentication supports passwords and imported OpenSSH Ed25519/RSA
    private keys. Passwords, private keys, and passphrases use
    `kSecAttrAccessibleWhenUnlockedThisDeviceOnly`. External key paths, SSH Agent,
@@ -37,8 +40,10 @@ assumption that SSH sessions can remain alive indefinitely in the background.
 7. The mobile app uses the V3 SwiftData schema in its own sandbox container with
    CloudKit disabled. It does not migrate, import, or synchronize the Mac store.
 8. On background entry, new monitoring work stops and live SSH/SFTP resources are
-   closed. Monitoring may reconnect after foregrounding. Terminals and file
-   transfers require an explicit new attempt; remote process recovery and
+   closed. Eligible monitors may reconnect after foregrounding. Returning
+   to the foreground does not clear a credential or trust hold. Only a
+   successful single-host sample can clear that hold. Terminals and file
+   transfers require an explicit new attempt. Remote process recovery and
    resumable transfer are not promised.
 9. SwiftServer is an interaction and product reference only. No SwiftServer code,
    text, or assets are copied.
