@@ -1,3 +1,4 @@
+import SwiftData
 import SwiftUI
 
 // Build only at submit time or while inspecting results. The live directory
@@ -52,6 +53,23 @@ extension DashboardRetryState {
 }
 
 extension DashboardRetryState.Record {
+    /// The sheet keeps only the checked tokens. Resolving another row while
+    /// scrolling neither fetches a model nor allocates a new generation.
+    @MainActor func verifiedGenerations(
+        servers: [ServerRecord], appState: AppState, inspecting inspection: MonitoringRetryInspection? = nil
+    ) -> [UUID: UInt64] {
+        let lookup = retryServerIndex(servers)
+        let pass = inspection ?? MonitoringRetryInspection()
+        var result: [UUID: UInt64] = [:]
+        for row in rows {
+            guard let server = lookup[row.id],
+                  let generation = appState.confirmedMonitoringGeneration(for: server, inspecting: pass),
+                  row.matches(generation: generation) else { continue }
+            result[row.id] = generation
+        }
+        return result
+    }
+
     var resultText: String {
         guard let summary else { return "重试中" }
         return "成功 \(summary.succeeded) 台 · 未成功 \(summary.unsuccessful) 台 · 跳过 \(summary.skipped) 台"
@@ -143,6 +161,7 @@ struct DashboardRetryDetails: View {
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var appState: AppState
     @AppStorage("hideIPInformation") private var hideIPInformation = false
+    @State private var verified: [UUID: UInt64] = [:]
 
     @Binding var retries: DashboardRetryState
     let servers: [ServerRecord]
@@ -151,7 +170,17 @@ struct DashboardRetryDetails: View {
     var body: some View {
         // If opened mid-retry, observe the same window binding as the summary.
         if let record = retries.latest {
-            content(record).id(record.id)
+            content(record)
+                .id(record.id)
+                .onChange(of: record.id, initial: true) { _, _ in
+                    verified = record.verifiedGenerations(servers: servers, appState: appState)
+                }
+                .onReceive(NotificationCenter.default.publisher(for: ModelContext.didSave)
+                    .filter(MonitoringRetryInspection.mayChangeTargets)
+                    .map { _ in () }.receive(on: RunLoop.main)) { _ in
+                        let updated = record.verifiedGenerations(servers: servers, appState: appState)
+                        if verified != updated { verified = updated }
+                    }
         }
     }
 
@@ -168,11 +197,18 @@ struct DashboardRetryDetails: View {
                         let server = targets[row.id]
                         let presentation = DashboardRetryRowPresentation(
                             row: row, server: server,
-                            generation: server.flatMap { appState.monitoringGeneration(for: $0) },
+                            generation: verified[row.id],
                             hideIPInformation: hideAddresses
                         )
                         DashboardRetryDetailRow(number: index + 1, row: row, presentation: presentation) { action in
-                            onOpen(DashboardRetryDestination(batchID: record.id, serverID: row.id, action: action))
+                            let destination = DashboardRetryDestination(batchID: record.id, serverID: row.id, action: action)
+                            guard let server, let generation = appState.confirmedMonitoringGeneration(for: server),
+                                  destination.resolve(in: retries.latest, server: server, generation: generation,
+                                                      hideIPInformation: hideAddresses) != nil else {
+                                verified[row.id] = nil
+                                return
+                            }
+                            onOpen(destination)
                         }
                     }
                 }

@@ -1710,13 +1710,17 @@ final class AppState: ObservableObject {
     /// Identity tokens are created only for hosts participating in a retry.
     /// A shared identity can change before its observer updates the cache.
     /// Checking it here also protects rows reopened during that interval.
-    func monitoringGeneration(for server: ServerRecord) -> UInt64? {
+    func monitoringGeneration(
+        for server: ServerRecord, inspecting inspection: MonitoringRetryInspection? = nil
+    ) -> UInt64? {
         guard !server.isDeleted, serverRecords[server.id] === server else { return nil }
-        return monitoringGeneration(for: server.id)
+        return monitoringGeneration(for: server.id, inspecting: inspection)
     }
 
-    func monitoringGeneration(for serverID: UUID) -> UInt64? {
-        guard let (server, config) = currentRetryTarget(for: serverID) else { return nil }
+    func monitoringGeneration(
+        for serverID: UUID, inspecting inspection: MonitoringRetryInspection? = nil
+    ) -> UInt64? {
+        guard let (server, config) = currentRetryTarget(for: serverID, inspecting: inspection) else { return nil }
         let revisions = MonitoringRetryTargetVersion.revisions(for: config)
         if let existing = retryTargetVersions[serverID] {
             guard !existing.wasPersisted || server.modelContext != nil else { return nil }
@@ -1733,40 +1737,35 @@ final class AppState: ObservableObject {
     /// Check the stored route and advanced settings again at the action
     /// boundary. Only the in-memory token is retired on mismatch. These reads
     /// never start a connection or publish configuration to the scheduler.
-    func confirmedMonitoringGeneration(for server: ServerRecord) -> UInt64? {
-        guard !server.isDeleted, let (registered, config) = currentRetryTarget(for: server.id),
+    func confirmedMonitoringGeneration(
+        for server: ServerRecord, inspecting inspection: MonitoringRetryInspection? = nil
+    ) -> UInt64? {
+        guard !server.isDeleted,
+              let (registered, config) = currentRetryTarget(for: server.id, inspecting: inspection),
               registered === server, let version = retryTargetVersions[server.id],
+              !version.wasPersisted || server.modelContext != nil,
               version.credentialRevisions == MonitoringRetryTargetVersion.revisions(for: config) else { return nil }
-        guard let context = server.modelContext else { return version.wasPersisted ? nil : version.generation }
-        let id = server.id
-        do {
-            let hosts = try context.fetch(FetchDescriptor<ServerRecord>(predicate: #Predicate { $0.id == id }))
-            let routes = try context.fetch(FetchDescriptor<ConnectionRouteRecord>(predicate: #Predicate { $0.serverID == id }))
-            let settings = try context.fetch(FetchDescriptor<SSHAdvancedSettingsRecord>(predicate: #Predicate { $0.serverID == id }))
-            // The editor can fall back to defaults for malformed data. That
-            // fallback is not evidence of an unchanged monitoring target.
-            let advanced = try settings.first.map {
-                try JSONDecoder().decode(SSHAdvancedSettingsDraft.self, from: $0.settingsData)
-            }
-            if hosts.count == 1, hosts.first === server, settings.count <= 1,
-               let route = ConnectionConfigResolver.persistedRoute(for: id, routes: routes),
-               route == config.route, advanced == config.advancedSettings {
-                return version.generation
-            }
-        } catch {
-            // Read failures cannot prove continuity either.
-        }
-        retryTargetVersions[id] = nil
-        return nil
+        return version.generation
     }
 
-    private func currentRetryTarget(for id: UUID) -> (ServerRecord, ServerConnectionConfig)? {
+    private func currentRetryTarget(
+        for id: UUID, inspecting inspection: MonitoringRetryInspection?
+    ) -> (ServerRecord, ServerConnectionConfig)? {
         guard !didShutdown, !removedServerIDs.contains(id), !machinesBeingDeleted.contains(id),
               let server = serverRecords[id], !server.isDeleted,
               let config = configs[id], config.matchesMonitoringRecord(server) else { return nil }
-        guard config.matchesStoredMonitoringIdentity(server) else {
-            retryTargetVersions[id] = nil
-            return nil
+        if let context = server.modelContext {
+            let targets: MonitoringRetryTargets?
+            if let inspection {
+                targets = inspection.targets(in: context)
+            } else {
+                targets = try? MonitoringRetryTargets(in: context, only: server)
+            }
+            guard let targets else { return nil }
+            guard targets.matches(server, config: config) else {
+                retryTargetVersions[id] = nil
+                return nil
+            }
         }
         return (server, config)
     }
@@ -1823,6 +1822,7 @@ final class AppState: ObservableObject {
         let schedule = currentMonitoringSchedule()
         var generations: [UUID: UInt64] = [:]
         var ids: [UUID] = []
+        let inspection = evidence.count > 1 ? MonitoringRetryInspection() : nil
         for id in requested {
             guard generations[id] == nil else { continue }
             let receipt = evidence[id]
@@ -1832,7 +1832,8 @@ final class AppState: ObservableObject {
                 continue
             }
             if let receipt {
-                guard let expected = receipt.generation, monitoringGeneration(for: server) == expected else {
+                guard let expected = receipt.generation,
+                      monitoringGeneration(for: server, inspecting: inspection) == expected else {
                     receipt.outcome = .skipped(.targetChanged)
                     continue
                 }
@@ -1861,10 +1862,11 @@ final class AppState: ObservableObject {
         defer {
             // A collector takes ownership of its own busy flag on dispatch. Only
             // release cancelled/rejected reservations still belonging to us.
+            let cleanup = evidence.count > 1 ? MonitoringRetryInspection() : nil
             for id in ids where monitoringReservations[id]?.batch == batch {
                 if let receipt = evidence[id], receipt.outcome == .skipped(.unconfirmed) {
                     // A reservation that has never left this map did not run.
-                    receipt.outcome = .skipped(monitoringGeneration(for: id) == receipt.generation
+                    receipt.outcome = .skipped(monitoringGeneration(for: id, inspecting: cleanup) == receipt.generation
                         ? .ineligible : .targetChanged)
                 }
                 monitoringReservations[id] = nil

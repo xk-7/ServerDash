@@ -60,31 +60,6 @@ extension ServerConnectionConfig {
             && authentication == server.authentication && privateKeyPath == server.privateKeyPath
     }
 
-    /// Imported keys share an empty path. Selecting another existing key
-    /// changes neither the server fields nor either keychain revision.
-    @MainActor
-    func matchesStoredMonitoringIdentity(_ server: ServerRecord) -> Bool {
-        guard let identityID = server.identityID, let context = server.modelContext else { return true }
-        do {
-            let identities = try context.fetch(FetchDescriptor<IdentityRecord>(
-                predicate: #Predicate { $0.id == identityID }
-            ))
-            guard identities.count == 1, let identity = identities.first, !identity.isDeleted,
-                  !identityReferenceMissing, identity.sshKeyID == sshKeyID else { return false }
-            var keys: [SSHKeyRecord] = []
-            if let keyID = identity.sshKeyID {
-                keys = try context.fetch(FetchDescriptor<SSHKeyRecord>(predicate: #Predicate { $0.id == keyID }))
-                guard keys.count == 1, keys.first?.isDeleted == false else { return false }
-            }
-            let current = ConnectionConfigResolver.resolve(server: server, identities: identities, keys: keys)
-            return current.username == username && current.authentication == authentication
-                && current.privateKeyPath == privateKeyPath && current.usesImportedKey == usesImportedKey
-                && current.hasPassphrase == hasPassphrase
-        } catch {
-            return false
-        }
-    }
-
     /// A local key's implicit account and the editor's explicit host UUID
     /// designate the same account. Similarly a legacy host can acquire an
     /// explicit copy of its existing SSH settings on save.
@@ -96,5 +71,118 @@ extension ServerConnectionConfig {
         if previous.advancedSettings == nil { previous.advancedSettings = .legacyDefault }
         if next.advancedSettings == nil { next.advancedSettings = .legacyDefault }
         return previous == next
+    }
+}
+
+/// A synchronous read for one click, reservation pass or details presentation.
+/// No model, credential or configuration is retained by the window's record.
+@MainActor
+struct MonitoringRetryTargets {
+    private let context: ModelContext
+    private let hosts: [UUID: [ServerRecord]]
+    private let identities: [UUID: [IdentityRecord]]
+    private let keys: [UUID: [SSHKeyRecord]]
+    private let routes: [UUID?: [ConnectionRouteRecord]]
+    private let settings: [UUID: [SSHAdvancedSettingsRecord]]
+
+    init(in source: ModelContext, only server: ServerRecord? = nil) throws {
+        // A cancelled form must not revoke the committed target. Look through
+        // the observer delay using a fresh reader, even in another window.
+        let reader: ModelContext
+        if let server, source.insertedModelsArray.contains(where: { $0 === server }) {
+            // An individual synchronous sample can seed a newly inserted host.
+            reader = source
+        } else {
+            reader = ModelContext(source.container)
+        }
+        context = reader
+        if let server {
+            let id = server.id
+            hosts = [id: try reader.fetch(FetchDescriptor<ServerRecord>(predicate: #Predicate { $0.id == id }))]
+            routes = [id: try reader.fetch(FetchDescriptor<ConnectionRouteRecord>(predicate: #Predicate { $0.serverID == id }))]
+            settings = [id: try reader.fetch(FetchDescriptor<SSHAdvancedSettingsRecord>(predicate: #Predicate { $0.serverID == id }))]
+            if let identityID = server.identityID {
+                let records = try reader.fetch(FetchDescriptor<IdentityRecord>(predicate: #Predicate { $0.id == identityID }))
+                identities = [identityID: records]
+                if let keyID = records.first?.sshKeyID {
+                    keys = [keyID: try reader.fetch(FetchDescriptor<SSHKeyRecord>(predicate: #Predicate { $0.id == keyID }))]
+                } else {
+                    keys = [:]
+                }
+            } else {
+                identities = [:]
+                keys = [:]
+            }
+        } else {
+            hosts = Dictionary(grouping: try reader.fetch(FetchDescriptor<ServerRecord>()), by: \.id)
+            routes = Dictionary(grouping: try reader.fetch(FetchDescriptor<ConnectionRouteRecord>()), by: \.serverID)
+            settings = Dictionary(grouping: try reader.fetch(FetchDescriptor<SSHAdvancedSettingsRecord>()), by: \.serverID)
+            identities = Dictionary(grouping: try reader.fetch(FetchDescriptor<IdentityRecord>()), by: \.id)
+            keys = Dictionary(grouping: try reader.fetch(FetchDescriptor<SSHKeyRecord>()), by: \.id)
+        }
+    }
+
+    func matches(_ server: ServerRecord, config: ServerConnectionConfig) -> Bool {
+        let id = server.id
+        guard server.modelContext?.container === context.container,
+              let records = hosts[id], records.count == 1, let saved = records.first,
+              saved.persistentModelID == server.persistentModelID, config.matchesMonitoringRecord(saved),
+              let route = ConnectionConfigResolver.persistedRoute(for: id, routes: routes[id] ?? []),
+              route == config.route else { return false }
+        // The editor's defaults are not proof that a malformed setting matches.
+        let advanced = settings[id] ?? []
+        guard advanced.count <= 1 else { return false }
+        if let record = advanced.first {
+            guard let decoded = try? JSONDecoder().decode(SSHAdvancedSettingsDraft.self, from: record.settingsData),
+                  decoded == config.advancedSettings else { return false }
+        } else if config.advancedSettings != nil { return false }
+        guard let identityID = saved.identityID else { return true }
+        // Switching between imported keys can leave both the server's empty
+        // path and every keychain revision unchanged.
+        guard let matches = identities[identityID], matches.count == 1, let identity = matches.first,
+              !config.identityReferenceMissing, identity.sshKeyID == config.sshKeyID else { return false }
+        let selected = identity.sshKeyID.flatMap { keys[$0] } ?? []
+        guard identity.sshKeyID == nil || selected.count == 1 else { return false }
+        let live = ConnectionConfigResolver.resolve(server: saved, identities: matches, keys: selected)
+        return live.username == config.username && live.authentication == config.authentication
+            && live.privateKeyPath == config.privateKeyPath && live.usesImportedKey == config.usesImportedKey
+            && live.hasPassphrase == config.hasPassphrase
+    }
+}
+
+/// Load at most one catalog per store in this synchronous pass. Never reuse
+/// the result for a later dispatch, a returned sample, or a button press.
+@MainActor
+final class MonitoringRetryInspection {
+    private var stores: [ObjectIdentifier: Result<MonitoringRetryTargets, Error>] = [:]
+    private let read: (ModelContext) throws -> MonitoringRetryTargets
+
+    init(read: @escaping (ModelContext) throws -> MonitoringRetryTargets = { try MonitoringRetryTargets(in: $0) }) {
+        self.read = read
+    }
+
+    /// History is written independently while the sheet is open. Only skip
+    /// a refresh when every changed identifier is known to be unrelated.
+    nonisolated static func mayChangeTargets(_ notification: Notification) -> Bool {
+        guard let info = notification.userInfo,
+              info[ModelContext.NotificationKey.invalidatedAllIdentifiers.rawValue] == nil else { return true }
+        let targets = [
+            String(describing: ServerRecord.self), String(describing: IdentityRecord.self),
+            String(describing: SSHKeyRecord.self), String(describing: ConnectionRouteRecord.self),
+            String(describing: SSHAdvancedSettingsRecord.self)
+        ]
+        for key in [ModelContext.NotificationKey.insertedIdentifiers, .updatedIdentifiers, .deletedIdentifiers] {
+            guard let ids = info[key.rawValue] as? [PersistentIdentifier] else { return true }
+            if ids.contains(where: { targets.contains($0.entityName) }) { return true }
+        }
+        return false
+    }
+
+    func targets(in context: ModelContext) -> MonitoringRetryTargets? {
+        let key = ObjectIdentifier(context.container)
+        if let saved = stores[key] { return try? saved.get() }
+        let result = Result { try read(context) }
+        stores[key] = result
+        return try? result.get()
     }
 }

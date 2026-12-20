@@ -792,6 +792,159 @@ final class MonitoringRetryAppStateTests: XCTestCase {
         }
     }
 
+    func testRetryInspectionRechecksRelevantSavesButSkipsUnrelatedWrites() throws {
+        let container = try PersistenceController.makeInMemoryContainer()
+        let context = ModelContext(container)
+        var checks: [Bool] = []
+        let subscriber = NotificationCenter.default.publisher(for: ModelContext.didSave, object: context)
+            .map(MonitoringRetryInspection.mayChangeTargets)
+            .sink { checks.append($0) }
+        defer { subscriber.cancel() }
+        let host = server()
+        let group = MachineGroupRecord(name: "Test")
+        context.insert(group)
+        try context.save()
+        context.insert(host)
+        try context.save()
+        host.host = "updated.example.test"
+        try context.save()
+        context.delete(host)
+        try context.save()
+        XCTAssertEqual(checks, [false, true, true, true])
+        XCTAssertTrue(MonitoringRetryInspection.mayChangeTargets(Notification(name: ModelContext.didSave)))
+    }
+
+    func testReopenedRowsRejectPersistedRouteSettingsAndReplacementBeforeAnAction() async throws {
+        enum Change: CaseIterable {
+            case route, movedRoute, brokenRoute, settings, missingSettings, brokenSettings, removed, replaced
+        }
+        for change in Change.allCases {
+            let container = try PersistenceController.makeInMemoryContainer()
+            let context = container.mainContext
+            let first = server(), other = server()
+            let hosts = [first, other]
+            let id = first.id
+            let route = try ConnectionRouteRecord(route: .init(name: "Original"), serverID: id)
+            let settings = SSHAdvancedSettingsRecord(serverID: id)
+            for host in hosts { context.insert(host) }
+            context.insert(route)
+            context.insert(settings)
+            try context.save()
+            let probe = RetryAppProbe()
+            let app = await makeApp(probe, servers: hosts)
+            defer { probe.close(); _ = app.beginShutdownStateTransition() }
+            let record = try finishedRecord(hosts, app: app)
+            let initial = record.verifiedGenerations(servers: hosts, appState: app)
+            XCTAssertEqual(initial.count, 2)
+            let destination = DashboardRetryDestination(batchID: record.id, serverID: id, action: .history)
+
+            // A draft may be cancelled. Looking at a pending setting must not
+            // permanently invalidate a committed host or save the draft.
+            settings.settingsData = Data([0])
+            XCTAssertEqual(record.verifiedGenerations(servers: hosts, appState: app), initial)
+            XCTAssertTrue(context.hasChanges)
+            context.rollback()
+            XCTAssertEqual(record.verifiedGenerations(servers: hosts, appState: app), initial)
+
+            // Save in a second window, leaving the original window's cache
+            // untouched. Reopen before calling any individual action check.
+            let editor = ModelContext(container)
+            let savedRoute = try XCTUnwrap(editor.fetch(FetchDescriptor<ConnectionRouteRecord>()).first)
+            let savedSettings = try XCTUnwrap(editor.fetch(FetchDescriptor<SSHAdvancedSettingsRecord>()).first)
+            switch change {
+            case .route:
+                savedRoute.routeJSON = String(decoding: try JSONEncoder().encode(ConnectionRoute(name: "New")), as: UTF8.self)
+            case .movedRoute: savedRoute.serverID = UUID()
+            case .brokenRoute: savedRoute.routeJSON = "{"
+            case .settings: savedSettings.settings.authenticationTimeout += 1
+            case .missingSettings: editor.delete(savedSettings)
+            case .brokenSettings: savedSettings.settingsData = Data([0])
+            case .removed, .replaced:
+                let host = try XCTUnwrap(editor.fetch(FetchDescriptor<ServerRecord>(predicate: #Predicate { $0.id == id })).first)
+                editor.delete(host)
+                try editor.save()
+                if change == .replaced {
+                    editor.insert(ServerRecord(id: id, name: first.name, host: first.host, username: first.username))
+                }
+            }
+            try editor.save()
+            let checked = record.verifiedGenerations(servers: hosts, appState: app)
+            XCTAssertNil(checked[id], "\(change)")
+            XCTAssertEqual(checked[other.id], initial[other.id])
+            let row = try XCTUnwrap(record.rows.first { $0.id == id })
+            let display = DashboardRetryRowPresentation(
+                row: row, server: first, generation: checked[id], hideIPInformation: false
+            )
+            XCTAssertTrue(display.actions.isEmpty, "\(change)")
+            XCTAssertNil(destination.resolve(
+                in: record, server: first, generation: app.confirmedMonitoringGeneration(for: first),
+                hideIPInformation: false
+            ))
+            XCTAssertTrue(probe.ids.isEmpty)
+            XCTAssertFalse(context.hasChanges)
+        }
+    }
+
+    func testReopenedRowsLoadSharedIdentityOnceAndRecheckOnPress() async throws {
+        let hosts = (0..<400).map { _ in server() }
+        let selection = try SavedKeySelection(hosts)
+        let probe = RetryAppProbe()
+        let app = await makeApp(probe, servers: hosts)
+        defer { probe.close(); _ = app.beginShutdownStateTransition() }
+        app.applyResolvedConfigs(selection.resolved)
+        var loads = 0
+        func inspection() -> MonitoringRetryInspection {
+            MonitoringRetryInspection { context in
+                loads += 1
+                return try MonitoringRetryTargets(in: context)
+            }
+        }
+        let record = try finishedRecord(hosts, app: app, inspection: inspection())
+        XCTAssertEqual(loads, 1)
+        let visible = record.verifiedGenerations(servers: hosts, appState: app, inspecting: inspection())
+        XCTAssertEqual(visible.count, 400)
+        XCTAssertEqual(loads, 2)
+        for (row, host) in zip(record.rows, hosts) {
+            let presentation = DashboardRetryRowPresentation(
+                row: row, server: host, generation: visible[row.id], hideIPInformation: true
+            )
+            XCTAssertEqual(presentation.actions, [.detail, .history])
+        }
+        XCTAssertEqual(loads, 2)
+        let first = try XCTUnwrap(hosts.first)
+        let action = DashboardRetryDestination(batchID: record.id, serverID: first.id, action: .detail)
+        XCTAssertNotNil(action.resolve(
+            in: record, server: first, generation: visible[first.id], hideIPInformation: true
+        ))
+        try selection.replaceKey()
+        XCTAssertNil(action.resolve(
+            in: record, server: first, generation: app.confirmedMonitoringGeneration(for: first), hideIPInformation: true
+        ))
+        XCTAssertTrue(record.verifiedGenerations(servers: hosts, appState: app, inspecting: inspection()).isEmpty)
+        XCTAssertEqual(loads, 3)
+        XCTAssertTrue(probe.ids.isEmpty)
+    }
+
+    private func finishedRecord(
+        _ hosts: [ServerRecord], app: AppState, inspection: MonitoringRetryInspection? = nil
+    ) throws -> DashboardRetryState.Record {
+        let scope = DashboardAttentionScope(
+            inputs: hosts.map { DashboardServerMetadataInput(server: $0) }, indices: Array(hosts.indices)
+        )
+        var failure = ServerRenderState()
+        failure.monitoringFailure = .timeout
+        for host in hosts { app.attentionClock.update(serverID: host.id, state: failure) }
+        var state = DashboardRetryState()
+        let batch = try XCTUnwrap(state.prepare(
+            scope: scope, monitoring: "all", servers: hosts, clock: app.attentionClock,
+            generation: { app.monitoringGeneration(for: $0, inspecting: inspection) }
+        ))
+        state.accept(batch)
+        state.finish(batch, outcomes: Dictionary(uniqueKeysWithValues: hosts.map { ($0.id, .success) }))
+        state.dismissSummary()
+        return try XCTUnwrap(state.latest)
+    }
+
     func testDeletionAfterDispatchDiscardsTheAttemptAndNeverAuthorizesAnIdenticalReplacement() async throws {
         let host = server()
         let probe = RetryAppProbe()
