@@ -17,6 +17,7 @@
 		05A0BB2EF947D628396B4ACF /* MacMonitoringHistoryService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 80BE72A449A3D460FD5A25E3 /* MacMonitoringHistoryService.swift */; };
 		098E45B02502D9790809F82C /* SFTPService.swift in Sources */ = {isa = PBXBuildFile; fileRef = 943DE456AB8EBE7128B9AF0E /* SFTPService.swift */; };
 		0AB1FC4D7A3264559999FC11 /* windows-self-signed.pem in Resources */ = {isa = PBXBuildFile; fileRef = 65817D53C671FAEC8753F42E /* windows-self-signed.pem */; };
+		0B258CD5BEACB9009F703023 /* MobileMonitoringFailure.swift in Sources */ = {isa = PBXBuildFile; fileRef = 93720100A810BE28603AD0A6 /* MobileMonitoringFailure.swift */; };
 		0B53C768D1C73AFCE328A891 /* SessionTransferAdapters.swift in Sources */ = {isa = PBXBuildFile; fileRef = F84C18F14529B79AC72BFE6C /* SessionTransferAdapters.swift */; };
 		0C8C732B5BF9E36736B37F56 /* themes.json in Resources */ = {isa = PBXBuildFile; fileRef = B3FD877C201A30AA5ED80CBC /* themes.json */; };
 		0C95646D8A167F5BD9E02937 /* Diagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28C06E89908346AD04C27796 /* Diagnostics.swift */; };
@@ -110,6 +111,7 @@
 		5B200D9D7285DE7BC76FAF62 /* ProfessionalConnectionsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 69ADA9AF1D698CBD1A5FF7DC /* ProfessionalConnectionsView.swift */; };
 		5C36C66125ACA14308E667ED /* MachineBrowserProjection.swift in Sources */ = {isa = PBXBuildFile; fileRef = D9DF9C03AEF36F5D8A5AC40C /* MachineBrowserProjection.swift */; };
 		5D1ECA6BAC4A15B7BCBA8603 /* Services.swift in Sources */ = {isa = PBXBuildFile; fileRef = 60BA641DDE28754C1E7F14AA /* Services.swift */; };
+		5D468E533787320A59AC740C /* MobileMonitoringPresentationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 97A1995125470C9721399DD4 /* MobileMonitoringPresentationTests.swift */; };
 		5DE6E3E5E5CFFDA3E9F50FA3 /* RDPClipboard.swift in Sources */ = {isa = PBXBuildFile; fileRef = C504CB4A64B4D9D33BF4AE39 /* RDPClipboard.swift */; };
 		5E24FACEE8C72F0CA902D64D /* TerminalTools.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2579C848F637AF5CE5FB1934 /* TerminalTools.swift */; };
 		5E73E1B1026586F912AABECE /* RecordingViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 37DFE6F809A7AB41F2393A65 /* RecordingViews.swift */; };
@@ -296,6 +298,7 @@
 		DEF5530AFE2E007C4C168326 /* ZIPFoundation in Frameworks */ = {isa = PBXBuildFile; productRef = 80FE03CAEBE62B769020413B /* ZIPFoundation */; };
 		DF03B7C21B0847ABF95D266A /* MachineBrowserProjectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 73367543AC891BB9F712A6D8 /* MachineBrowserProjectionTests.swift */; };
 		DF3359E3A788B6B8F595E416 /* DashboardAttentionCardTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 13F9765F615CB56A8E956DB1 /* DashboardAttentionCardTests.swift */; };
+		DFB02E20BF3DD6A86C4A2A96 /* MobileMonitoringPresentation.swift in Sources */ = {isa = PBXBuildFile; fileRef = F39D56AEBB60C428FABD2666 /* MobileMonitoringPresentation.swift */; };
 		E0824DE6F86667ACC12613E3 /* Services.swift in Sources */ = {isa = PBXBuildFile; fileRef = 60BA641DDE28754C1E7F14AA /* Services.swift */; };
 		E10EC7AF9E4E1D424DE243A2 /* MacUIFixture.swift in Sources */ = {isa = PBXBuildFile; fileRef = 986EB0B64C937DFD5B1A7C8F /* MacUIFixture.swift */; };
 		E18C6B55CF197822BB11B3E5 /* SessionTransferViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = A8D631EF7AAC344FFBC9D7FA /* SessionTransferViews.swift */; };
@@ -483,10 +486,12 @@
 		8EB6D06069B8B6EED2DD5A84 /* MonitoringCredentialVersionTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MonitoringCredentialVersionTests.swift; sourceTree = "<group>"; };
 		8F140F522378E6CB10D809AD /* FreeRDP-WinPR-LICENSE */ = {isa = PBXFileReference; path = "FreeRDP-WinPR-LICENSE"; sourceTree = "<group>"; };
 		91EFCAB99B9533CAFDF2D9ED /* AIViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIViews.swift; sourceTree = "<group>"; };
+		93720100A810BE28603AD0A6 /* MobileMonitoringFailure.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileMonitoringFailure.swift; sourceTree = "<group>"; };
 		943DE456AB8EBE7128B9AF0E /* SFTPService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SFTPService.swift; sourceTree = "<group>"; };
 		95241F1C72E5830D6DFCD8D8 /* libc++.tbd */ = {isa = PBXFileReference; lastKnownFileType = "sourcecode.text-based-dylib-definition"; name = "libc++.tbd"; path = "usr/lib/libc++.tbd"; sourceTree = SDKROOT; };
 		96255FD96F8801E33A599669 /* MacPerformanceResourceMetrics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacPerformanceResourceMetrics.swift; sourceTree = "<group>"; };
 		96A03B9CC41965EBB77F02A9 /* MobileRuntime.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileRuntime.swift; sourceTree = "<group>"; };
+		97A1995125470C9721399DD4 /* MobileMonitoringPresentationTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileMonitoringPresentationTests.swift; sourceTree = "<group>"; };
 		986E939883D94F272BACCCAD /* AVFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVFoundation.framework; path = System/Library/Frameworks/AVFoundation.framework; sourceTree = SDKROOT; };
 		986EB0B64C937DFD5B1A7C8F /* MacUIFixture.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MacUIFixture.swift; sourceTree = "<group>"; };
 		998C312449EDD8E6FE5DB791 /* RDPTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RDPTests.swift; sourceTree = "<group>"; };
@@ -557,6 +562,7 @@
 		EEB9BA1FAC400EDD1F7E4F8B /* OpenSSHRemoteConnection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = OpenSSHRemoteConnection.swift; sourceTree = "<group>"; };
 		EF28CDCD49A1BB59CBED9C36 /* MobileMonitoringTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileMonitoringTests.swift; sourceTree = "<group>"; };
 		EF4EC42BA41F0214F837F806 /* SDRDPDrive.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = SDRDPDrive.m; sourceTree = "<group>"; };
+		F39D56AEBB60C428FABD2666 /* MobileMonitoringPresentation.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileMonitoringPresentation.swift; sourceTree = "<group>"; };
 		F71A6D5E7124C71CFD1D98E7 /* WorkbenchConnectionModels.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorkbenchConnectionModels.swift; sourceTree = "<group>"; };
 		F74225E5B629E05722E511CB /* RemoteConnection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RemoteConnection.swift; sourceTree = "<group>"; };
 		F84C18F14529B79AC72BFE6C /* SessionTransferAdapters.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SessionTransferAdapters.swift; sourceTree = "<group>"; };
@@ -765,6 +771,7 @@
 			children = (
 				AC4699A6676D0A98E30AA649 /* CitadelAdapterTests.swift */,
 				029595E88FA8270DB9B567A7 /* MobileFoundationTests.swift */,
+				97A1995125470C9721399DD4 /* MobileMonitoringPresentationTests.swift */,
 				EF28CDCD49A1BB59CBED9C36 /* MobileMonitoringTests.swift */,
 				450F63708D3343F645EA1658 /* MobileSSHIntegrationTests.swift */,
 				ACBFF726785965F2AE20CB92 /* MobileTrustLifecycleTests.swift */,
@@ -806,6 +813,8 @@
 				C7CFE70EF86407C9418107EE /* MobileCompatibility.swift */,
 				EB50C1D56853BEFCF4D0BEF3 /* MobileDashboardView.swift */,
 				FCE60D4240E4D237FB043D36 /* MobileMachinesView.swift */,
+				93720100A810BE28603AD0A6 /* MobileMonitoringFailure.swift */,
+				F39D56AEBB60C428FABD2666 /* MobileMonitoringPresentation.swift */,
 				3D64E3A954F3D57AEEDF9DC6 /* MobileResourcesViews.swift */,
 				96A03B9CC41965EBB77F02A9 /* MobileRuntime.swift */,
 				BC28BB9D0E9E88D414D22F89 /* MobileSettingsView.swift */,
@@ -1287,6 +1296,7 @@
 			files = (
 				D5753998C729737254C87A77 /* CitadelAdapterTests.swift in Sources */,
 				96F2EF85FAFBE1A40421CB3B /* MobileFoundationTests.swift in Sources */,
+				5D468E533787320A59AC740C /* MobileMonitoringPresentationTests.swift in Sources */,
 				D22602BBCE11D41A341CCAEA /* MobileMonitoringTests.swift in Sources */,
 				CC3A70F8103703C520FCB637 /* MobileSSHIntegrationTests.swift in Sources */,
 				858DD08AB44FFD6239827F1F /* MobileTrustLifecycleTests.swift in Sources */,
@@ -1467,6 +1477,8 @@
 				4E36DA5D3CD4BD6ADA9B8D67 /* MobileCompatibility.swift in Sources */,
 				2BFC78C52C15C7E62BE1E533 /* MobileDashboardView.swift in Sources */,
 				CF6813CD37ACDC631AAB05A6 /* MobileMachinesView.swift in Sources */,
+				0B258CD5BEACB9009F703023 /* MobileMonitoringFailure.swift in Sources */,
+				DFB02E20BF3DD6A86C4A2A96 /* MobileMonitoringPresentation.swift in Sources */,
 				42A3B1EA12DE009C08D483F5 /* MobileResourcesViews.swift in Sources */,
 				97A6F350C143A9D516435EA9 /* MobileRuntime.swift in Sources */,
 				352961429662FB28ADEB7E2B /* MobileSFTPView.swift in Sources */,
