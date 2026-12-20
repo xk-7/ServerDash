@@ -1114,7 +1114,13 @@ final class ServerDashMacQAUITests: XCTestCase {
         assertRetryCount(3, in: app)
         app.buttons["dashboard.attention.retry"].firstMatch.click()
         let summary = "成功 1 台 · 未成功 1 台 · 跳过 3 台"
-        openRetryDetails(summary, in: app)
+        let result = app.descendants(matching: .any)["dashboard.attention.result"].firstMatch
+        XCTAssertTrue(waitForLabel(summary, on: result, timeout: 10))
+        // Release the held checks once the batch is final, before inspecting its historical rows.
+        monitoringCommand("完成采集", in: app)
+        let open = retryElement("open", in: app)
+        XCTAssertTrue(waitForHittable(open, timeout: 5))
+        open.click()
         assertRetryScope(5, summary: summary, in: app)
         assertRetryRow(1, contains: ["alpha-primary", "成功", "收到有效新样本"], in: app)
         assertRetryRow(2, contains: ["alpha-replica", "未成功", "采集超时"], in: app)
@@ -1122,7 +1128,6 @@ final class ServerDashMacQAUITests: XCTestCase {
         assertRetryRow(4, contains: ["alpha-keys", "跳过", "主机指纹已变化"], in: app)
         assertRetryRow(5, contains: ["beta-worker", "跳过", "其他检查已恢复，本次未执行"], in: app)
         closeRetryDetails(in: app)
-        monitoringCommand("完成采集", in: app)
         assertAttentionCount(2, in: app)
         assertTrace("手动：2,2,2,1,1,2,2,2；自动：0,0,0,0,0,0,0,0", in: app)
     }
