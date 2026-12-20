@@ -54,30 +54,8 @@ enum KeychainService {
     }
 
     static func savePassword(_ password: String, for credentialID: UUID) throws {
-        let account = credentialID.uuidString
-        let data = Data(password.utf8)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: serviceName,
-            kSecAttrAccount as String: account
-        ]
-
-        let attributes: [String: Any] = [
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: accessibility,
-            kSecAttrSynchronizable as String: false
-        ]
-
-        let status: OSStatus
-        if SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess {
-            status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-        } else {
-            status = SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil)
-        }
-
-        guard status == errSecSuccess else {
-            throw KeychainError.unexpectedStatus(status)
-        }
+        // Use the same account, attributes and revision ledger as all other SSH secrets.
+        try saveSecret(password, account: credentialID.uuidString)
     }
 
     static func password(for credentialID: UUID) throws -> String? {

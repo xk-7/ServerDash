@@ -87,7 +87,7 @@ struct MobileDashboardView: View {
                                 NavigationLink { MobileServerDetailView(server: server) } label: {
                                     MobileServerStatusCard(server: server, snapshot: runtime.snapshots[server.id],
                                                            status: runtime.statuses[server.id] ?? .unknown,
-                                                           error: runtime.errors[server.id],
+                                                           error: runtime.errors[server.id]?.message,
                                                            isRefreshing: runtime.refreshingServerIDs.contains(server.id))
                                 }
                                 .buttonStyle(.plain)

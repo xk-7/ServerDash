@@ -1,0 +1,512 @@
+import Combine
+import Foundation
+import SwiftData
+import XCTest
+@testable import ServerDashMobile
+
+@MainActor
+final class MobileMonitorConfigurationTests: XCTestCase {
+    func testFleetVersionTracksSharedKeysPassphrasesAndRecordReplacementButNotSamples() throws {
+        let key = SSHKeyRecord(name: "test", filePath: "", algorithm: "test", fingerprint: "one",
+                               storageMode: .imported, hasPassphrase: true)
+        let identities = ["first", "second"].map {
+            IdentityRecord(name: $0, username: "tester", authentication: .privateKey, sshKeyID: key.id)
+        }
+        let servers = identities.map {
+            ServerRecord(name: $0.name, host: "example.test", username: "tester", identityID: $0.id)
+        } + [ServerRecord(name: "other", host: "other.test", username: "tester")]
+        func versions() -> [MobileMonitorConfiguration] {
+            MobileMonitorConfiguration.fleet(servers: servers, identities: identities, keys: [key], routes: [])
+        }
+        var previous = versions()
+        servers[0].lastSuccessfulMonitorAt = .now
+        servers[0].lastConnectedAt = .now
+        servers[0].verificationStatus = .monitorReady
+        servers[0].notes = "changed"
+        XCTAssertEqual(versions(), previous)
+        for account in [KeychainService.importedKeyAccount(for: key.id), KeychainService.passphraseAccount(for: key.id)] {
+            CredentialRevisionLedger.shared.bump(CredentialRevisionLedger.keychainKey(account))
+            let current = versions()
+            XCTAssertNotEqual(previous[0], current[0])
+            XCTAssertNotEqual(previous[1], current[1])
+            XCTAssertEqual(previous[2], current[2])
+            XCTAssertEqual(previous.map(\.config), current.map(\.config))
+            previous = current
+        }
+        key.fingerprint = "two"
+        XCTAssertNotEqual(versions()[0], previous[0])
+        let replacement = ServerRecord(id: servers[2].id, name: "other", host: "other.test",
+                                       username: "tester", createdAt: servers[2].createdAt)
+        let fresh = MobileMonitorConfiguration(server: replacement, identities: [], keys: [], routes: [])
+        XCTAssertEqual(fresh.config, previous[2].config)
+        XCTAssertNotEqual(fresh, previous[2])
+    }
+
+    func testServerEditorDropsQueuedAddressAndLateSuccessWithoutRemovingNewRequest() async throws {
+        let f = try fixture()
+        f.start(f.first)
+        try await f.command(0).finish()
+        try await waitUntil { f.runtime.refreshingServerIDs.isEmpty }
+        XCTAssertNotNil(f.runtime.snapshots[f.first.id])
+        let old = try XCTUnwrap(f.start(f.first))
+        f.start(f.second)
+        f.start(f.other)
+        let running = try await f.command(1)
+        for server in [f.first, f.second] {
+            var draft = MobileServerDraft(server)
+            draft.host = "new-" + server.host
+            draft.port = 2200
+            try draft.save(server, in: f.context, runtime: f.runtime, storage: f.storage)
+            f.assertCleared(server)
+        }
+        let replacement = try XCTUnwrap(f.start(f.first))
+        XCTAssertNotEqual(old, replacement)
+        await running.finish()
+        let other = try await f.command(2)
+        XCTAssertEqual(other.config.id, f.other.id)
+        XCTAssertEqual(f.start(f.first), replacement)
+        XCTAssertNil(f.first.lastSuccessfulMonitorAt)
+        XCTAssertNil(f.runtime.snapshots[f.first.id])
+        await other.finish()
+        let latest = try await f.command(3)
+        XCTAssertEqual(latest.config.host, "new-first.test")
+        XCTAssertEqual(latest.config.port, 2200)
+        await latest.finish()
+        try await waitUntil { f.runtime.refreshingServerIDs.isEmpty }
+        XCTAssertEqual(f.runtime.statuses[f.first.id], .online)
+        XCTAssertEqual(f.runtime.statuses[f.other.id], .online)
+        f.assertCleared(f.second)
+        let attempts = await f.engine.attempts
+        XCTAssertEqual(attempts.map(\.config.id), [f.first.id, f.first.id, f.other.id, f.first.id])
+    }
+
+    func testSharedIdentitySaveRevokesRunningAndQueuedConsumersOnly() async throws {
+        let f = try fixture(shared: true)
+        f.start(f.first)
+        f.start(f.second)
+        f.start(f.other)
+        let old = try await f.command(0)
+        let key = SSHKeyRecord(name: "key", filePath: "", algorithm: "test", fingerprint: "test", storageMode: .imported)
+        f.context.insert(key)
+        try f.context.save()
+        var edit = MobileIdentityDraft(f.identity)
+        edit.username = "updated"
+        edit.authentication = .privateKey
+        edit.keyID = key.id
+        try edit.save(f.identity, in: f.context, runtime: f.runtime, storage: f.storage)
+        XCTAssertEqual(f.runtime.refreshingServerIDs, [f.other.id])
+        f.assertCleared(f.first)
+        f.assertCleared(f.second)
+        XCTAssertEqual(f.second.username, "updated")
+        XCTAssertEqual(f.other.username, "tester")
+        await old.finish(.authentication)
+        let unaffected = try await f.command(1)
+        XCTAssertEqual(unaffected.config.id, f.other.id)
+        // The discarded rejection must not install a manual hold or backoff.
+        XCTAssertNotNil(f.start(f.first, automatic: true, keys: [key]))
+        await unaffected.finish()
+        let next = try await f.command(2)
+        XCTAssertEqual(next.config.username, "updated")
+        XCTAssertEqual(next.config.sshKeyID, key.id)
+        XCTAssertTrue(next.config.usesImportedKey)
+        await next.finish()
+        try await waitUntil { f.runtime.refreshingServerIDs.isEmpty }
+        XCTAssertEqual(f.runtime.statuses[f.first.id], .online)
+        f.assertCleared(f.second)
+    }
+
+    func testIndependentPasswordEditWithUnchangedAccountDropsQueueAndLateTimeout() async throws {
+        let f = try fixture()
+        // A session imported in key-then-password mode must keep its mode.
+        f.second.authentication = .keyThenPassword
+        try f.context.save()
+        f.start(f.first)
+        f.start(f.second)
+        let current = try await f.command(0)
+        for server in [f.first, f.second] {
+            let source = MobileMonitorSource(server: server, identities: [], keys: [], routes: [])
+            let previous = source.configuration
+            var edit = MobileServerDraft(server)
+            edit.password = "replacement"
+            try edit.save(server, in: f.context, runtime: f.runtime, storage: f.storage)
+            XCTAssertEqual(f.passwords[server.id], "replacement")
+            XCTAssertEqual(previous.config, source.configuration.config)
+            XCTAssertNotEqual(previous, source.configuration)
+            f.assertCleared(server)
+        }
+        await current.finish(.timeout)
+        try await waitUntil { await current.closed }
+        XCTAssertNotNil(f.start(f.first, automatic: true))
+        let latest = try await f.command(1)
+        XCTAssertEqual(latest.config.id, f.first.id)
+        XCTAssertEqual(latest.config.credentialID, current.config.credentialID)
+        await latest.finish()
+        try await waitUntil { f.runtime.refreshingServerIDs.isEmpty }
+        f.assertCleared(f.second)
+        let count = await f.engine.attempts.count
+        XCTAssertEqual(count, 2)
+    }
+
+    func testSharedPasswordEditRevokesTrustQueueAndStaleConsentCannotAnswerAnotherHost() async throws {
+        let f = try fixture(shared: true, verifyHost: true)
+        let broker = f.runtime.trustBroker
+        var prompts: [String] = []
+        let token = broker.$pending.sink { if let request = $0 { prompts.append(request.presentation.host) } }
+        defer { token.cancel() }
+        f.start(f.first)
+        try await waitUntil { broker.pending != nil }
+        let oldID = try XCTUnwrap(broker.pending?.id)
+        f.start(f.second)
+        f.start(f.other)
+        try await waitUntil { await f.engine.attempts.count == 3 }
+        var edit = MobileIdentityDraft(f.identity)
+        edit.password = "replacement"
+        try edit.save(f.identity, in: f.context, runtime: f.runtime, storage: f.storage)
+        try await waitUntil { broker.pending?.presentation.host == f.other.host }
+        let nextID = try XCTUnwrap(broker.pending?.id)
+        broker.respond(.trustAndStore, requestID: oldID)
+        XCTAssertEqual(broker.pending?.id, nextID)
+        XCTAssertEqual(prompts, [f.first.host, f.other.host])
+        XCTAssertTrue(f.store.allKeys().isEmpty)
+        broker.respond(.trustOnce, requestID: nextID)
+        let attempts = await f.engine.attempts
+        for attempt in attempts {
+            if attempt.config.id == f.other.id {
+                try await waitUntil { await attempt.executing }
+                await attempt.finish()
+            } else {
+                let executing = await attempt.executing
+                XCTAssertFalse(executing)
+            }
+        }
+        try await waitUntil { f.runtime.refreshingServerIDs.isEmpty }
+        XCTAssertEqual(f.runtime.statuses[f.other.id], .online)
+        XCTAssertNil(broker.pending)
+        XCTAssertTrue(f.store.allKeys().isEmpty)
+        f.assertCleared(f.first)
+        f.assertCleared(f.second)
+    }
+
+    func testDequeueAndCompletionRecheckDependenciesBeforeViewReconciliation() async throws {
+        let f = try fixture(shared: true)
+        let batch = Task {
+            await f.runtime.refreshAll(servers: [f.first, f.second, f.other], identities: [f.identity],
+                                       keys: [], routes: [], automatic: true)
+        }
+        let old = try await f.command(0)
+        // Bypass the editor: SwiftData and an in-app same-account write can
+        // change while a delayed response still owns the only transport slot.
+        f.second.host = "replacement.test"
+        CredentialRevisionLedger.shared.bump(CredentialRevisionLedger.keychainKey(f.identity.id.uuidString))
+        await old.finish()
+        let unaffected = try await f.command(1)
+        XCTAssertEqual(unaffected.config.id, f.other.id)
+        await unaffected.finish()
+        try await waitUntil { f.runtime.refreshingServerIDs.isEmpty }
+        await batch.value
+        f.assertCleared(f.first)
+        f.assertCleared(f.second)
+        XCTAssertEqual(f.runtime.statuses[f.other.id], .online)
+    }
+
+    func testSameReferenceKeyAndPassphraseChangesInvalidateAllConsumersOnly() async throws {
+        let f = try fixture(shared: true)
+        let key = SSHKeyRecord(name: "key", filePath: "", algorithm: "test", fingerprint: "test",
+                               storageMode: .imported, hasPassphrase: true)
+        f.context.insert(key)
+        try f.context.save()
+        var edit = MobileIdentityDraft(f.identity)
+        edit.authentication = .privateKey
+        edit.keyID = key.id
+        try edit.save(f.identity, in: f.context, runtime: f.runtime, storage: f.storage)
+        for account in [KeychainService.importedKeyAccount(for: key.id), KeychainService.passphraseAccount(for: key.id)] {
+            let index = await f.engine.attempts.count
+            f.start(f.first, keys: [key])
+            f.start(f.second, keys: [key])
+            f.start(f.other, keys: [key])
+            let old = try await f.command(index)
+            CredentialRevisionLedger.shared.bump(CredentialRevisionLedger.keychainKey(account))
+            f.runtime.reconcileServers([f.first, f.second, f.other], identities: [f.identity], keys: [key], routes: [])
+            XCTAssertEqual(f.runtime.refreshingServerIDs, [f.other.id])
+            await old.finish(.authentication)
+            let remaining = try await f.command(index + 1)
+            XCTAssertEqual(remaining.config.id, f.other.id)
+            await remaining.finish()
+            try await waitUntil { f.runtime.refreshingServerIDs.isEmpty }
+            f.assertCleared(f.first)
+            f.assertCleared(f.second)
+            XCTAssertEqual(f.runtime.statuses[f.other.id], .online)
+        }
+    }
+
+    func testSavingPasswordDoesNotLiftManualHoldUntilSingleServerSampleSucceeds() async throws {
+        let f = try fixture(shared: true)
+        f.start(f.first, automatic: true)
+        try await f.command(0).finish(.authentication)
+        try await waitUntil { f.runtime.refreshingServerIDs.isEmpty }
+        XCTAssertEqual(f.runtime.manualFailures[f.first.id], .authentication)
+        var edit = MobileIdentityDraft(f.identity)
+        edit.password = "replacement"
+        try edit.save(f.identity, in: f.context, runtime: f.runtime, storage: f.storage)
+        XCTAssertEqual(f.runtime.manualFailures[f.first.id], .configurationChanged)
+        XCTAssertNil(f.start(f.first, automatic: true))
+        var returned = false
+        let batch = Task {
+            await f.runtime.refreshAll(servers: [f.first], identities: [f.identity], keys: [], routes: [])
+            returned = true
+        }
+        defer { batch.cancel() }
+        try await waitUntil { returned }
+        let attempts = await f.engine.attempts.count
+        XCTAssertEqual(attempts, 1)
+        f.start(f.first)
+        try await f.command(1).finish(.timeout)
+        try await waitUntil { f.runtime.refreshingServerIDs.isEmpty }
+        XCTAssertEqual(f.runtime.manualFailures[f.first.id], .configurationChanged)
+        XCTAssertEqual(f.runtime.errors[f.first.id], .timeout)
+        XCTAssertNil(f.start(f.first, automatic: true))
+        f.start(f.first)
+        try await f.command(2).finish()
+        try await waitUntil { f.runtime.refreshingServerIDs.isEmpty }
+        XCTAssertNil(f.runtime.manualFailures[f.first.id])
+        XCTAssertEqual(f.runtime.statuses[f.first.id], .online)
+    }
+
+    func testIdentitySwitchDiscardsOldTargetAndNeverWritesHiddenIndependentPassword() async throws {
+        let f = try fixture()
+        f.start(f.first)
+        let running = try await f.command(0)
+        var draft = MobileServerDraft(f.first)
+        draft.password = "unused"
+        draft.identityID = UUID()
+        XCTAssertThrowsError(try draft.save(f.first, in: f.context, runtime: f.runtime, storage: f.storage))
+        XCTAssertTrue(f.runtime.refreshingServerIDs.contains(f.first.id))
+        draft.identityID = f.identity.id
+        try draft.save(f.first, in: f.context, runtime: f.runtime, storage: f.storage)
+        XCTAssertTrue(f.passwords.isEmpty)
+        XCTAssertEqual(f.first.identityID, f.identity.id)
+        f.assertCleared(f.first)
+        await running.finish(.authentication)
+        XCTAssertNotNil(f.start(f.first, automatic: true))
+        let replacement = try await f.command(1)
+        XCTAssertEqual(replacement.config.credentialID, f.identity.id)
+        await replacement.finish()
+        try await waitUntil { f.runtime.refreshingServerIDs.isEmpty }
+        XCTAssertNil(f.runtime.manualFailures[f.first.id])
+        XCTAssertEqual(f.runtime.statuses[f.first.id], .online)
+    }
+
+    func testMetadataAndPausingPreserveSingleServerRefreshAndExistingIdentity() async throws {
+        let f = try fixture(shared: true)
+        let original = try XCTUnwrap(f.start(f.first))
+        let current = try await f.command(0)
+        var server = MobileServerDraft(f.first)
+        server.enableDashboardMonitor = false
+        server.name = "renamed"
+        try server.save(f.first, in: f.context, runtime: f.runtime, storage: f.storage)
+        var identity = MobileIdentityDraft(f.identity)
+        identity.notes = "metadata only"
+        try identity.save(f.identity, in: f.context, runtime: f.runtime, storage: f.storage)
+        f.runtime.reconcileServers([f.first, f.second, f.other], identities: [f.identity], keys: [], routes: [])
+        XCTAssertEqual(f.start(f.first), original)
+        await current.finish()
+        try await waitUntil { f.runtime.refreshingServerIDs.isEmpty }
+        XCTAssertFalse(f.first.enableDashboardMonitor)
+        XCTAssertNotNil(f.first.lastSuccessfulMonitorAt)
+        XCTAssertEqual(f.runtime.statuses[f.first.id], .online)
+        XCTAssertNil(f.start(f.first, automatic: true))
+    }
+
+    func testFailedIdentityEditRestoresEveryConsumerAndRemovesNewPassword() throws {
+        let f = try fixture(shared: true)
+        let revision = f.identity.updatedAt
+        let time = Date(timeIntervalSince1970: 300)
+        for server in [f.first, f.second] {
+            server.lastSuccessfulMonitorAt = time
+            server.verificationStatus = .monitorReady
+        }
+        var edit = MobileIdentityDraft(f.identity)
+        edit.username = "replacement"
+        edit.password = "new"
+        var storage = f.storage
+        storage.save = { _ in throw EditTestError.rejected }
+        XCTAssertThrowsError(try edit.save(f.identity, in: f.context, runtime: f.runtime, storage: storage))
+        XCTAssertTrue(f.passwords.isEmpty)
+        XCTAssertEqual(f.identity.username, "tester")
+        XCTAssertEqual(f.identity.updatedAt, revision)
+        for server in [f.first, f.second] {
+            XCTAssertEqual(server.username, "tester")
+            XCTAssertEqual(server.lastSuccessfulMonitorAt, time)
+            XCTAssertEqual(server.verificationStatus, .monitorReady)
+        }
+        XCTAssertFalse(f.context.hasChanges)
+    }
+
+    func testFailedEditorSaveRestoresPasswordAndPreservesUnrelatedPendingSample() throws {
+        let f = try fixture()
+        let original = f.first.host
+        let time = Date(timeIntervalSince1970: 200)
+        f.other.lastSuccessfulMonitorAt = time
+        f.passwords[f.first.id] = "original"
+        var edit = MobileServerDraft(f.first)
+        edit.host = "edited.test"
+        edit.password = "replacement"
+        var storage = f.storage
+        storage.save = { _ in throw EditTestError.rejected }
+        XCTAssertThrowsError(try edit.save(f.first, in: f.context, runtime: f.runtime, storage: storage))
+        XCTAssertEqual(f.first.host, original)
+        XCTAssertEqual(f.passwords[f.first.id], "original")
+        XCTAssertEqual(f.other.lastSuccessfulMonitorAt, time)
+        XCTAssertFalse(f.context.hasChanges)
+    }
+
+    private func fixture(shared: Bool = false, verifyHost: Bool = false) throws -> EditorFixture {
+        let fixture = try EditorFixture(shared: shared, verifyHost: verifyHost)
+        addTeardownBlock { await fixture.close() }
+        return fixture
+    }
+}
+
+private enum EditTestError: Error { case rejected, timeout }
+
+@MainActor
+private func waitUntil(
+    file: StaticString = #filePath, line: UInt = #line,
+    _ condition: @MainActor () async -> Bool
+) async throws {
+    for _ in 0..<500 {
+        if await condition() { return }
+        try await Task.sleep(for: .milliseconds(5))
+    }
+    XCTFail("Timed out waiting for the monitor", file: file, line: line)
+    throw EditTestError.timeout
+}
+
+@MainActor
+private final class EditorFixture {
+    let container: ModelContainer
+    let context: ModelContext
+    let runtime: MobileRuntime
+    let engine: EditorEngine
+    let first: ServerRecord
+    let second: ServerRecord
+    let other: ServerRecord
+    let identity = IdentityRecord(name: "Shared", username: "tester", authentication: .password)
+    let url = FileManager.default.temporaryDirectory.appendingPathComponent("EditorTrust-\(UUID().uuidString)")
+    let store: TrustedHostFileStore
+    var passwords: [UUID: String] = [:]
+    var storage: MobileEditorStorage {
+        MobileEditorStorage(
+            readPassword: { self.passwords[$0] },
+            writePassword: { password, id in
+                self.passwords[id] = password
+                CredentialRevisionLedger.shared.bump(CredentialRevisionLedger.keychainKey(id.uuidString))
+            },
+            removePassword: { self.passwords[$0] = nil }
+        )
+    }
+
+    init(shared: Bool, verifyHost: Bool) throws {
+        container = try ModelContainer(
+            for: ServerRecord.self, IdentityRecord.self, SSHKeyRecord.self, ConnectionRouteRecord.self,
+            configurations: ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)
+        )
+        context = ModelContext(container)
+        let id = shared ? identity.id : nil
+        first = ServerRecord(name: "first", host: "first.test", username: "tester", authentication: .password, identityID: id)
+        second = ServerRecord(name: "second", host: "second.test", username: "tester", authentication: .password, identityID: id)
+        other = ServerRecord(name: "other", host: "other.test", username: "tester", authentication: .password)
+        engine = EditorEngine(verifyHost: verifyHost)
+        store = TrustedHostFileStore(knownHostsURL: url)
+        runtime = MobileRuntime(engine: engine, trustBroker: MobileHostTrustBroker(store: store),
+                                maxConcurrentMonitors: verifyHost ? 3 : 1)
+        context.insert(identity)
+        for server in [first, second, other] { context.insert(server) }
+        try context.save()
+    }
+
+    @discardableResult
+    func start(_ server: ServerRecord, automatic: Bool = false, keys: [SSHKeyRecord] = []) -> UUID? {
+        runtime.refresh(server: server, identities: [identity], keys: keys, routes: [], automatic: automatic)
+    }
+
+    func command(_ index: Int) async throws -> EditorAttempt {
+        try await waitUntil { await self.engine.attempts.count > index }
+        let attempt = await engine.attempts[index]
+        try await waitUntil { await attempt.executing }
+        return attempt
+    }
+
+    func assertCleared(_ server: ServerRecord, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertNil(runtime.snapshots[server.id], file: file, line: line)
+        XCTAssertNil(runtime.statuses[server.id], file: file, line: line)
+        XCTAssertNil(runtime.errors[server.id], file: file, line: line)
+        XCTAssertNil(runtime.manualFailures[server.id], file: file, line: line)
+        XCTAssertNil(server.lastSuccessfulMonitorAt, file: file, line: line)
+        XCTAssertNil(server.lastConnectedAt, file: file, line: line)
+        XCTAssertEqual(server.verificationStatus, .unverified, file: file, line: line)
+    }
+
+    func close() async {
+        runtime.suspendForBackground()
+        for attempt in await engine.attempts { await attempt.finish() }
+        try? FileManager.default.removeItem(at: url)
+    }
+}
+
+private actor EditorEngine: RemoteConnectionEngine {
+    nonisolated let capabilities = PlatformCapabilities.mobile
+    let verifyHost: Bool
+    private(set) var attempts: [EditorAttempt] = []
+
+    init(verifyHost: Bool) { self.verifyHost = verifyHost }
+
+    func connect(_ config: ServerConnectionConfig, trustHandler: @escaping RemoteHostTrustHandler) async throws -> any RemoteSession {
+        let attempt = EditorAttempt(config)
+        attempts.append(attempt)
+        if verifyHost {
+            let key = RemoteHostKeyPresentation(host: config.host, port: config.port, algorithm: "ssh-ed25519",
+                                                keyBlob: Data(config.host.utf8))
+            guard try await trustHandler(key) != .reject else { throw RemoteConnectionFailure.hostKeyRejected }
+        }
+        return attempt
+    }
+}
+
+private actor EditorAttempt: RemoteSession {
+    enum Result: Sendable { case sample, timeout, authentication }
+    nonisolated let config: ServerConnectionConfig
+    private(set) var executing = false
+    private(set) var closed = false
+    private var continuation: CheckedContinuation<Result, Never>?
+    private var result: Result?
+
+    init(_ config: ServerConnectionConfig) { self.config = config }
+
+    // Deliberately ignore cancellation to deliver an old success or failure
+    // after the editor has already replaced this request.
+    func execute(_ command: String, timeout: TimeInterval, maxOutputBytes: Int) async throws -> RemoteCommandResult {
+        executing = true
+        let response: Result
+        if let result { response = result }
+        else { response = await withCheckedContinuation { continuation = $0 } }
+        switch response {
+        case .sample: return RemoteCommandResult(stdout: Data("cpu=12\nmem_total_kb=1024\n".utf8), stderr: Data(), exitCode: 0)
+        case .timeout: throw RemoteConnectionFailure.timedOut
+        case .authentication: throw RemoteConnectionFailure.authenticationFailed
+        }
+    }
+
+    func finish(_ response: Result = .sample) {
+        guard result == nil else { return }
+        result = response
+        continuation?.resume(returning: response)
+        continuation = nil
+    }
+
+    func close() { closed = true }
+    func openShell(dimensions: RemoteShellDimensions) async throws -> any RemoteShellSession {
+        throw RemoteConnectionFailure.unsupported("test")
+    }
+    func openSFTP() async throws -> any RemoteFileClient { throw RemoteConnectionFailure.unsupported("test") }
+}

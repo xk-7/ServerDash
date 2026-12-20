@@ -103,13 +103,23 @@ struct MobileRootView: View {
     @AppStorage("mobileRefreshInterval") private var refreshInterval = 15
 
     private struct Schedule: Equatable {
-        let serverIDs: [UUID]
+        let configurations: [MobileMonitorConfiguration]
         let monitoredIDs: [UUID]
-        let interval: Int
+        let interval: Int?
         let backgrounded: Bool
+        let foregroundedAt: Date?
     }
 
     var body: some View {
+        let schedule = Schedule(
+            configurations: MobileMonitorConfiguration.fleet(
+                servers: servers, identities: identities, keys: keys, routes: routes
+            ),
+            monitoredIDs: servers.filter(\.enableDashboardMonitor).map(\.id),
+            interval: MobileMonitoringPresentation.effectiveInterval(refreshInterval),
+            backgrounded: runtime.isBackgrounded,
+            foregroundedAt: runtime.foregroundedAt
+        )
         Group {
             if horizontalSizeClass == .regular {
                 NavigationSplitView {
@@ -140,15 +150,15 @@ struct MobileRootView: View {
         }
         .background(Color.appGround)
         .overlay { MobileTrustPresenter(broker: runtime.trustBroker) }
-        .task(id: Schedule(serverIDs: servers.map(\.id),
-                           monitoredIDs: servers.filter(\.enableDashboardMonitor).map(\.id),
-                           interval: refreshInterval, backgrounded: runtime.isBackgrounded)) {
-            runtime.reconcileServers(servers)
-            guard !runtime.isBackgrounded, refreshInterval > 0 else { return }
+        .task(id: schedule) {
+            guard !Task.isCancelled else { return }
+            runtime.reconcileServers(servers, identities: identities, keys: keys, routes: routes)
+            guard !runtime.isBackgrounded, let interval = schedule.interval,
+                  !schedule.monitoredIDs.isEmpty else { return }
             while !Task.isCancelled {
                 await runtime.refreshAll(servers: servers, identities: identities, keys: keys,
                                          routes: routes, automatic: true)
-                do { try await Task.sleep(for: .seconds(max(5, refreshInterval))) }
+                do { try await Task.sleep(for: .seconds(interval)) }
                 catch { return }
             }
         }
@@ -208,7 +218,9 @@ private struct MobileTrustPresenter: View {
             .allowsHitTesting(false)
             .sheet(item: Binding(
                 get: { broker.pending },
-                set: { if $0 == nil, broker.pending != nil { broker.respond(.reject) } }
+                // SwiftUI can finish dismissing a previous sheet after another
+                // handshake has reached the front of the queue.
+                set: { _ in }
             )) { request in
                 NavigationStack {
                     ScrollView {
@@ -234,19 +246,32 @@ private struct MobileTrustPresenter: View {
                             }
                             .padding()
                             .background(.quaternary, in: RoundedRectangle(cornerRadius: 18))
+                            Text("“仅本次”只允许这次连接，不保存指纹。")
+                                .font(.subheadline).foregroundStyle(.secondary)
+                            Button {
+                                broker.respond(.trustOnce, requestID: request.id)
+                            } label: {
+                                Text("仅本次").frame(maxWidth: .infinity, minHeight: 44)
+                            }
+                            .buttonStyle(.bordered)
+                            .accessibilityIdentifier("mobile.trust.once")
+                            Button {
+                                broker.respond(.trustAndStore, requestID: request.id)
+                            } label: {
+                                Text(request.changed ? "替换并信任" : "信任并保存")
+                                    .frame(maxWidth: .infinity, minHeight: 44)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .accessibilityIdentifier("mobile.trust.save")
                         }
                         .padding()
                     }
                     .toolbar {
                         ToolbarItem(placement: .cancellationAction) {
-                            Button("拒绝", role: .cancel) { broker.respond(.reject) }
-                        }
-                        ToolbarItemGroup(placement: .confirmationAction) {
-                            Button("仅本次") { broker.respond(.trustOnce) }
-                            Button(request.changed ? "替换并信任" : "信任并保存") {
-                                broker.respond(.trustAndStore)
+                            Button("拒绝", role: .cancel) {
+                                broker.respond(.reject, requestID: request.id)
                             }
-                            .buttonStyle(.borderedProminent)
+                            .accessibilityIdentifier("mobile.trust.reject")
                         }
                     }
                 }

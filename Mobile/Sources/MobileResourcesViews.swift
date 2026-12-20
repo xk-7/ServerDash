@@ -67,42 +67,34 @@ struct MobileIdentitiesView: View {
 private struct MobileIdentityEditor: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
+    @EnvironmentObject private var runtime: MobileRuntime
     @Query(sort: \SSHKeyRecord.name) private var keys: [SSHKeyRecord]
     let identity: IdentityRecord?
 
-    @State private var name: String
-    @State private var username: String
-    @State private var authentication: AuthenticationMethod
-    @State private var keyID: UUID?
-    @State private var password = ""
-    @State private var notes: String
+    @State private var draft: MobileIdentityDraft
     @State private var errorMessage: String?
 
     init(identity: IdentityRecord?) {
         self.identity = identity
-        _name = State(initialValue: identity?.name ?? "")
-        _username = State(initialValue: identity?.username ?? "")
-        _authentication = State(initialValue: identity?.authentication ?? .password)
-        _keyID = State(initialValue: identity?.sshKeyID)
-        _notes = State(initialValue: identity?.notes ?? "")
+        _draft = State(initialValue: MobileIdentityDraft(identity))
     }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section("身份") {
-                    TextField("名称", text: $name)
-                    TextField("用户名", text: $username)
+                    TextField("名称", text: $draft.name)
+                    TextField("用户名", text: $draft.username)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
                         .textContentType(.username)
-                    Picker("认证方式", selection: $authentication) {
+                    Picker("认证方式", selection: $draft.authentication) {
                         ForEach(AuthenticationMethod.allCases) { Text($0.title).tag($0) }
                     }
                 }
-                if authentication.usesPrivateKey {
+                if draft.authentication.usesPrivateKey {
                     Section("私钥") {
-                        Picker("导入的密钥", selection: $keyID) {
+                        Picker("导入的密钥", selection: $draft.keyID) {
                             Text("请选择").tag(UUID?.none)
                             ForEach(keys) { Text($0.name).tag(UUID?.some($0.id)) }
                         }
@@ -113,16 +105,16 @@ private struct MobileIdentityEditor: View {
                         }
                     }
                 }
-                if authentication.usesPassword {
+                if draft.authentication.usesPassword {
                     Section("密码") {
-                        SecureField(identity == nil ? "密码" : "新密码（留空则不修改）", text: $password)
+                        SecureField(identity == nil ? "密码" : "新密码（留空则不修改）", text: $draft.password)
                             .textContentType(.password)
                         Text("密码仅保存在本设备 Keychain。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                 }
-                Section("备注") { TextField("备注", text: $notes, axis: .vertical) }
+                Section("备注") { TextField("备注", text: $draft.notes, axis: .vertical) }
                 if let errorMessage { Section { Text(errorMessage).foregroundStyle(Color.appError) } }
             }
             .navigationTitle(identity == nil ? "添加身份" : "编辑身份")
@@ -134,33 +126,8 @@ private struct MobileIdentityEditor: View {
     }
 
     private func save() {
-        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanName.isEmpty, !cleanUsername.isEmpty else {
-            errorMessage = "请输入名称和用户名。"
-            return
-        }
-        guard !authentication.usesPrivateKey || keyID != nil else {
-            errorMessage = "请选择已导入的私钥。"
-            return
-        }
-        let value = identity ?? IdentityRecord(
-            name: cleanName,
-            username: cleanUsername,
-            authentication: authentication
-        )
-        value.name = cleanName
-        value.username = cleanUsername
-        value.authentication = authentication
-        value.sshKeyID = authentication.usesPrivateKey ? keyID : nil
-        value.notes = notes
-        value.updatedAt = .now
-        if identity == nil { modelContext.insert(value) }
         do {
-            if authentication.usesPassword, !password.isEmpty {
-                try KeychainService.savePassword(password, for: value.id)
-            }
-            try modelContext.save()
+            try draft.save(identity, in: modelContext, runtime: runtime)
             dismiss()
         } catch {
             errorMessage = error.localizedDescription

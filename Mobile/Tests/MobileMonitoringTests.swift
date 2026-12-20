@@ -6,7 +6,7 @@ import XCTest
 final class MobileMonitoringTests: XCTestCase {
     func testConcurrencyLimitDeduplicationAndQueueDrain() async throws {
         let engine = ControlledMonitorEngine()
-        let runtime = MobileRuntime(engine: engine, trustBroker: MobileHostTrustBroker(), maxConcurrentMonitors: 2)
+        let runtime = MobileRuntime(engine: engine, trustBroker: isolatedBroker(), maxConcurrentMonitors: 2)
         let servers = makeServers(5)
         let first = refresh(servers[0], runtime)
         XCTAssertEqual(first, refresh(servers[0], runtime))
@@ -32,11 +32,12 @@ final class MobileMonitoringTests: XCTestCase {
 
     func testBackgroundResultCannotOverwriteOrRemoveForegroundRequest() async throws {
         let engine = ControlledMonitorEngine()
-        let runtime = MobileRuntime(engine: engine, trustBroker: MobileHostTrustBroker(), maxConcurrentMonitors: 1)
+        let runtime = MobileRuntime(engine: engine, trustBroker: isolatedBroker(), maxConcurrentMonitors: 1)
         let server = makeServers(1)[0]
         refresh(server, runtime)
         await eventually { await engine.count == 1 }
         let old = await engine.sessions[0]
+        await eventually { await old.hasStartedCommand }
         runtime.suspendForBackground()
         XCTAssertEqual(runtime.statuses[server.id], .unknown)
         XCTAssertTrue(runtime.refreshingServerIDs.isEmpty)
@@ -59,7 +60,7 @@ final class MobileMonitoringTests: XCTestCase {
 
     func testDeletingRunningAndQueuedServersDoesNotResurrectState() async throws {
         let engine = ControlledMonitorEngine()
-        let runtime = MobileRuntime(engine: engine, trustBroker: MobileHostTrustBroker(), maxConcurrentMonitors: 1)
+        let runtime = MobileRuntime(engine: engine, trustBroker: isolatedBroker(), maxConcurrentMonitors: 1)
         let servers = makeServers(2)
         let batch = Task { await runtime.refreshAll(servers: servers, identities: [], keys: [], routes: []) }
         await eventually { await engine.count == 1 }
@@ -78,7 +79,7 @@ final class MobileMonitoringTests: XCTestCase {
 
     func testAutomaticFailureBackoffAllowsImmediateManualRetry() async throws {
         let engine = ControlledMonitorEngine()
-        let runtime = MobileRuntime(engine: engine, trustBroker: MobileHostTrustBroker())
+        let runtime = MobileRuntime(engine: engine, trustBroker: isolatedBroker())
         let server = makeServers(1)[0]
         refresh(server, runtime)
         await eventually { await engine.count == 1 }
@@ -95,7 +96,7 @@ final class MobileMonitoringTests: XCTestCase {
 
     func testRefreshAllSkipsPausedServersAndWaitsForCompletion() async throws {
         let engine = ControlledMonitorEngine()
-        let runtime = MobileRuntime(engine: engine, trustBroker: MobileHostTrustBroker())
+        let runtime = MobileRuntime(engine: engine, trustBroker: isolatedBroker())
         let servers = makeServers(2)
         servers[1].enableDashboardMonitor = false
         var completed = false
@@ -111,6 +112,117 @@ final class MobileMonitoringTests: XCTestCase {
         XCTAssertTrue(completed)
         let count = await engine.count
         XCTAssertEqual(count, 1)
+    }
+
+    func testClosingSessionHoldsOneOfThreeSlotsAndCannotPublishAfterReplacement() async throws {
+        let engine = ControlledMonitorEngine()
+        let runtime = MobileRuntime(engine: engine, trustBroker: isolatedBroker(), maxConcurrentMonitors: 8)
+        let servers = makeServers(4)
+        let batch = Task {
+            await runtime.refreshAll(servers: servers, identities: [], keys: [], routes: [], automatic: true)
+        }
+        await eventually { await engine.count >= 3 }
+        let initial = await engine.sessions
+        XCTAssertEqual(initial.count, 3)
+        let old = try XCTUnwrap(initial.first)
+        let host = try XCTUnwrap(servers.first { $0.id == old.serverID })
+        await old.holdClose()
+        await old.finish()
+        await eventually { await old.isClosing }
+        XCTAssertNil(runtime.snapshots[host.id])
+        runtime.cancelMonitor(serverID: host.id)
+        let replacement = try XCTUnwrap(refresh(host, runtime))
+        XCTAssertEqual(refresh(host, runtime), replacement)
+        let countBeforeClose = await engine.count
+        XCTAssertEqual(countBeforeClose, 3)
+        await old.releaseClose()
+        let fourth = try await session(3, from: engine)
+        XCTAssertEqual(fourth.serverID, servers[3].id)
+        XCTAssertEqual(runtime.statuses[host.id], .unknown)
+        XCTAssertNil(host.lastSuccessfulMonitorAt)
+        XCTAssertTrue(runtime.refreshingServerIDs.contains(host.id))
+        await fourth.finish()
+        let current = try await session(4, from: engine)
+        XCTAssertEqual(current.serverID, host.id)
+        XCTAssertEqual(refresh(host, runtime), replacement)
+        for session in initial.dropFirst() { await session.finish() }
+        await batch.value
+        XCTAssertEqual(runtime.refreshingServerIDs, [host.id])
+        await current.finish()
+        await eventually { runtime.refreshingServerIDs.isEmpty }
+        let peak = await engine.maximumActive
+        XCTAssertEqual(peak, 3)
+        XCTAssertEqual(runtime.statuses[host.id], .online)
+        XCTAssertNotNil(host.lastSuccessfulMonitorAt)
+    }
+
+    func testPauseRevokesAutomaticWorkButReconciliationPreservesExplicitPausedRefresh() async throws {
+        let engine = ControlledMonitorEngine()
+        let runtime = MobileRuntime(engine: engine, trustBroker: isolatedBroker(), maxConcurrentMonitors: 1)
+        let servers = makeServers(2)
+        let batch = Task {
+            await runtime.refreshAll(servers: servers, identities: [], keys: [], routes: [], automatic: true)
+        }
+        let old = try await session(0, from: engine)
+        await eventually { await old.hasStartedCommand }
+        for host in servers { host.enableDashboardMonitor = false }
+        runtime.reconcileServers(servers)
+        await batch.value
+        XCTAssertTrue(runtime.refreshingServerIDs.isEmpty)
+        XCTAssertNotNil(refresh(servers[1], runtime))
+        runtime.pauseAutomaticMonitor(serverID: servers[1].id)
+        runtime.reconcileServers(servers)
+        XCTAssertEqual(runtime.refreshingServerIDs, [servers[1].id])
+        await old.finish(fail: true)
+        let manual = try await session(1, from: engine)
+        XCTAssertEqual(manual.serverID, servers[1].id)
+        await manual.finish()
+        await eventually { runtime.refreshingServerIDs.isEmpty }
+        XCTAssertNil(runtime.errors[servers[0].id])
+        XCTAssertNil(servers[0].lastSuccessfulMonitorAt)
+        XCTAssertEqual(runtime.statuses[servers[1].id], .online)
+        XCTAssertFalse(servers[1].enableDashboardMonitor)
+        XCTAssertNotNil(servers[1].lastSuccessfulMonitorAt)
+    }
+
+    func testBusySingleRetryIsNotCountedOrResubmittedByBatches() async throws {
+        let engine = ControlledMonitorEngine()
+        let runtime = MobileRuntime(engine: engine, trustBroker: isolatedBroker())
+        let host = makeServers(1)[0]
+        refresh(host, runtime)
+        try await session(0, from: engine).finish(fail: true)
+        await eventually { runtime.refreshingServerIDs.isEmpty }
+        XCTAssertTrue(runtime.canRetryMonitor(host))
+        let single = refresh(host, runtime)
+        let manual = try await session(1, from: engine)
+        XCTAssertFalse(runtime.canRetryMonitor(host))
+        XCTAssertEqual(runtime.statuses[host.id], .failed)
+        var completed = false
+        let batches = Task {
+            await runtime.refreshAll(servers: [host], identities: [], keys: [], routes: [], failedOnly: true)
+            await runtime.refreshAll(servers: [host], identities: [], keys: [], routes: [])
+            completed = true
+        }
+        await eventually { completed }
+        XCTAssertEqual(single, refresh(host, runtime))
+        let count = await engine.count
+        XCTAssertEqual(count, 2)
+        await manual.finish()
+        await batches.value
+        await eventually { runtime.refreshingServerIDs.isEmpty }
+        XCTAssertEqual(runtime.statuses[host.id], .online)
+    }
+
+    private func session(_ index: Int, from engine: ControlledMonitorEngine) async throws -> ControlledMonitorSession {
+        await eventually { await engine.count > index }
+        let sessions = await engine.sessions
+        return try XCTUnwrap(sessions.dropFirst(index).first)
+    }
+
+    private func isolatedBroker() -> MobileHostTrustBroker {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent("monitor-\(UUID())")
+        addTeardownBlock { try? FileManager.default.removeItem(at: url) }
+        return MobileHostTrustBroker(store: TrustedHostFileStore(knownHostsURL: url))
     }
 
     @discardableResult private func refresh(_ server: ServerRecord, _ runtime: MobileRuntime) -> UUID? {
@@ -139,7 +251,7 @@ private actor ControlledMonitorEngine: RemoteConnectionEngine {
     var count: Int { sessions.count }
 
     func connect(_ config: ServerConnectionConfig, trustHandler: @escaping RemoteHostTrustHandler) async throws -> any RemoteSession {
-        let session = ControlledMonitorSession { await self.didClose() }
+        let session = ControlledMonitorSession(serverID: config.id) { await self.didClose() }
         sessions.append(session)
         active += 1
         maximumActive = max(maximumActive, active)
@@ -150,14 +262,31 @@ private actor ControlledMonitorEngine: RemoteConnectionEngine {
 }
 
 private actor ControlledMonitorSession: RemoteSession {
+    let serverID: UUID
     private(set) var closed = false
+    private(set) var hasStartedCommand = false
+    private(set) var isClosing = false
+    private var delayClose = false
+    private var closeWaiter: CheckedContinuation<Void, Never>?
     private var result: Result<RemoteCommandResult, Error>?
     private var waiter: CheckedContinuation<RemoteCommandResult, Error>?
     private let onClose: @Sendable () async -> Void
 
-    init(onClose: @escaping @Sendable () async -> Void) { self.onClose = onClose }
+    init(serverID: UUID, onClose: @escaping @Sendable () async -> Void) {
+        self.serverID = serverID
+        self.onClose = onClose
+    }
+
+    func holdClose() { delayClose = true }
+
+    func releaseClose() {
+        delayClose = false
+        closeWaiter?.resume()
+        closeWaiter = nil
+    }
 
     func execute(_ command: String, timeout: TimeInterval, maxOutputBytes: Int) async throws -> RemoteCommandResult {
+        hasStartedCommand = true
         if let result { return try result.get() }
         return try await withCheckedThrowingContinuation { waiter = $0 }
     }
@@ -177,7 +306,9 @@ private actor ControlledMonitorSession: RemoteSession {
     }
     func openSFTP() async throws -> any RemoteFileClient { throw RemoteConnectionFailure.unsupported("Fixture SFTP") }
     func close() async {
-        guard !closed else { return }
+        guard !isClosing else { return }
+        isClosing = true
+        if delayClose { await withCheckedContinuation { closeWaiter = $0 } }
         closed = true
         await onClose()
     }

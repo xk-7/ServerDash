@@ -20,149 +20,55 @@ struct MobileFleetSummary {
 }
 
 @MainActor
-final class MobileHostTrustBroker: ObservableObject {
-    struct PendingRequest: Identifiable {
-        let id: UUID
-        let presentation: RemoteHostKeyPresentation
-        let oldFingerprint: String?
-
-        var changed: Bool { oldFingerprint != nil }
-    }
-
-    @Published private(set) var pending: PendingRequest?
-
-    private struct QueueItem {
-        let request: PendingRequest
-        let continuation: CheckedContinuation<RemoteHostTrustDecision, Error>
-    }
-
-    private var queue: [QueueItem] = []
-    private var current: QueueItem?
-    private let store: TrustedHostFileStore
-
-    init(store: TrustedHostFileStore = .production) {
-        self.store = store
-    }
-
-    func evaluate(
-        _ presentation: RemoteHostKeyPresentation
-    ) async throws -> RemoteHostTrustDecision {
-        let stored = store.existingKeys(
-            host: presentation.host,
-            port: presentation.port
-        )
-        if stored.contains(where: {
-            $0.algorithm == presentation.algorithm && $0.fingerprint == presentation.fingerprint
-        }) {
-            return .trustOnce
-        }
-
-        let oldFingerprint = stored.first(where: {
-            $0.algorithm == presentation.algorithm
-        })?.fingerprint ?? stored.first?.fingerprint
-        let id = UUID()
-        return try await withTaskCancellationHandler {
-            try Task.checkCancellation()
-            return try await withCheckedThrowingContinuation { continuation in
-                queue.append(
-                    QueueItem(
-                        request: PendingRequest(id: id, presentation: presentation, oldFingerprint: oldFingerprint),
-                        continuation: continuation
-                    )
-                )
-                presentNextIfNeeded()
-            }
-        } onCancel: {
-            Task { @MainActor in self.cancel(id: id) }
-        }
-    }
-
-    private func cancel(id: UUID) {
-        if current?.request.id == id {
-            let continuation = current?.continuation
-            current = nil
-            pending = nil
-            continuation?.resume(throwing: CancellationError())
-            presentNextIfNeeded()
-        } else if let index = queue.firstIndex(where: { $0.request.id == id }) {
-            queue.remove(at: index).continuation.resume(throwing: CancellationError())
-        }
-    }
-
-    func respond(_ decision: RemoteHostTrustDecision) {
-        guard let current else { return }
-        do {
-            if decision == .trustAndStore {
-                try store.trust(
-                    current.request.presentation.probe,
-                    replacing: current.request.changed
-                )
-            }
-            self.current = nil
-            pending = nil
-            current.continuation.resume(returning: decision)
-        } catch {
-            self.current = nil
-            pending = nil
-            current.continuation.resume(throwing: error)
-        }
-        presentNextIfNeeded()
-    }
-
-    func rejectAll() {
-        if let current {
-            current.continuation.resume(returning: .reject)
-        }
-        for item in queue {
-            item.continuation.resume(returning: .reject)
-        }
-        current = nil
-        queue.removeAll()
-        pending = nil
-    }
-
-    private func presentNextIfNeeded() {
-        guard current == nil, !queue.isEmpty else { return }
-        current = queue.removeFirst()
-        pending = current?.request
-    }
-}
-
-@MainActor
 final class MobileRuntime: ObservableObject {
     @Published var destination: MobileDestination = .dashboard
     @Published private(set) var snapshots: [UUID: ServerSnapshot] = [:]
     @Published private(set) var statuses: [UUID: ServerConnectionStatus] = [:]
-    @Published private(set) var errors: [UUID: String] = [:]
+    @Published private(set) var errors: [UUID: MobileMonitoringFailure] = [:]
+    // A later timeout is a new error but does not lift an earlier manual hold.
+    @Published private(set) var manualFailures: [UUID: MobileMonitoringFailure] = [:]
     @Published private(set) var terminalControllers: [UUID: MobileTerminalController] = [:]
     let terminalWorkspace = TerminalWorkspace()
     @Published private(set) var isBackgrounded = false
+    @Published private(set) var foregroundedAt: Date?
     @Published private(set) var refreshingServerIDs: Set<UUID> = []
 
     let engine: any RemoteConnectionEngine
     let trustBroker: MobileHostTrustBroker
 
-    private var monitorTasks: [UUID: Task<Void, Never>] = [:]
-    private struct MonitorRequest {
-        let id: UUID
-        let server: ServerRecord
-        let config: ServerConnectionConfig
+    private enum MonitorOrigin {
+        case automatic, batch, single
     }
-    private var monitorQueue: [MonitorRequest] = []
-    private var requestIDs: [UUID: UUID] = [:]
+
+    private struct MonitorRequest {
+        let id = UUID()
+        let source: MobileMonitorSource
+        let configuration: MobileMonitorConfiguration
+        let origin: MonitorOrigin
+    }
+
+    // A cancelled transport still owns its slot until close(), even if a
+    // replacement request for the same server has already joined the queue.
+    private var monitorTasks: [UUID: Task<Void, Never>] = [:]
+    private var monitorQueue: [UUID] = []
+    private var requests: [UUID: MonitorRequest] = [:]
+    private var configurations: [UUID: MobileMonitorConfiguration] = [:]
     private var completionWaiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
     private var failureCounts: [UUID: Int] = [:]
     private var retryAfter: [UUID: Date] = [:]
     private let maxConcurrentMonitors: Int
+    private let now: @MainActor @Sendable () -> Date
 
     init(
         engine: any RemoteConnectionEngine,
         trustBroker: MobileHostTrustBroker,
-        maxConcurrentMonitors: Int = 3
+        maxConcurrentMonitors: Int = 3,
+        now: @escaping @MainActor @Sendable () -> Date = { .now }
     ) {
         self.engine = engine
         self.trustBroker = trustBroker
-        self.maxConcurrentMonitors = max(1, maxConcurrentMonitors)
+        self.maxConcurrentMonitors = min(3, max(1, maxConcurrentMonitors))
+        self.now = now
     }
 
     convenience init() {
@@ -170,6 +76,13 @@ final class MobileRuntime: ObservableObject {
             engine: CitadelRemoteConnectionEngine(),
             trustBroker: MobileHostTrustBroker()
         )
+    }
+
+    func canRetryMonitor(_ server: ServerRecord) -> Bool {
+        let id = server.id
+        return !isBackgrounded && server.enableDashboardMonitor
+            && requests[id] == nil && manualFailures[id] == nil
+            && (statuses[id] == .failed || statuses[id] == .offline)
     }
 
     @discardableResult
@@ -181,46 +94,67 @@ final class MobileRuntime: ObservableObject {
         automatic: Bool = false
     ) -> UUID? {
         guard !isBackgrounded else { return nil }
-        if let existing = requestIDs[server.id] { return existing }
-        if automatic, let retry = retryAfter[server.id], retry > .now { return nil }
-        let config = ConnectionConfigResolver.resolve(
-            server: server,
-            identities: identities,
-            keys: keys,
-            routes: routes
-        )
-        let id = UUID()
-        requestIDs[server.id] = id
-        refreshingServerIDs.insert(server.id)
-        monitorQueue.append(MonitorRequest(id: id, server: server, config: config))
-        startNextMonitors()
-        return id
+        let source = MobileMonitorSource(server: server, identities: identities, keys: keys, routes: routes)
+        return enqueue(source, origin: automatic ? .automatic : .single)
     }
 
     func refreshAll(
         servers: [ServerRecord], identities: [IdentityRecord], keys: [SSHKeyRecord],
         routes: [ConnectionRouteRecord], failedOnly: Bool = false, automatic: Bool = false
     ) async {
-        guard !Task.isCancelled else { return }
-        let ids = servers.filter {
-            $0.enableDashboardMonitor && (!failedOnly || statuses[$0.id] == .failed || statuses[$0.id] == .offline)
-        }.compactMap { server -> (UUID, UUID)? in
-            guard let id = refresh(server: server, identities: identities, keys: keys, routes: routes, automatic: automatic) else { return nil }
-            return (server.id, id)
+        guard !Task.isCancelled, !isBackgrounded else { return }
+        let sources = MobileMonitorSource.fleet(servers: servers, identities: identities, keys: keys, routes: routes)
+        var submitted: [(UUID, UUID)] = []
+        var seen: Set<UUID> = []
+        for source in sources where seen.insert(source.server.id).inserted {
+            if let id = enqueue(source, origin: automatic ? .automatic : .batch, failedOnly: failedOnly) {
+                submitted.append((source.server.id, id))
+            }
         }
-        for (serverID, id) in ids {
-            guard requestIDs[serverID] == id else { continue }
+        for (serverID, id) in submitted {
+            guard requests[serverID]?.id == id else { continue }
             await withCheckedContinuation { completionWaiters[id, default: []].append($0) }
         }
     }
 
+    private func enqueue(_ source: MobileMonitorSource, origin: MonitorOrigin, failedOnly: Bool = false) -> UUID? {
+        let configuration = source.configuration
+        let serverID = configuration.config.id
+        reconcileConfiguration(configuration)
+        if origin != .single {
+            guard source.server.enableDashboardMonitor, manualFailures[serverID] == nil else { return nil }
+            if failedOnly, !canRetryMonitor(source.server) { return nil }
+            if origin == .automatic, let retry = retryAfter[serverID], retry > now() { return nil }
+        }
+        // An explicit tap can observe an existing request, never promote it to interactive.
+        if let existing = requests[serverID] { return origin == .single ? existing.id : nil }
+        let request = MonitorRequest(source: source, configuration: configuration, origin: origin)
+        configurations[serverID] = configuration
+        requests[serverID] = request
+        refreshingServerIDs.insert(serverID)
+        monitorQueue.append(serverID)
+        startNextMonitors()
+        return request.id
+    }
+
+    private func isCurrent(serverID: UUID, requestID: UUID) -> Bool {
+        // Check ownership before touching SwiftData objects that may have been deleted.
+        guard !isBackgrounded, let request = requests[serverID], request.id == requestID else { return false }
+        guard request.origin == .single || request.source.server.enableDashboardMonitor else { return false }
+        return request.source.configuration == request.configuration
+    }
+
     private func startNextMonitors() {
         while !isBackgrounded, monitorTasks.count < maxConcurrentMonitors,
-              let index = monitorQueue.firstIndex(where: { monitorTasks[$0.config.id] == nil }) {
-            let request = monitorQueue.remove(at: index)
-            let serverID = request.config.id
-            // Keep a successful status while updating; stale data is labelled by the card.
-            if snapshots[serverID] == nil { statuses[serverID] = .connecting }
+              let index = monitorQueue.firstIndex(where: { monitorTasks[$0] == nil }) {
+            let serverID = monitorQueue.remove(at: index)
+            guard let request = requests[serverID] else { continue }
+            guard isCurrent(serverID: serverID, requestID: request.id) else {
+                finishMonitor(serverID: serverID, requestID: request.id)
+                continue
+            }
+            // Keep previous successes and failures visible while retrying.
+            if (statuses[serverID] ?? .unknown) == .unknown { statuses[serverID] = .connecting }
             monitorTasks[serverID] = Task { [weak self] in
                 await self?.collect(request)
             }
@@ -228,23 +162,31 @@ final class MobileRuntime: ObservableObject {
     }
 
     private func collect(_ request: MonitorRequest) async {
-        let serverID = request.config.id
+        let config = request.configuration.config
+        let serverID = config.id
+        let requestID = request.id
+        let interactive = request.origin == .single
+        let isCurrent: @MainActor @Sendable () -> Bool = { [weak self] in
+            self?.isCurrent(serverID: serverID, requestID: requestID) == true
+        }
         defer {
             monitorTasks[serverID] = nil
-            if requestIDs[serverID] == request.id {
-                requestIDs[serverID] = nil
-                refreshingServerIDs.remove(serverID)
-            }
-            complete(request.id)
+            finishMonitor(serverID: serverID, requestID: requestID)
             startNextMonitors()
         }
-        let engine = self.engine
         let broker = trustBroker
         do {
-            var snapshot = try await Self.fetchSnapshot(config: request.config, engine: engine) { presentation in
-                try await broker.evaluate(presentation)
+            var snapshot = try await Self.fetchSnapshot(
+                config: config, engine: engine, now: now, isCurrent: isCurrent
+            ) { presentation in
+                guard presentation.host == config.host, presentation.port == config.port else {
+                    throw RemoteConnectionFailure.hostKeyRejected
+                }
+                return try await broker.evaluate(
+                    presentation, requestID: requestID, interactive: interactive, isCurrent: isCurrent
+                )
             }
-            guard !Task.isCancelled, requestIDs[serverID] == request.id else { return }
+            guard !Task.isCancelled, isCurrent() else { return }
             if let previous = snapshots[serverID] {
                 let elapsed = snapshot.capturedAt.timeIntervalSince(previous.capturedAt)
                 if elapsed > 0, snapshot.activeNetworkInterface == previous.activeNetworkInterface {
@@ -255,39 +197,51 @@ final class MobileRuntime: ObservableObject {
             snapshots[serverID] = snapshot
             statuses[serverID] = .online
             errors[serverID] = nil
+            if interactive { manualFailures[serverID] = nil }
             failureCounts[serverID] = nil
             retryAfter[serverID] = nil
-            request.server.lastSuccessfulMonitorAt = snapshot.capturedAt
-            request.server.lastConnectedAt = .now
-            request.server.verificationStatus = .monitorReady
+            let server = request.source.server
+            server.lastSuccessfulMonitorAt = snapshot.capturedAt
+            server.lastConnectedAt = now()
+            server.verificationStatus = .monitorReady
         } catch {
-            guard !Task.isCancelled, requestIDs[serverID] == request.id else { return }
+            guard !Task.isCancelled, isCurrent() else { return }
+            let failure = MobileMonitoringFailure.classify(error)
             statuses[serverID] = .failed
-            errors[serverID] = error.localizedDescription
-            let failures = min(6, (failureCounts[serverID] ?? 0) + 1)
-            failureCounts[serverID] = failures
-            retryAfter[serverID] = Date().addingTimeInterval(min(300, 15 * pow(2, Double(failures - 1))))
+            errors[serverID] = failure
+            if failure.requiresManualAction { manualFailures[serverID] = failure }
+            if manualFailures[serverID] == nil {
+                let failures = min(6, (failureCounts[serverID] ?? 0) + 1)
+                failureCounts[serverID] = failures
+                retryAfter[serverID] = now().addingTimeInterval(min(300, 15 * pow(2, Double(failures - 1))))
+            }
         }
     }
 
     // Parsing runs off the main actor. A slot remains occupied until its SSH session closes.
     nonisolated private static func fetchSnapshot(
         config: ServerConnectionConfig, engine: any RemoteConnectionEngine,
+        now: @MainActor @Sendable () -> Date,
+        isCurrent: @MainActor @Sendable () -> Bool,
         trustHandler: @escaping RemoteHostTrustHandler
     ) async throws -> ServerSnapshot {
+        guard await isCurrent() else { throw CancellationError() }
         try Task.checkCancellation()
         let session = try await engine.connect(config, trustHandler: trustHandler)
         do {
+            guard await isCurrent() else { throw CancellationError() }
             try Task.checkCancellation()
             let result = try await session.execute(SSHMonitoringService.remoteCommand, timeout: 60, maxOutputBytes: 512_000)
-            let snapshot: ServerSnapshot
+            var snapshot: ServerSnapshot
             do {
-                snapshot = try MonitoringResponseParser.parse(result.output)
+                snapshot = try parseSnapshot(result)
             } catch MonitoringError.invalidResponse {
+                guard await isCurrent() else { throw CancellationError() }
                 try Task.checkCancellation()
                 let fallback = try await session.execute(SSHMonitoringService.fallbackRemoteCommand, timeout: 60, maxOutputBytes: 512_000)
-                snapshot = try MonitoringResponseParser.parse(fallback.output)
+                snapshot = try parseSnapshot(fallback)
             }
+            snapshot.capturedAt = await now()
             await session.close()
             return snapshot
         } catch {
@@ -296,33 +250,101 @@ final class MobileRuntime: ObservableObject {
         }
     }
 
+    nonisolated private static func parseSnapshot(_ result: RemoteCommandResult) throws -> ServerSnapshot {
+        guard (result.exitCode ?? 0) == 0 else { throw MonitoringError.invalidResponse("") }
+        let snapshot = try MonitoringResponseParser.parse(result.output)
+        guard snapshot.memoryTotalBytes.isFinite, snapshot.memoryTotalBytes > 0 else {
+            throw MonitoringError.invalidResponse("")
+        }
+        return snapshot
+    }
+
     private func complete(_ id: UUID) {
+        trustBroker.cancelMonitoring(requestID: id)
         for waiter in completionWaiters.removeValue(forKey: id) ?? [] { waiter.resume() }
     }
 
-    func cancelMonitor(serverID: UUID) {
-        if let id = requestIDs.removeValue(forKey: serverID) { complete(id) }
-        monitorQueue.removeAll { $0.config.id == serverID }
-        monitorTasks[serverID]?.cancel()
+    private func finishMonitor(serverID: UUID, requestID: UUID) {
+        guard let request = requests[serverID], request.id == requestID else { return }
+        if request.source.configuration != request.configuration {
+            invalidateMonitorConfiguration(serverIDs: [serverID])
+            return
+        }
+        requests[serverID] = nil
         refreshingServerIDs.remove(serverID)
         if statuses[serverID] == .connecting { statuses[serverID] = .unknown }
+        complete(requestID)
+    }
+
+    func cancelMonitor(serverID: UUID) {
+        cancelMonitors(serverIDs: [serverID])
+    }
+
+    func pauseAutomaticMonitor(serverID: UUID) {
+        guard requests[serverID]?.origin != .single else { return }
+        cancelMonitor(serverID: serverID)
+    }
+
+    private func cancelMonitors(serverIDs: Set<UUID>) {
+        // Removing one prompt can synchronously present the next. Revoke all
+        // affected requests first, including other users of a shared identity.
+        var cancelled: [UUID: UUID] = [:]
+        for id in serverIDs { cancelled[id] = requests.removeValue(forKey: id)?.id }
+        guard !cancelled.isEmpty else { return }
+        monitorQueue.removeAll { serverIDs.contains($0) }
+        refreshingServerIDs.subtract(serverIDs)
+        for (id, requestID) in cancelled {
+            monitorTasks[id]?.cancel()
+            if statuses[id] == .connecting { statuses[id] = .unknown }
+            complete(requestID)
+        }
+    }
+
+    func invalidateMonitorConfiguration(serverIDs: Set<UUID>) {
+        cancelMonitors(serverIDs: serverIDs)
+        for id in serverIDs {
+            configurations[id] = nil
+            snapshots[id] = nil
+            statuses[id] = nil
+            errors[id] = nil
+            failureCounts[id] = nil
+            retryAfter[id] = nil
+            if manualFailures[id] != nil { manualFailures[id] = .configurationChanged }
+        }
     }
 
     func removeServer(serverID: UUID) {
-        cancelMonitor(serverID: serverID)
+        manualFailures[serverID] = nil
+        invalidateMonitorConfiguration(serverIDs: [serverID])
         closeTerminal(serverID: serverID)
-        snapshots[serverID] = nil
-        statuses[serverID] = nil
-        errors[serverID] = nil
-        failureCounts[serverID] = nil
-        retryAfter[serverID] = nil
     }
 
-    func reconcileServers(_ servers: [ServerRecord]) {
+    private func reconcileConfiguration(_ configuration: MobileMonitorConfiguration) {
+        let id = configuration.config.id
+        if let previous = configurations[id], previous != configuration {
+            invalidateMonitorConfiguration(serverIDs: [id])
+        }
+    }
+
+    func reconcileServers(
+        _ servers: [ServerRecord], identities: [IdentityRecord] = [],
+        keys: [SSHKeyRecord] = [], routes: [ConnectionRouteRecord] = []
+    ) {
         let existing = Set(servers.map(\.id))
-        let known = Set(statuses.keys).union(snapshots.keys).union(requestIDs.keys).union(terminalWorkspace.tabs.map(\.serverID))
-        for id in known.subtracting(existing) { removeServer(serverID: id) }
-        for server in servers where !server.enableDashboardMonitor { cancelMonitor(serverID: server.id) }
+        let known = Set(configurations.keys).union(manualFailures.keys).union(terminalWorkspace.tabs.map(\.serverID))
+        let removed = known.subtracting(existing)
+        cancelMonitors(serverIDs: removed)
+        for id in removed { removeServer(serverID: id) }
+        let sources = MobileMonitorSource.fleet(servers: servers, identities: identities, keys: keys, routes: routes)
+        var changed: Set<UUID> = []
+        var paused: Set<UUID> = []
+        for source in sources {
+            let id = source.server.id
+            if let previous = configurations[id], previous != source.configuration { changed.insert(id) }
+            if !source.server.enableDashboardMonitor, requests[id]?.origin != .single { paused.insert(id) }
+        }
+        invalidateMonitorConfiguration(serverIDs: changed)
+        cancelMonitors(serverIDs: paused)
     }
 
     @discardableResult
@@ -395,7 +417,7 @@ final class MobileRuntime: ObservableObject {
     func suspendForBackground() {
         guard !isBackgrounded else { return }
         isBackgrounded = true
-        for serverID in Array(requestIDs.keys) { cancelMonitor(serverID: serverID) }
+        cancelMonitors(serverIDs: Set(requests.keys))
         trustBroker.rejectAll()
         for controller in fileControllers.values { Task { await controller.stop(background: true) } }
         for controller in terminalControllers.values {
@@ -404,8 +426,9 @@ final class MobileRuntime: ObservableObject {
     }
 
     func resumeFromBackground() {
+        guard isBackgrounded else { return }
+        foregroundedAt = now()
         isBackgrounded = false
-        retryAfter.removeAll()
     }
 }
 
