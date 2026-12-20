@@ -3,6 +3,14 @@ import SwiftData
 import XCTest
 @testable import ServerDash
 
+extension AppState {
+    /// Synchronous fixture samples describe the currently registered target.
+    /// Delayed deliveries must pass the version taken before the edit.
+    func applyValidatedSnapshot(_ snapshot: ServerSnapshot, to server: ServerRecord) {
+        applyValidatedSnapshot(snapshot, to: server, generation: monitoringGeneration(for: server))
+    }
+}
+
 #if DEBUG
 @MainActor
 final class MonitoringRetryAppStateTests: XCTestCase {
@@ -209,7 +217,8 @@ final class MonitoringRetryAppStateTests: XCTestCase {
             let snapshot: ServerSnapshot? = edit == .sshOnly ? nil : (edit == .invalid ? .empty : sample(4))
             try ServerEditorPersistence.save(
                 host, advanced: advanced, config: config,
-                credentialsChanged: edit == .rotated, snapshot: snapshot, context: context, appState: app
+                credentialsChanged: edit == .rotated, snapshot: snapshot, generation: batch.generations[host.id],
+                context: context, appState: app
             )
             await app.reconcileMonitoringMembership()
             clock.advance(by: 1)
@@ -228,6 +237,10 @@ final class MonitoringRetryAppStateTests: XCTestCase {
             } else {
                 XCTAssertEqual(results, [host.id: .skipped(.targetChanged)], "\(edit)")
                 XCTAssertNotEqual(app.monitoringGeneration(for: host), batch.generations[host.id])
+                XCTAssertNil(persisted.lastSuccessfulMonitorAt, "\(edit)")
+                XCTAssertNil(persisted.lastConnectedAt, "\(edit)")
+                XCTAssertTrue(app.history(for: host).isEmpty, "\(edit)")
+                XCTAssertNotEqual(app.status(for: host), .online, "\(edit)")
             }
             if edit == .sshOnly || edit == .invalid {
                 XCTAssertNil(persisted.lastSuccessfulMonitorAt)
@@ -645,6 +658,54 @@ final class MonitoringRetryAppStateTests: XCTestCase {
         XCTAssertEqual(probe.ids, [running.id, queued.id, running.id, queued.id])
     }
 
+    func testOldAddressSampleCannotChangeNewTargetStatusOrStoredHistory() async throws {
+        let container = try PersistenceController.makeInMemoryContainer()
+        let context = container.mainContext
+        let host = server()
+        context.insert(host)
+        try context.save()
+        let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 1_000))
+        let history = MacMonitoringHistoryService(container: container, clock: clock)
+        let app = AppState(
+            trustCoordinator: HostTrustCoordinator(
+                inspector: { _, _ in XCTFail("Unexpected host probe"); throw CancellationError() },
+                truster: { _, _ in XCTFail("Unexpected trust write") }
+            ),
+            monitoringClock: clock, terminalRegistry: TerminalSessionRegistry(attachProcess: false),
+            fileServicesEnabled: false, monitoringHistoryService: history,
+            initialRefreshInterval: 0, observeNetwork: false
+        )
+        defer { _ = app.beginShutdownStateTransition() }
+        app.initializeRuntime(for: host, synchronizeMonitoring: false)
+        let previous = try XCTUnwrap(app.monitoringGeneration(for: host))
+        host.host = "192.0.2.222"
+        try context.save()
+        app.cacheConfig(host.connectionConfig)
+        let current = try XCTUnwrap(app.monitoringGeneration(for: host))
+        XCTAssertNotEqual(current, previous)
+        let before = app.runtime(for: host).publicationCount
+        app.applyValidatedSnapshot(sample(4), to: host, generation: previous)
+        try context.save()
+        let check = ModelContext(container)
+        let persisted = try XCTUnwrap(check.fetch(FetchDescriptor<ServerRecord>()).first)
+        XCTAssertNil(persisted.lastSuccessfulMonitorAt)
+        XCTAssertNil(persisted.lastConnectedAt)
+        XCTAssertEqual(persisted.verificationStatus, .unverified)
+        XCTAssertEqual(app.runtime(for: host).publicationCount, before)
+        XCTAssertNotEqual(app.status(for: host), .online)
+        XCTAssertFalse(app.runtime(for: host).renderState.hasSnapshot)
+        XCTAssertTrue(app.history(for: host).isEmpty)
+        XCTAssertEqual(try check.fetchCount(FetchDescriptor<MonitoringSampleRecord>()), 0)
+        XCTAssertEqual(app.confirmedMonitoringGeneration(for: host), current)
+
+        app.applyValidatedSnapshot(sample(5), to: host, generation: current)
+        XCTAssertEqual(app.status(for: host), .online)
+        XCTAssertEqual(host.lastSuccessfulMonitorAt, sample(5).capturedAt)
+        XCTAssertEqual(app.history(for: host).map(\.date), [sample(5).capturedAt])
+        let samples = try ModelContext(container).fetch(FetchDescriptor<MonitoringSampleRecord>())
+        XCTAssertEqual(samples.map(\.capturedAt), [sample(5).capturedAt])
+    }
+
     func testReconciliationReportsPausedAndDeletedRowsBeforeAnotherCheckCanClaimRecovery() async throws {
         let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 1_000))
         let paused = server(), removed = server(), changed = server()
@@ -664,7 +725,11 @@ final class MonitoringRetryAppStateTests: XCTestCase {
         paused.enableDashboardMonitor = false
         app.removeRuntimeData(for: removed.id)
         changed.host = "192.0.2.123"
-        app.applyValidatedSnapshot(sample(7), to: changed)
+        app.applyValidatedSnapshot(sample(7), to: changed, generation: batch.generations[changed.id])
+        XCTAssertNil(changed.lastSuccessfulMonitorAt)
+        XCTAssertNil(changed.lastConnectedAt)
+        XCTAssertNotEqual(app.status(for: changed), .online)
+        XCTAssertTrue(app.history(for: changed).isEmpty)
         await app.reconcileMonitoringMembership()
         let outcomes = await task.value
         XCTAssertEqual(outcomes, [

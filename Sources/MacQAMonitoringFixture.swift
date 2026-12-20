@@ -91,7 +91,8 @@ final class MacQAMonitoringFixture: ObservableObject {
         try context.save()
         app.route = .section(.dashboard)
         app.bootstrap(servers: servers, context: context)
-        app.applyValidatedSnapshot(sample(at: clock.now()), to: servers[0])
+        let initialGeneration = app.monitoringGeneration(for: servers[0])
+        app.applyValidatedSnapshot(sample(at: clock.now()), to: servers[0], generation: initialGeneration)
         if scenario == .time {
             observeEvaluations(app.attentionClock)
             app.updateRefreshInterval(20)
@@ -174,7 +175,10 @@ final class MacQAMonitoringFixture: ObservableObject {
             if !first && number == 1 {
                 // The first retry is inside the collector. The fifth host is
                 // still reserved, so only the independent check can recover it.
-                if let queuedHost { app?.applyValidatedSnapshot(sample(at: clock.now()), to: queuedHost) }
+                if let app, let queuedHost {
+                    let generation = app.monitoringGeneration(for: queuedHost)
+                    app.applyValidatedSnapshot(sample(at: clock.now()), to: queuedHost, generation: generation)
+                }
                 return sample(at: clock.now())
             }
             if !first && number == 2 { throw ConnectionError.timeout }

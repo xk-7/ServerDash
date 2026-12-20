@@ -1630,11 +1630,21 @@ final class AppState: ObservableObject {
         publish(state, for: serverID)
     }
 
-    func applyValidatedSnapshot(_ snapshot: ServerSnapshot, to server: ServerRecord) {
+    func applyValidatedSnapshot(_ snapshot: ServerSnapshot, to server: ServerRecord, generation: UInt64?) {
         guard !didShutdown, !Task.isCancelled, !server.isDeleted,
               snapshot.capturedAt != .distantPast,
               !machinesBeingDeleted.contains(server.id), !removedServerIDs.contains(server.id),
-              serverRecords[server.id].map({ $0 === server }) ?? true else { return }
+              serverRecords[server.id] === server else { return }
+        // An independent collector owns the generation captured before it
+        // started. Check that proof before touching the runtime or history.
+        let current = confirmedMonitoringGeneration(for: server)
+        guard let generation, generation == current else {
+            if let receipt = monitoringReservations[server.id]?.evidence, receipt.generation != current {
+                invalidateMonitoring(for: server.id)
+                synchronizeMonitoringSchedule()
+            }
+            return
+        }
         let interval = PerformanceTrace.begin(.monitorPublish)
         defer { PerformanceTrace.end(interval) }
         var state = runtime(for: server).renderState

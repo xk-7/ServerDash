@@ -199,14 +199,14 @@ enum ServerEditorPersistence {
         record.verificationStatus = status
         try save(
             record, advanced: advanced, config: config(), credentialsChanged: credentialsChanged,
-            snapshot: nil, context: context, appState: appState
+            snapshot: nil, generation: nil, context: context, appState: appState
         )
     }
 
     static func save(
         _ record: ServerRecord, advanced: SSHAdvancedSettingsDraft,
         config: @autoclosure () -> ServerConnectionConfig, credentialsChanged: Bool,
-        snapshot: ServerSnapshot?, context: ModelContext, appState: AppState
+        snapshot: ServerSnapshot?, generation: UInt64?, context: ModelContext, appState: AppState
     ) throws {
         try SSHAdvancedSettingsRecord.upsert(serverID: record.id, settings: advanced, in: context)
         try MachineOrganization.include(names: [record.groupName], tags: record.tags, context: context)
@@ -219,7 +219,7 @@ enum ServerEditorPersistence {
             credentialsChanged: credentialsChanged
         )
         if let snapshot {
-            appState.applyValidatedSnapshot(snapshot, to: record)
+            appState.applyValidatedSnapshot(snapshot, to: record, generation: generation)
             try? context.save()
         } else {
             appState.initializeRuntime(for: record)
