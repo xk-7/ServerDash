@@ -418,7 +418,7 @@ SFTP 重试和监控调度的新增测试主要使用注入执行器与受控 ac
 
 ### 1.0.10 候选版范围重试明细
 
-在独立的 `ServerDashMacQA` 方案中运行完整 `ServerDashMacQAUITests`。以下场景均使用 `--fixture-page dashboard --fixture-monitoring-trace -ApplePersistenceIgnoreState YES`。采集由离线夹具控制，真实调度、点击、窗口和滚动仍由应用执行。
+在独立的 `ServerDashMacQA` 方案中运行完整 `ServerDashMacQAUITests`。以下场景使用 `--fixture-page dashboard --fixture-attention <场景> -ApplePersistenceIgnoreState YES --fixture-monitoring-trace`，将 `<场景>` 替换为表中名称。采集由离线夹具控制，真实调度、点击、窗口和滚动仍由应用执行。
 
 | `--fixture-attention` | 操作和检查 |
 | --- | --- |

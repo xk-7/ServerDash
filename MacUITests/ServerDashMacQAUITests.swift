@@ -1105,7 +1105,7 @@ final class ServerDashMacQAUITests: XCTestCase {
     func testDashboardRetryDetailsSeparateFiveHostOutcomes() {
         let app = launch(
             page: "dashboard", width: 1440, height: 900, theme: "dark",
-            extraArguments: ["--fixture-attention", "five", "--fixture-monitoring-trace", "-ApplePersistenceIgnoreState", "YES"]
+            extraArguments: attentionArguments("five")
         )
         defer { app.terminate() }
         // The busy check and three other healthy checks are already running.
@@ -1130,7 +1130,7 @@ final class ServerDashMacQAUITests: XCTestCase {
     func testDashboardRetryDetailsMeasureThousandHostOpenAndScroll() throws {
         let app = launch(
             page: "dashboard", width: 1440, height: 900,
-            extraArguments: ["--fixture-attention", "scale", "--fixture-monitoring-trace", "-ApplePersistenceIgnoreState", "YES"]
+            extraArguments: attentionArguments("scale")
         )
         defer { app.terminate() }
         assertTrace("手动：1；自动：0", in: app)
@@ -1296,13 +1296,18 @@ final class ServerDashMacQAUITests: XCTestCase {
         add(attachment)
     }
 
+    // Keep the defaults key and value together before the standalone trace flag.
+    private func attentionArguments(_ scenario: String, trace: Bool = true) -> [String] {
+        ["--fixture-attention", scenario, "-ApplePersistenceIgnoreState", "YES"]
+            + (trace ? ["--fixture-monitoring-trace"] : [])
+    }
+
     private func launchAttention(
         _ scenario: String = "mixed", width: Int = 1440, theme: String = "light", trace: Bool = true
     ) -> XCUIApplication {
         // Each launch has its own script, QA defaults and window scene. A
         // restored search field would silently change the initial query scope.
-        let arguments = ["--fixture-attention", scenario, "-ApplePersistenceIgnoreState", "YES"]
-            + (trace ? ["--fixture-monitoring-trace"] : [])
+        let arguments = attentionArguments(scenario, trace: trace)
         let app = launch(page: "dashboard", width: width, height: width == 900 ? 620 : 900,
                          theme: theme, extraArguments: arguments)
         if trace && scenario != "time" {
