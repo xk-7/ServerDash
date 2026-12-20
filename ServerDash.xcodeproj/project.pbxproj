@@ -98,6 +98,7 @@
 		485B98E2D40ABAF68DBC791C /* MonitoringCredentialVersionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 8EB6D06069B8B6EED2DD5A84 /* MonitoringCredentialVersionTests.swift */; };
 		49121B8027B6FA1B6167B5FD /* LocalConfigurationTransferTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4B8AA14FDFD50B3551CACDBE /* LocalConfigurationTransferTests.swift */; };
 		496D95432BCBBD1802F67C68 /* SDRDPDrive.m in Sources */ = {isa = PBXBuildFile; fileRef = EF4EC42BA41F0214F837F806 /* SDRDPDrive.m */; };
+		4A19A347E4BD3B9D34350E57 /* MobileMonitoringLayoutTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2A2200954BF7878A15A69F2F /* MobileMonitoringLayoutTests.swift */; };
 		4B928197CDA59A31F7B61D3D /* ResourceViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5DBF7489718D78F03CFD571B /* ResourceViews.swift */; };
 		4BB25D17D57E99D1400875D2 /* Diagnostics.swift in Sources */ = {isa = PBXBuildFile; fileRef = 28C06E89908346AD04C27796 /* Diagnostics.swift */; };
 		4C8FAA33264045D1E75F1BEF /* MacStartupPerformanceTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = A915D3D61E3E5FEB47FA59FB /* MacStartupPerformanceTests.swift */; };
@@ -405,6 +406,7 @@
 		2732C18B6EFC077D3B022CDA /* MonitoringAttentionClock.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MonitoringAttentionClock.swift; sourceTree = "<group>"; };
 		28C06E89908346AD04C27796 /* Diagnostics.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Diagnostics.swift; sourceTree = "<group>"; };
 		28CB56C032111EE4D021A5A5 /* MonitoringHistory.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MonitoringHistory.swift; sourceTree = "<group>"; };
+		2A2200954BF7878A15A69F2F /* MobileMonitoringLayoutTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MobileMonitoringLayoutTests.swift; sourceTree = "<group>"; };
 		2C0CAFE89439CF85C159C42F /* AIProviders.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AIProviders.swift; sourceTree = "<group>"; };
 		2F07DD8B9A1DEB2284D8A85B /* TrustedHosts.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrustedHosts.swift; sourceTree = "<group>"; };
 		2F15C4AA65F5856F88252649 /* ServerDashTests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = ServerDashTests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
@@ -785,6 +787,7 @@
 				029595E88FA8270DB9B567A7 /* MobileFoundationTests.swift */,
 				3579D8EF607AE799DB2EFE83 /* MobileMonitorAdapterTests.swift */,
 				E79161313EC098AA74659210 /* MobileMonitorConfigurationTests.swift */,
+				2A2200954BF7878A15A69F2F /* MobileMonitoringLayoutTests.swift */,
 				97A1995125470C9721399DD4 /* MobileMonitoringPresentationTests.swift */,
 				EF28CDCD49A1BB59CBED9C36 /* MobileMonitoringTests.swift */,
 				43CBD109F0E27D84CA29AF27 /* MobileMonitorSchedulingTests.swift */,
@@ -1318,6 +1321,7 @@
 				3DE16896C2AF12D0D931AFD6 /* MobileMonitorConfigurationTests.swift in Sources */,
 				14D4779EF5FBAA95EA0135E2 /* MobileMonitorSchedulingTests.swift in Sources */,
 				0B9991626E36059AFF0FB908 /* MobileMonitorTrustTests.swift in Sources */,
+				4A19A347E4BD3B9D34350E57 /* MobileMonitoringLayoutTests.swift in Sources */,
 				5D468E533787320A59AC740C /* MobileMonitoringPresentationTests.swift in Sources */,
 				D22602BBCE11D41A341CCAEA /* MobileMonitoringTests.swift in Sources */,
 				CC3A70F8103703C520FCB637 /* MobileSSHIntegrationTests.swift in Sources */,

@@ -42,8 +42,9 @@ struct MobileMachinesView: View {
                 } label: {
                     VStack(alignment: .leading, spacing: 5) {
                         HStack {
-                            Text(hideIPInformation && server.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                 ? "未命名服务器" : server.displayName).font(.headline)
+                            Text(MobileMonitoringPresentation.displayName(
+                                name: server.name, host: server.host, hideIP: hideIPInformation
+                            )).font(.headline)
                             Spacer()
                             Text(server.enableDashboardMonitor ? (runtime.statuses[server.id]?.title ?? "等待检测") : "已暂停")
                                 .font(.caption)
@@ -161,6 +162,7 @@ struct MobileMachinesView: View {
 
 struct MobileServerDetailView: View {
     @EnvironmentObject private var runtime: MobileRuntime
+    @Environment(\.dynamicTypeSize) private var typeSize
     @Query private var identities: [IdentityRecord]
     @Query private var keys: [SSHKeyRecord]
     @Query private var routes: [ConnectionRouteRecord]
@@ -189,11 +191,31 @@ struct MobileServerDetailView: View {
                     server: server,
                     snapshot: runtime.snapshots[server.id],
                     status: runtime.statuses[server.id] ?? .unknown,
-                    error: runtime.errors[server.id]?.message,
-                    isRefreshing: runtime.refreshingServerIDs.contains(server.id)
+                    error: runtime.errors[server.id],
+                    isRefreshing: runtime.refreshingServerIDs.contains(server.id),
+                    manualFailure: runtime.manualFailures[server.id],
+                    foregroundedAt: runtime.foregroundedAt,
+                    isDetail: true
                 )
 
-                HStack(spacing: 12) {
+                Button(action: refresh) {
+                    Label {
+                        Text("刷新这台服务器")
+                            .font(.body)
+                            .lineLimit(nil)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .monitoringLayoutProbe(.refresh, text: "刷新这台服务器")
+                    } icon: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("mobile.monitor.refresh")
+                .disabled(refreshDisabled)
+
+                (typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 12))
+                 : AnyLayout(HStackLayout(spacing: 12))) {
                     Button {
                         runtime.openSession(SessionOpenRequest(serverID: server.id), config: config)
                     } label: {
@@ -246,19 +268,29 @@ struct MobileServerDetailView: View {
             .frame(maxWidth: .infinity)
         }
         .background(Color.appGround)
-        .navigationTitle(hideIPInformation && server.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                         ? "未命名服务器" : server.displayName)
+        .navigationTitle(MobileMonitoringPresentation.displayName(
+            name: server.name, host: server.host, hideIP: hideIPInformation
+        ))
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
-                Button { runtime.refresh(server: server, identities: identities, keys: keys, routes: routes) } label: {
+                Button(action: refresh) {
                     Image(systemName: "arrow.clockwise").frame(minWidth: 44, minHeight: 44)
                 }
                 .accessibilityLabel("刷新这台服务器")
-                .disabled(runtime.isBackgrounded || runtime.refreshingServerIDs.contains(server.id))
+                .accessibilityIdentifier("mobile.monitor.refreshToolbar")
+                .disabled(refreshDisabled)
                 Button("编辑") { editing = true }
             }
         }
         .sheet(isPresented: $editing) { MobileServerEditor(server: server) }
+    }
+
+    private var refreshDisabled: Bool {
+        runtime.isBackgrounded || runtime.refreshingServerIDs.contains(server.id)
+    }
+
+    private func refresh() {
+        runtime.refresh(server: server, identities: identities, keys: keys, routes: routes)
     }
 
     private func action(_ title: String, symbol: String) -> some View {

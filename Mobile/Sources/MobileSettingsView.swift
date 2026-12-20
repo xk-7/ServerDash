@@ -26,7 +26,10 @@ struct MobileSettingsView: View {
                         Text("每轮完成后 \(seconds) 秒").tag(seconds)
                     }
                 }
-                Text("前台统一刷新，最多同时采集 3 台机器。连接失败后逐步延长重试间隔，手动刷新可立即重试。")
+                Text("前台最多同时采集 3 台机器。临时连接失败后会延长重试间隔，也可以手动重试。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Text("需要核对指纹或处理凭据时，自动和批量刷新会跳过这台机器。在详情中选择“刷新这台服务器”，采集成功后才会恢复。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -68,7 +71,7 @@ struct MobileSettingsView: View {
             }
 
             Section("后台行为") {
-                Text("进入后台时监控、终端和传输会安全停止。返回前台后监控会在下一轮自动恢复；终端和传输需要手动重试。")
+                Text("进入后台时监控、终端和传输会停止。返回前台后按当前设置继续监控，仍需单独处理的机器会保持暂停。终端和传输需要手动重连。")
                     .font(.callout)
             }
 
