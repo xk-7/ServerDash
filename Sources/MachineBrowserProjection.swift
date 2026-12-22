@@ -139,7 +139,7 @@ struct MachineBrowserGroupRow: Identifiable {
 }
 
 /// Rebuilt only when connection metadata or organization changes, never for latency updates.
-struct MachineBrowserProjection {
+final class MachineBrowserProjection: Sendable {
     let items: [MachineBrowserItem]
     let groupRows: [MachineBrowserGroupRow]
     let groupCounts: [String: Int]
@@ -332,11 +332,12 @@ final class DashboardAttentionScope {
         let attentionIDs: Set<UUID>
     }
 
-    private struct Membership: OptionSet {
-        let rawValue: UInt8
-        static let marked = Membership(rawValue: 1)
-        static let retryable = Membership(rawValue: 2)
-        static let busy = Membership(rawValue: 4)
+    // Each bit is one position in the immutable display order. A rank is
+    // assigned only after checking the complete UUID, including collisions.
+    private struct Membership {
+        var marked: UInt64 = 0
+        var retryable: UInt64 = 0
+        var busy: UInt64 = 0
     }
 
     private let entries: [Entry]
@@ -418,39 +419,61 @@ final class DashboardAttentionScope {
         // less than walking every live ID in the fleet.
         let useRanks = request.attentionIDs.count + request.retryableIDs.count
             + request.busyIDs.count <= entries.count * 3
-        var membership = Array(repeating: Membership(), count: useRanks ? entries.count : 0)
+        let width = UInt64.bitWidth
+        var membership = Array(repeating: Membership(), count: (entries.count + width - 1) / width)
         if useRanks {
-            func mark(_ ids: Set<UUID>, as state: Membership) {
-                for id in ids {
-                    if let rank = position(of: id) { membership[rank].insert(state) }
+            for id in request.attentionIDs {
+                if let rank = position(of: id), entries[rank].enabled {
+                    membership[rank / width].marked |= 1 &<< rank
                 }
             }
-            mark(request.attentionIDs, as: .marked)
-            mark(request.retryableIDs, as: .retryable)
-            mark(request.busyIDs, as: .busy)
-        }
-        for rank in entries.indices {
-            let state = useRanks ? membership[rank] : nil
-            let entry = entries[rank]
-            // The badge reflects the directory, group, tag and search intersection
-            // even when selecting it would replace the paused-only filter.
-            let needsAttention = entry.enabled && (state?.contains(.marked)
-                ?? request.attentionIDs.contains(orderedIDs[rank]))
-            if needsAttention { selection.attentionIDs.append(orderedIDs[rank]) }
-            if attentionOnly && !needsAttention { continue }
-            if let requiredEnabled, requiredEnabled != entry.enabled { continue }
-
-            selection.indices.append(entry.index)
-            if !attentionOnly { selection.visibleIDs.append(orderedIDs[rank]) }
-            guard needsAttention else { continue }
-            guard state?.contains(.retryable) ?? request.retryableIDs.contains(orderedIDs[rank]) else { continue }
-            if state?.contains(.busy) ?? request.busyIDs.contains(orderedIDs[rank]) {
-                selection.busyRetryCount += 1
-            } else {
-                selection.retryIDs.append(orderedIDs[rank])
+            for id in request.retryableIDs {
+                if let rank = position(of: id) { membership[rank / width].retryable |= 1 &<< rank }
+            }
+            for id in request.busyIDs {
+                if let rank = position(of: id) { membership[rank / width].busy |= 1 &<< rank }
+            }
+        } else {
+            for rank in entries.indices where entries[rank].enabled {
+                let id = orderedIDs[rank]
+                guard request.attentionIDs.contains(id) else { continue }
+                membership[rank / width].marked |= 1 &<< rank
+                guard request.retryableIDs.contains(id) else { continue }
+                membership[rank / width].retryable |= 1 &<< rank
+                if request.busyIDs.contains(id) { membership[rank / width].busy |= 1 &<< rank }
             }
         }
-        if attentionOnly { selection.visibleIDs = selection.attentionIDs }
+
+        // Enumerate only occupied positions, preserving the directory order.
+        // The badge spans enabled hosts even when the current view is paused.
+        for (block, flags) in membership.enumerated() {
+            let start = block * width
+            var marked = flags.marked
+            while marked != 0 {
+                let rank = start + marked.trailingZeroBitCount
+                selection.attentionIDs.append(orderedIDs[rank])
+                if attentionOnly { selection.indices.append(entries[rank].index) }
+                marked &= marked - 1
+            }
+            if requiredEnabled == false { continue }
+            let eligible = flags.marked & flags.retryable
+            selection.busyRetryCount += (eligible & flags.busy).nonzeroBitCount
+            var available = eligible & ~flags.busy
+            while available != 0 {
+                selection.retryIDs.append(orderedIDs[start + available.trailingZeroBitCount])
+                available &= available - 1
+            }
+        }
+        if attentionOnly {
+            selection.visibleIDs = selection.attentionIDs
+        } else {
+            for rank in entries.indices {
+                let entry = entries[rank]
+                if let requiredEnabled, requiredEnabled != entry.enabled { continue }
+                selection.indices.append(entry.index)
+                selection.visibleIDs.append(orderedIDs[rank])
+            }
+        }
         return selection
     }
 }
@@ -461,54 +484,6 @@ struct DashboardAttentionSelection: Equatable {
     fileprivate(set) var attentionIDs: [UUID] = []
     fileprivate(set) var retryIDs: [UUID] = []
     fileprivate(set) var busyRetryCount = 0
-}
-
-/// Keep pending IDs across filter changes. An older batch may still release
-/// its own IDs, but it must not replace the most recent request's summary.
-struct DashboardRetryState {
-    struct Batch {
-        let id = UUID()
-        let serverIDs: [UUID]
-        let attentionCount: Int
-    }
-
-    struct Summary: Equatable {
-        let succeeded: Int
-        let unsuccessful: Int
-        let skipped: Int
-    }
-
-    private var pending = Set<UUID>()
-    private var latestBatch: UUID?
-    private(set) var summary: Summary?
-
-    func availableIDs(in selection: DashboardAttentionSelection) -> [UUID] {
-        pending.isEmpty ? selection.retryIDs : selection.retryIDs.filter { !pending.contains($0) }
-    }
-
-    mutating func begin(_ selection: DashboardAttentionSelection, suspended: Bool) -> Batch? {
-        guard !suspended else { return nil }
-        let ids = availableIDs(in: selection)
-        guard !ids.isEmpty else { return nil }
-        let batch = Batch(serverIDs: ids, attentionCount: selection.attentionIDs.count)
-        pending.formUnion(ids)
-        latestBatch = batch.id
-        summary = nil
-        return batch
-    }
-
-    mutating func finish(_ batch: Batch, results: [UUID: Bool]) {
-        pending.subtract(batch.serverIDs)
-        guard latestBatch == batch.id else { return }
-        let reported = batch.serverIDs.compactMap { results[$0] }
-        let succeeded = reported.filter { $0 }.count
-        summary = Summary(
-            succeeded: succeeded, unsuccessful: reported.count - succeeded,
-            skipped: batch.attentionCount - reported.count
-        )
-    }
-
-    mutating func dismissSummary() { summary = nil }
 }
 
 struct DashboardFilterOption: Identifiable, Equatable {
@@ -525,7 +500,7 @@ struct DashboardCatalogTag: Equatable {
 
 /// Shared dashboard and machine-browser catalog. IDs remain stable across renames;
 /// virtual entries cover legacy records that have not acquired catalog records yet.
-struct DashboardFilterCatalog {
+final class DashboardFilterCatalog: Sendable {
     static let virtualDefaultGroupID = "virtual-default-group"
     private static let legacyGroupPrefix = "legacy-group:"
     private static let legacyTagPrefix = "legacy-tag:"

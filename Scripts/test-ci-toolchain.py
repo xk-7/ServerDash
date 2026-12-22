@@ -12,7 +12,7 @@ import unittest
 
 WORKFLOW = Path(__file__).resolve().parents[1] / '.github/workflows/macos.yml'
 IDENTITY = {
-    'ImageVersion': '20261207.0585.1', 'RUNNER_ARCH': 'ARM64',
+    'ImageVersion': '20261215.0602.1', 'RUNNER_ARCH': 'ARM64',
     'FIXTURE_XCODE_VERSION': '26.2', 'FIXTURE_XCODE_BUILD': '17C52',
     'FIXTURE_SWIFT': 'swift-driver version: 1.127.14.1 Apple Swift version 6.2.3 (swiftlang-6.2.3.3.21 clang-1700.6.3.2)',
     'FIXTURE_SDK_VERSION': '26.2', 'FIXTURE_SDK_BUILD': '25C57',
@@ -117,6 +117,10 @@ else:
             ('ImageVersion', '20260907.0337.1', 'Runner image'),
             ('ImageVersion', '20261123.0558.1', 'Runner image'),
             ('ImageVersion', '20261207.0585', 'Runner image'),
+            ('ImageVersion', '20261207.0585.1', 'Runner image'),
+            ('ImageVersion', '20261215.0602', 'Runner image'),
+            ('ImageVersion', '20261215.0602.2', 'Runner image'),
+            ('ImageVersion', '20261215.0569.1', 'Runner image'),
             ('ImageVersion', 'unreviewed-image', 'Runner image'),
             ('ImageVersion', '', 'Runner image'),
             ('RUNNER_ARCH', 'X64', 'Runner architecture'),

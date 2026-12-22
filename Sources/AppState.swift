@@ -38,6 +38,7 @@ enum MonitoringCollectionOutcome: Sendable, Equatable {
     case failure
     case requiresAction
     case skippedProtected
+    case busy
     case discarded
 
     // Unattempted entries are counted as skipped by DashboardRetryState.
@@ -45,7 +46,7 @@ enum MonitoringCollectionOutcome: Sendable, Equatable {
         switch self {
         case .success: true
         case .failure, .requiresAction: false
-        case .discarded, .skippedProtected: nil
+        case .discarded, .skippedProtected, .busy: nil
         }
     }
 }
@@ -75,6 +76,7 @@ actor MonitoringCoordinator {
 
     typealias Operation = @Sendable (UUID, MonitoringRequestOrigin) async -> Bool
     typealias Collection = @Sendable (UUID, MonitoringRequestOrigin, UInt64) async -> MonitoringCollectionOutcome
+    typealias ReservedCollection = @Sendable (UUID, MonitoringRequestOrigin, UInt64, UUID?) async -> MonitoringCollectionOutcome
     typealias Jitter = @Sendable (ClosedRange<TimeInterval>) -> TimeInterval
 
     private struct TargetState {
@@ -90,6 +92,7 @@ actor MonitoringCoordinator {
         var notBefore: Date
         let sequence: UInt64
         var automatic: Bool
+        var reservationID: UUID?
     }
 
     /// Owned only by this actor. All rows in a dashboard selection share a
@@ -112,7 +115,7 @@ actor MonitoringCoordinator {
     }
 
     private let baseMaximumConcurrency: Int
-    private let collection: Collection
+    private let collection: ReservedCollection
     private let jitter: Jitter
     private let clock: any MonitoringClock
     private var targets: [UUID: TargetState] = [:]
@@ -148,10 +151,21 @@ actor MonitoringCoordinator {
         jitter: @escaping Jitter = { range in Double.random(in: range) },
         collection: @escaping Collection
     ) {
+        self.init(maximumConcurrency: maximumConcurrency, clock: clock, jitter: jitter) { id, origin, generation, _ in
+            await collection(id, origin, generation)
+        }
+    }
+
+    init(
+        maximumConcurrency: Int = 5,
+        clock: any MonitoringClock = SystemMonitoringClock(),
+        jitter: @escaping Jitter = { range in Double.random(in: range) },
+        reservedCollection: @escaping ReservedCollection
+    ) {
         baseMaximumConcurrency = max(1, maximumConcurrency)
         self.clock = clock
         self.jitter = jitter
-        self.collection = collection
+        self.collection = reservedCollection
     }
 
     var activeCount: Int { running.count }
@@ -236,7 +250,8 @@ actor MonitoringCoordinator {
         serverIDs: [UUID],
         priority: MonitoringRequestPriority = .manual,
         generations: [UUID: UInt64]? = nil,
-        schedule: MonitoringSchedule? = nil
+        schedule: MonitoringSchedule? = nil,
+        reservationID: UUID? = nil
     ) async -> [UUID: MonitoringCollectionOutcome] {
         guard !serverIDs.isEmpty else { return [:] }
         let batchID = UUID()
@@ -260,13 +275,25 @@ actor MonitoringCoordinator {
                         batch.finish(serverID, outcome: .discarded)
                         continue
                     }
+                    // The actor can have dispatched work that has not yet set
+                    // the main actor's busy flag. A dashboard click cannot take
+                    // credit for that work, or take over another reservation.
+                    if reservationID != nil,
+                       running[serverID]?.isCancelled == false || queue[serverID]?.automatic == false {
+                        batch.finish(serverID, outcome: .busy)
+                        continue
+                    }
                     waiters[serverID, default: [:]][batchID] = batch
-                    enqueue(serverID, priority: priority, notBefore: now, automatic: false)
+                    enqueue(serverID, priority: priority, notBefore: now, automatic: false, reservationID: reservationID)
                 }
                 pump()
             }
         } onCancel: {
-            Task { await self.cancelBatch(batchID, serverIDs: serverIDs) }
+            Task {
+                await self.cancelBatch(
+                    batchID, serverIDs: serverIDs, ownsCollection: reservationID != nil
+                )
+            }
         }
     }
 
@@ -380,7 +407,7 @@ actor MonitoringCoordinator {
         !suspensionReasons.isEmpty
     }
 
-    private func cancelBatch(_ batchID: UUID, serverIDs: [UUID]) {
+    private func cancelBatch(_ batchID: UUID, serverIDs: [UUID], ownsCollection: Bool) {
         for serverID in serverIDs {
             guard let batch = waiters[serverID]?.removeValue(forKey: batchID) else { continue }
             batch.finish(serverID, outcome: .discarded)
@@ -388,8 +415,14 @@ actor MonitoringCoordinator {
             waiters[serverID] = nil
             if queue[serverID]?.automatic == false {
                 queue[serverID] = nil
-                enqueueAutomatic(serverID, priority: basePriority(for: serverID), delay: initialStagger())
+            } else if ownsCollection, let active = running[serverID], !active.isCancelled {
+                // The last owner withdrew. Reject its late sample, but keep
+                // the slot occupied until transport cleanup has finished.
+                active.cancel()
+            } else {
+                continue
             }
+            enqueueAutomatic(serverID, priority: basePriority(for: serverID), delay: initialStagger())
         }
         pump()
     }
@@ -398,7 +431,8 @@ actor MonitoringCoordinator {
         _ serverID: UUID,
         priority: MonitoringRequestPriority,
         notBefore: Date,
-        automatic: Bool
+        automatic: Bool,
+        reservationID: UUID? = nil
     ) {
         guard let target = targets[serverID],
               (!automatic || target.canSchedule),
@@ -412,6 +446,7 @@ actor MonitoringCoordinator {
             existing.priority = max(existing.priority, priority)
             existing.notBefore = min(existing.notBefore, notBefore)
             existing.automatic = existing.automatic && automatic
+            if let reservationID { existing.reservationID = reservationID }
             queue[serverID] = existing
             return
         }
@@ -421,7 +456,8 @@ actor MonitoringCoordinator {
             priority: priority,
             notBefore: notBefore,
             sequence: sequence,
-            automatic: automatic
+            automatic: automatic,
+            reservationID: reservationID
         )
     }
 
@@ -465,7 +501,7 @@ actor MonitoringCoordinator {
                 1 / Self.maximumDispatchesPerSecond
             )
             running[serverID] = Task {
-                let outcome = await collection(serverID, origin, generation)
+                let outcome = await collection(serverID, origin, generation, entry.reservationID)
                 self.finished(
                     serverID: serverID,
                     generation: generation,
@@ -515,7 +551,7 @@ actor MonitoringCoordinator {
             state.failureCount += 1
         case .requiresAction, .skippedProtected:
             state.target.allowsAutomaticRetry = false
-        case .discarded:
+        case .discarded, .busy:
             break
         }
         targets[serverID] = state
@@ -1098,9 +1134,11 @@ final class AppState: ObservableObject {
     private let connectivityMonitor = NWPathMonitor()
     private lazy var monitoringCoordinator = MonitoringCoordinator(
         clock: monitoringClock
-    ) { [weak self] serverID, origin, generation in
+    ) { [weak self] serverID, origin, generation, reservationID in
         guard let self else { return .discarded }
-        return await self.collectMonitoringRequest(serverID: serverID, origin: origin, generation: generation)
+        return await self.collectMonitoringRequest(
+            serverID: serverID, origin: origin, generation: generation, reservationID: reservationID
+        )
     }
 
     private enum RefreshScope {
@@ -1110,12 +1148,15 @@ final class AppState: ObservableObject {
     private struct MonitoringReservation {
         let batch: UUID
         let scope: RefreshScope
+        let evidence: MonitoringRetryEvidence?
     }
 
     private var monitoringReservations: [UUID: MonitoringReservation] = [:]
     private var collectingMonitors: Set<UUID> = []
     private var authorizingMonitors: [UUID: ServerConnectionConfig] = [:]
     private var monitoringGenerations: [UUID: UInt64] = [:]
+    private var retryTargetVersions: [UUID: MonitoringRetryTargetVersion] = [:]
+    private var nextRetryTargetVersion: UInt64 = 0
     private var monitoringMembership: [UUID: Bool] = [:]
     private var monitoringConfigurationTask: Task<Void, Never>?
     private var monitoringSuspensionTask: Task<Void, Never>?
@@ -1435,16 +1476,25 @@ final class AppState: ObservableObject {
         }
     }
 
-    func cacheConfig(_ value: ServerConnectionConfig) {
+    func cacheConfig(
+        _ value: ServerConnectionConfig,
+        validating server: ServerRecord? = nil,
+        credentialsChanged: Bool = true
+    ) {
         var config = value
-        if let server = serverRecords[value.id] {
-            config.route = connectionConfig(for: server).route
+        if let record = serverRecords[value.id] {
+            config.route = connectionConfig(for: record).route
         } else if let existing = configs[value.id] {
             config.route = existing.route
         }
+        // An editor committing a validated sample publishes it in this same
+        // main-actor turn. Keep that reservation until the sample is accepted
+        // only when the original target and credentials are still provable.
+        let validatingOriginal = server != nil && serverRecords[value.id] === server
+            && !credentialsChanged && configs[value.id]?.matchesSavedMonitoringConfig(config) == true
         configs[value.id] = config
         // A saved credential can have changed without changing its reference.
-        if serverRecords[value.id] != nil {
+        if serverRecords[value.id] != nil, !validatingOriginal {
             invalidateMonitoring(for: value.id)
             synchronizeMonitoringSchedule()
         }
@@ -1580,11 +1630,21 @@ final class AppState: ObservableObject {
         publish(state, for: serverID)
     }
 
-    func applyValidatedSnapshot(_ snapshot: ServerSnapshot, to server: ServerRecord) {
+    func applyValidatedSnapshot(_ snapshot: ServerSnapshot, to server: ServerRecord, generation: UInt64?) {
         guard !didShutdown, !Task.isCancelled, !server.isDeleted,
               snapshot.capturedAt != .distantPast,
               !machinesBeingDeleted.contains(server.id), !removedServerIDs.contains(server.id),
-              serverRecords[server.id].map({ $0 === server }) ?? true else { return }
+              serverRecords[server.id] === server else { return }
+        // An independent collector owns the generation captured before it
+        // started. Check that proof before touching the runtime or history.
+        let current = confirmedMonitoringGeneration(for: server)
+        guard let generation, generation == current else {
+            if let receipt = monitoringReservations[server.id]?.evidence, receipt.generation != current {
+                invalidateMonitoring(for: server.id)
+                synchronizeMonitoringSchedule()
+            }
+            return
+        }
         let interval = PerformanceTrace.begin(.monitorPublish)
         defer { PerformanceTrace.end(interval) }
         var state = runtime(for: server).renderState
@@ -1607,7 +1667,17 @@ final class AppState: ObservableObject {
         }
         publish(state, for: server.id, sampleArrived: true)
         if replacesRequest {
-            invalidateMonitoring(for: server.id)
+            // Only an undispatched reservation can be recovered by another
+            // check. A dispatched collector already owns a discarded receipt.
+            var reason: DashboardRetrySkip = .recoveredElsewhere
+            if let evidence = monitoringReservations[server.id]?.evidence {
+                if let current = confirmedMonitoringGeneration(for: server), evidence.generation == current {
+                    if !server.enableDashboardMonitor { reason = .ineligible }
+                } else {
+                    reason = .targetChanged
+                }
+            }
+            invalidateMonitoring(for: server.id, reason: reason)
             synchronizeMonitoringSchedule()
         }
         server.lastConnectedAt = snapshot.capturedAt
@@ -1630,11 +1700,94 @@ final class AppState: ObservableObject {
         _ = await submitMonitoring(ids, scope: failedOnly ? .failed : .all)
     }
 
-    /// The caller freezes the ordered intersection of the current filters at click time.
-    /// A later filter or selection change cannot expand this request.
+    /// A card retry has no dashboard batch to display, but it needs the same
+    /// target proof at reservation, dispatch and completion as a range retry.
     @discardableResult
-    func retryMonitoring(serverIDs: [UUID]) async -> [UUID: Bool] {
-        await submitMonitoring(serverIDs, scope: .attention)
+    func retryMonitoring(serverIDs: [UUID], generations: [UUID: UInt64] = [:]) async -> [UUID: Bool] {
+        let inspection = serverIDs.count > 1 ? MonitoringRetryInspection() : nil
+        var evidence: [UUID: MonitoringRetryEvidence] = [:]
+        for id in serverIDs where evidence[id] == nil {
+            let version = generations[id] ?? monitoringGeneration(for: id, inspecting: inspection)
+            evidence[id] = MonitoringRetryEvidence(generation: version)
+        }
+        return await submitMonitoring(serverIDs, scope: .attention, evidence: evidence)
+    }
+
+    /// Identity tokens are created only for hosts participating in a retry.
+    /// A shared identity can change before its observer updates the cache.
+    /// Checking it here also protects rows reopened during that interval.
+    func monitoringGeneration(
+        for server: ServerRecord, inspecting inspection: MonitoringRetryInspection? = nil
+    ) -> UInt64? {
+        guard !server.isDeleted, serverRecords[server.id] === server else { return nil }
+        return monitoringGeneration(for: server.id, inspecting: inspection)
+    }
+
+    func monitoringGeneration(
+        for serverID: UUID, inspecting inspection: MonitoringRetryInspection? = nil
+    ) -> UInt64? {
+        guard let (server, config) = currentRetryTarget(for: serverID, inspecting: inspection) else { return nil }
+        let revisions = MonitoringRetryTargetVersion.revisions(for: config)
+        if let existing = retryTargetVersions[serverID] {
+            guard !existing.wasPersisted || server.modelContext != nil else { return nil }
+            if existing.credentialRevisions == revisions { return existing.generation }
+        }
+        nextRetryTargetVersion &+= 1
+        retryTargetVersions[serverID] = MonitoringRetryTargetVersion(
+            generation: nextRetryTargetVersion, wasPersisted: server.modelContext != nil,
+            credentialRevisions: revisions
+        )
+        return nextRetryTargetVersion
+    }
+
+    /// Check the stored route and advanced settings again at the action
+    /// boundary. Only the in-memory token is retired on mismatch. These reads
+    /// never start a connection or publish configuration to the scheduler.
+    func confirmedMonitoringGeneration(
+        for server: ServerRecord, inspecting inspection: MonitoringRetryInspection? = nil
+    ) -> UInt64? {
+        guard !server.isDeleted,
+              let (registered, config) = currentRetryTarget(for: server.id, inspecting: inspection),
+              registered === server, let version = retryTargetVersions[server.id],
+              !version.wasPersisted || server.modelContext != nil,
+              version.credentialRevisions == MonitoringRetryTargetVersion.revisions(for: config) else { return nil }
+        return version.generation
+    }
+
+    private func currentRetryTarget(
+        for id: UUID, inspecting inspection: MonitoringRetryInspection?
+    ) -> (ServerRecord, ServerConnectionConfig)? {
+        guard !didShutdown, !removedServerIDs.contains(id), !machinesBeingDeleted.contains(id),
+              let server = serverRecords[id], !server.isDeleted,
+              let config = configs[id], config.matchesMonitoringRecord(server) else { return nil }
+        if let context = server.modelContext {
+            let targets: MonitoringRetryTargets?
+            if let inspection {
+                targets = inspection.targets(in: context)
+            } else {
+                targets = try? MonitoringRetryTargets(in: context, only: server)
+            }
+            guard let targets else { return nil }
+            guard targets.matches(server, config: config) else {
+                retryTargetVersions[id] = nil
+                return nil
+            }
+        }
+        return (server, config)
+    }
+
+    func retryMonitoring(
+        batch: DashboardRetryState.Batch, onFirstReservation: () -> Void = {}
+    ) async -> [UUID: DashboardRetryOutcome] {
+        var evidence: [UUID: MonitoringRetryEvidence] = [:]
+        for id in batch.serverIDs where evidence[id] == nil {
+            evidence[id] = MonitoringRetryEvidence(generation: batch.generations[id])
+        }
+        _ = await submitMonitoring(
+            batch.serverIDs, scope: .attention, batch: batch.id, evidence: evidence,
+            onFirstReservation: onFirstReservation
+        )
+        return evidence.mapValues { $0.outcome }
     }
 
     private func canRefresh(_ server: ServerRecord, state: ServerRenderState, scope: RefreshScope) -> Bool {
@@ -1656,22 +1809,53 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func submitMonitoring(_ requested: [UUID], scope: RefreshScope) async -> [UUID: Bool] {
-        guard !requested.isEmpty, !didShutdown, !Task.isCancelled, !attentionClock.isSuspended else { return [:] }
+    private func submitMonitoring(
+        _ requested: [UUID], scope: RefreshScope, batch: UUID = UUID(),
+        evidence: [UUID: MonitoringRetryEvidence] = [:], onFirstReservation: () -> Void = {}
+    ) async -> [UUID: Bool] {
+        guard !requested.isEmpty else { return [:] }
+        guard !didShutdown, !attentionClock.isSuspended else {
+            for receipt in evidence.values { receipt.outcome = .skipped(.suspended) }
+            return [:]
+        }
+        guard !Task.isCancelled else {
+            for receipt in evidence.values { receipt.outcome = .skipped(.ineligible) }
+            return [:]
+        }
         let suspension = monitoringSuspensionRevision
         // Reserve the exact configurations before the first suspension. A
         // replacement using the same UUID must never inherit this click.
         let schedule = currentMonitoringSchedule()
-        let batch = UUID()
         var generations: [UUID: UInt64] = [:]
         var ids: [UUID] = []
+        let inspection = evidence.count > 1 ? MonitoringRetryInspection() : nil
         for id in requested {
-            guard generations[id] == nil, let generation = monitoringGenerations[id],
-                  let server = serverRecords[id], let state = runtimeStates[id]?.renderState,
-                  !state.isRefreshing, canRefresh(server, state: state, scope: scope) else { continue }
+            guard generations[id] == nil else { continue }
+            let receipt = evidence[id]
+            guard let generation = monitoringGenerations[id], let server = serverRecords[id],
+                  let state = runtimeStates[id]?.renderState else {
+                receipt?.outcome = .skipped(.targetChanged)
+                continue
+            }
+            if let receipt {
+                guard let expected = receipt.generation,
+                      monitoringGeneration(for: server, inspecting: inspection) == expected else {
+                    receipt.outcome = .skipped(.targetChanged)
+                    continue
+                }
+            }
+            guard !state.isRefreshing, monitoringReservations[id] == nil else {
+                receipt?.outcome = .skipped(.busy)
+                continue
+            }
+            guard canRefresh(server, state: state, scope: scope) else {
+                receipt?.outcome = .skipped(retryExclusion(for: state))
+                continue
+            }
             generations[id] = generation
             ids.append(id)
-            monitoringReservations[id] = MonitoringReservation(batch: batch, scope: scope)
+            monitoringReservations[id] = MonitoringReservation(batch: batch, scope: scope, evidence: receipt)
+            if ids.count == 1 { onFirstReservation() }
             setRefreshing(true, serverID: id)
         }
         guard !ids.isEmpty else {
@@ -1684,7 +1868,13 @@ final class AppState: ObservableObject {
         defer {
             // A collector takes ownership of its own busy flag on dispatch. Only
             // release cancelled/rejected reservations still belonging to us.
+            let cleanup = evidence.count > 1 ? MonitoringRetryInspection() : nil
             for id in ids where monitoringReservations[id]?.batch == batch {
+                if let receipt = evidence[id], receipt.outcome == .skipped(.unconfirmed) {
+                    // A reservation that has never left this map did not run.
+                    receipt.outcome = .skipped(monitoringGeneration(for: id, inspecting: cleanup) == receipt.generation
+                        ? .ineligible : .targetChanged)
+                }
                 monitoringReservations[id] = nil
                 if !collectingMonitors.contains(id) { setRefreshing(false, serverID: id) }
             }
@@ -1692,9 +1882,17 @@ final class AppState: ObservableObject {
         await monitoringSuspensionTask?.value
         guard !didShutdown, !Task.isCancelled, suspension == monitoringSuspensionRevision else { return [:] }
         let outcomes = await monitoringCoordinator.refreshOutcomes(
-            serverIDs: ids, generations: generations, schedule: schedule
+            serverIDs: ids, generations: generations, schedule: schedule, reservationID: batch
         )
+        for (id, result) in outcomes where result == .busy {
+            evidence[id]?.outcome = .skipped(.busy)
+        }
         return outcomes.compactMapValues(\.retryResult)
+    }
+
+    private func retryExclusion(for state: ServerRenderState) -> DashboardRetrySkip {
+        if let failure = state.monitoringFailure, !failure.allowsAutomaticRetry { return .protected(failure) }
+        return .ineligible
     }
 
     func testSSH(_ server: ServerRecord) async {
@@ -1940,7 +2138,9 @@ final class AppState: ObservableObject {
         monitoringConfigurationTask = nil
         monitoringSuspensionTask?.cancel()
         monitoringSuspensionTask = nil
+        for reservation in monitoringReservations.values { reservation.evidence?.outcome = .skipped(.suspended) }
         monitoringReservations.removeAll()
+        retryTargetVersions.removeAll()
         collectingMonitors.removeAll()
         authorizingMonitors.removeAll()
         historyHydrationTask?.cancel()
@@ -2187,6 +2387,7 @@ final class AppState: ObservableObject {
             monitoringSuspensionRevision &+= 1
             if attentionClock.isSuspended {
                 let interrupted = collectingMonitors.union(monitoringReservations.keys)
+                for reservation in monitoringReservations.values { reservation.evidence?.outcome = .skipped(.suspended) }
                 monitoringReservations.removeAll()
                 collectingMonitors.removeAll()
                 authorizingMonitors.removeAll()
@@ -2272,9 +2473,10 @@ final class AppState: ObservableObject {
         await configureMonitoringSchedule()
     }
 
-    private func invalidateMonitoring(for serverID: UUID) {
+    private func invalidateMonitoring(for serverID: UUID, reason: DashboardRetrySkip = .targetChanged) {
+        if reason == .targetChanged { retryTargetVersions[serverID] = nil }
         monitoringGenerations[serverID] = nil
-        monitoringReservations[serverID] = nil
+        monitoringReservations.removeValue(forKey: serverID)?.evidence?.outcome = .skipped(reason)
         collectingMonitors.remove(serverID)
         authorizingMonitors[serverID] = nil
         setRefreshing(false, serverID: serverID)
@@ -2285,7 +2487,7 @@ final class AppState: ObservableObject {
             guard !machinesBeingDeleted.contains(id), !removedServerIDs.contains(id), !server.isDeleted else { return nil }
             let enabled = server.enableDashboardMonitor
             if let wasEnabled = monitoringMembership[id], wasEnabled != enabled {
-                invalidateMonitoring(for: id)
+                invalidateMonitoring(for: id, reason: .ineligible)
             }
             monitoringMembership[id] = enabled
             if monitoringGenerations[id] == nil {
@@ -2339,7 +2541,8 @@ final class AppState: ObservableObject {
     private func collectMonitoringRequest(
         serverID: UUID,
         origin: MonitoringRequestOrigin,
-        generation: UInt64
+        generation: UInt64,
+        reservationID: UUID?
     ) async -> MonitoringCollectionOutcome {
         guard !didShutdown, !Task.isCancelled, !attentionClock.isSuspended,
               monitoringGenerations[serverID] == generation,
@@ -2347,7 +2550,16 @@ final class AppState: ObservableObject {
               let runtime = runtimeStates[serverID], !server.isDeleted,
               !machinesBeingDeleted.contains(serverID) else { return .discarded }
 
-        let scope = origin == .manual ? monitoringReservations.removeValue(forKey: serverID)?.scope : nil
+        let reservation: MonitoringReservation?
+        if origin == .manual {
+            guard let reservationID, let pending = monitoringReservations[serverID],
+                  pending.batch == reservationID else { return .discarded }
+            reservation = monitoringReservations.removeValue(forKey: serverID)
+        } else {
+            reservation = nil
+        }
+        let scope = reservation?.scope
+        let receipt = reservation?.evidence
         var startingState = runtime.renderState
         let allowed: Bool
         switch origin {
@@ -2358,6 +2570,7 @@ final class AppState: ObservableObject {
             allowed = scope.map { canRefresh(server, state: startingState, scope: $0) } ?? false
         }
         guard allowed else {
+            receipt?.outcome = .skipped(retryExclusion(for: startingState))
             setRefreshing(false, serverID: serverID)
             return startingState.monitoringFailure?.allowsAutomaticRetry == false ? .skippedProtected : .discarded
         }
@@ -2366,6 +2579,18 @@ final class AppState: ObservableObject {
         let wasPersisted = server.modelContext != nil
         let recordConfig = server.connectionConfig
         let config = connectionConfig(for: server)
+        if let receipt {
+            guard let expected = receipt.generation, confirmedMonitoringGeneration(for: server) == expected,
+                  configs[serverID] == config else {
+                receipt.outcome = .skipped(.targetChanged)
+                setRefreshing(false, serverID: serverID)
+                return .discarded
+            }
+            // This request now owns the attempt. An interruption or a late
+            // result must keep that distinction even if the coordinator has
+            // already resumed the batch and the transport has not yet exited.
+            receipt.outcome = .skipped(.discarded)
+        }
         let enabled = server.enableDashboardMonitor
         let interactive = origin == .manual && scope == .single
         collectingMonitors.insert(serverID)
@@ -2377,6 +2602,7 @@ final class AppState: ObservableObject {
                 && !machinesBeingDeleted.contains(serverID)
                 && (!wasPersisted || server.modelContext != nil) && !server.isDeleted
                 && server.enableDashboardMonitor == enabled && server.connectionConfig == recordConfig
+                && (receipt == nil || confirmedMonitoringGeneration(for: server) == receipt?.generation)
         }
         defer {
             if !didShutdown, suspension == monitoringSuspensionRevision,
@@ -2438,6 +2664,7 @@ final class AppState: ObservableObject {
             server.lastLatencyMS = elapsed * 1000
             PerformanceTrace.end(publishInterval)
             eventLog.append(serverID: serverID, module: .monitoring, message: "监控采集成功")
+            receipt?.outcome = .success
             return .success
         } catch {
             guard isCurrent() else { return .discarded }
@@ -2465,6 +2692,7 @@ final class AppState: ObservableObject {
                 serverID: serverID, module: .monitoring, level: "error",
                 message: "监控采集失败（\((error as? ConnectionError)?.code ?? "MON_FAILED")）"
             )
+            receipt?.outcome = .failure(classified)
             return failure.allowsAutomaticRetry ? .failure : .requiresAction
         }
     }

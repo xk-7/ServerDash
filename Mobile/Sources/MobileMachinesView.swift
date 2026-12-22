@@ -42,8 +42,9 @@ struct MobileMachinesView: View {
                 } label: {
                     VStack(alignment: .leading, spacing: 5) {
                         HStack {
-                            Text(hideIPInformation && server.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                                 ? "未命名服务器" : server.displayName).font(.headline)
+                            Text(MobileMonitoringPresentation.displayName(
+                                name: server.name, host: server.host, hideIP: hideIPInformation
+                            )).font(.headline)
                             Spacer()
                             Text(server.enableDashboardMonitor ? (runtime.statuses[server.id]?.title ?? "等待检测") : "已暂停")
                                 .font(.caption)
@@ -58,7 +59,7 @@ struct MobileMachinesView: View {
                                 .font(.caption2)
                                 .foregroundStyle(.tertiary)
                         }
-                        if server.credentialReadiness == .needsConfiguration {
+                        if runtime.manualFailures[server.id] == .missingCredential || server.credentialReadiness == .needsConfiguration {
                             Label("凭据待配置", systemImage: "exclamationmark.key.fill")
                                 .font(.caption2.weight(.medium))
                                 .foregroundStyle(.orange)
@@ -161,6 +162,7 @@ struct MobileMachinesView: View {
 
 struct MobileServerDetailView: View {
     @EnvironmentObject private var runtime: MobileRuntime
+    @Environment(\.dynamicTypeSize) private var typeSize
     @Query private var identities: [IdentityRecord]
     @Query private var keys: [SSHKeyRecord]
     @Query private var routes: [ConnectionRouteRecord]
@@ -190,10 +192,30 @@ struct MobileServerDetailView: View {
                     snapshot: runtime.snapshots[server.id],
                     status: runtime.statuses[server.id] ?? .unknown,
                     error: runtime.errors[server.id],
-                    isRefreshing: runtime.refreshingServerIDs.contains(server.id)
+                    isRefreshing: runtime.refreshingServerIDs.contains(server.id),
+                    manualFailure: runtime.manualFailures[server.id],
+                    foregroundedAt: runtime.foregroundedAt,
+                    isDetail: true
                 )
 
-                HStack(spacing: 12) {
+                Button(action: refresh) {
+                    Label {
+                        Text("刷新这台服务器")
+                            .font(.body)
+                            .lineLimit(nil)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .monitoringLayoutProbe(.refresh, text: "刷新这台服务器")
+                    } icon: {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 44)
+                }
+                .buttonStyle(.borderedProminent)
+                .accessibilityIdentifier("mobile.monitor.refresh")
+                .disabled(refreshDisabled)
+
+                (typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 12))
+                 : AnyLayout(HStackLayout(spacing: 12))) {
                     Button {
                         runtime.openSession(SessionOpenRequest(serverID: server.id), config: config)
                     } label: {
@@ -208,8 +230,10 @@ struct MobileServerDetailView: View {
                 .buttonStyle(.plain)
                 .disabled(server.credentialReadiness == .needsConfiguration)
 
-                if server.credentialReadiness == .needsConfiguration {
-                    Label("连接凭据尚未配置。请编辑服务器，填写密码或选择已导入密钥的共享身份。",
+                if runtime.manualFailures[server.id] == .missingCredential || server.credentialReadiness == .needsConfiguration {
+                    Label(server.identityID == nil
+                          ? "请编辑服务器，重新填写密码或选择已配置的共享身份。保存后刷新这台服务器。"
+                          : "请在“身份”中重新设置密码或检查私钥，也可以编辑服务器选择其他身份。保存后刷新这台服务器。",
                           systemImage: "exclamationmark.key.fill")
                         .font(.callout)
                         .foregroundStyle(.orange)
@@ -246,19 +270,29 @@ struct MobileServerDetailView: View {
             .frame(maxWidth: .infinity)
         }
         .background(Color.appGround)
-        .navigationTitle(hideIPInformation && server.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                         ? "未命名服务器" : server.displayName)
+        .navigationTitle(MobileMonitoringPresentation.displayName(
+            name: server.name, host: server.host, hideIP: hideIPInformation
+        ))
         .toolbar {
             ToolbarItemGroup(placement: .primaryAction) {
-                Button { runtime.refresh(server: server, identities: identities, keys: keys, routes: routes) } label: {
+                Button(action: refresh) {
                     Image(systemName: "arrow.clockwise").frame(minWidth: 44, minHeight: 44)
                 }
                 .accessibilityLabel("刷新这台服务器")
-                .disabled(runtime.isBackgrounded || runtime.refreshingServerIDs.contains(server.id))
+                .accessibilityIdentifier("mobile.monitor.refreshToolbar")
+                .disabled(refreshDisabled)
                 Button("编辑") { editing = true }
             }
         }
         .sheet(isPresented: $editing) { MobileServerEditor(server: server) }
+    }
+
+    private var refreshDisabled: Bool {
+        runtime.isBackgrounded || runtime.refreshingServerIDs.contains(server.id)
+    }
+
+    private func refresh() {
+        runtime.refresh(server: server, identities: identities, keys: keys, routes: routes)
     }
 
     private func action(_ title: String, symbol: String) -> some View {
@@ -272,64 +306,54 @@ struct MobileServerDetailView: View {
 struct MobileServerEditor: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
+    @EnvironmentObject private var runtime: MobileRuntime
     @Query(sort: \IdentityRecord.name) private var identities: [IdentityRecord]
 
     let server: ServerRecord?
-    @State private var name: String
-    @State private var host: String
-    @State private var port: Int
-    @State private var username: String
-    @State private var authentication: AuthenticationMethod
-    @State private var groupName: String
-    @State private var tags: String
-    @State private var notes: String
-    @State private var identityID: UUID?
-    @State private var password = ""
+    @State private var draft: MobileServerDraft
     @State private var errorMessage: String?
-    @State private var enableDashboardMonitor: Bool
 
     init(server: ServerRecord?) {
         self.server = server
-        _name = State(initialValue: server?.name ?? "")
-        _host = State(initialValue: server?.host ?? "")
-        _port = State(initialValue: server?.port ?? 22)
-        _username = State(initialValue: server?.username ?? "")
-        _authentication = State(initialValue: server?.authentication ?? .password)
-        _groupName = State(initialValue: server?.groupName ?? "默认分组")
-        _tags = State(initialValue: server?.tagsText ?? "")
-        _notes = State(initialValue: server?.notes ?? "")
-        _identityID = State(initialValue: server?.identityID)
-        _enableDashboardMonitor = State(initialValue: server?.enableDashboardMonitor ?? true)
+        _draft = State(initialValue: MobileServerDraft(server))
     }
 
     var body: some View {
         NavigationStack {
             Form {
                 Section("服务器") {
-                    TextField("名称", text: $name)
-                    TextField("主机或 IP", text: $host)
+                    TextField("名称", text: $draft.name)
+                    TextField("主机或 IP", text: $draft.host)
                         .textInputAutocapitalization(.never)
                         .autocorrectionDisabled()
-                    TextField("端口", value: $port, format: .number.grouping(.never))
+                    TextField("端口", value: $draft.port, format: .number.grouping(.never))
                         .keyboardType(.numberPad)
                 }
                 Section("身份认证") {
-                    Picker("共享身份", selection: $identityID) {
+                    Picker("共享身份", selection: $draft.identityID) {
                         Text("不使用共享身份").tag(UUID?.none)
                         ForEach(identities) { identity in
                             Text(identity.name).tag(UUID?.some(identity.id))
                         }
                     }
-                    if identityID == nil {
-                        TextField("用户名", text: $username)
+                    if draft.identityID == nil {
+                        TextField("用户名", text: $draft.username)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
                             .textContentType(.username)
-                        Picker("认证方式", selection: $authentication) {
+                        Picker("认证方式", selection: $draft.authentication) {
                             Text(AuthenticationMethod.password.title).tag(AuthenticationMethod.password)
+                            if let server, server.identityID == nil, server.authentication != .password {
+                                Text(server.authentication.title).tag(server.authentication)
+                            }
                         }
-                        SecureField("密码", text: $password)
-                            .textContentType(.password)
+                        if draft.authentication.usesPassword {
+                            SecureField(server == nil ? "密码" : "新密码（留空则不修改）", text: $draft.password)
+                                .textContentType(.password)
+                        } else {
+                            Text("请使用已导入私钥的共享身份，或将认证方式改为密码。")
+                                .font(.caption).foregroundStyle(.secondary)
+                        }
                     } else {
                         Text("共享身份中的用户名、密钥和密码将在连接时使用。")
                             .font(.caption)
@@ -337,12 +361,12 @@ struct MobileServerEditor: View {
                     }
                 }
                 Section("整理") {
-                    TextField("分组", text: $groupName)
-                    TextField("标签（逗号分隔）", text: $tags)
-                    TextField("备注", text: $notes, axis: .vertical)
+                    TextField("分组", text: $draft.groupName)
+                    TextField("标签（逗号分隔）", text: $draft.tags)
+                    TextField("备注", text: $draft.notes, axis: .vertical)
                 }
                 Section("监控") {
-                    Toggle("启用自动监控", isOn: $enableDashboardMonitor)
+                    Toggle("启用自动监控", isOn: $draft.enableDashboardMonitor)
                     Text("暂停后仍可手动刷新、使用终端与 SFTP。")
                         .font(.caption).foregroundStyle(.secondary)
                 }
@@ -359,50 +383,8 @@ struct MobileServerEditor: View {
     }
 
     private func save() {
-        let cleanName = name.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanHost = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanHost.isEmpty, (1...65_535).contains(port) else {
-            errorMessage = "请输入有效的主机和端口。"
-            return
-        }
-        if identityID == nil && cleanUsername.isEmpty {
-            errorMessage = "请输入用户名或选择共享身份。"
-            return
-        }
-
-        let value = server ?? ServerRecord(
-            name: cleanName,
-            host: cleanHost,
-            port: port,
-            username: cleanUsername,
-            authentication: authentication
-        )
-        value.name = cleanName
-        value.host = cleanHost
-        value.port = port
-        value.username = cleanUsername
-        value.authentication = authentication
-        value.identityID = identityID
-        value.groupName = groupName.isEmpty ? "默认分组" : groupName
-        value.tagsText = tags
-        value.notes = notes
-        value.enableDashboardMonitor = enableDashboardMonitor
-        if server == nil { modelContext.insert(value) }
-
-        if let identityID, let identity = identities.first(where: { $0.id == identityID }) {
-            value.username = identity.username.trimmingCharacters(in: .whitespacesAndNewlines)
-            value.authentication = identity.authentication
-        } else if !password.isEmpty {
-            do {
-                try KeychainService.savePassword(password, for: value.id)
-            } catch {
-                errorMessage = error.localizedDescription
-                return
-            }
-        }
         do {
-            try modelContext.save()
+            try draft.save(server, in: modelContext, runtime: runtime)
             dismiss()
         } catch {
             errorMessage = error.localizedDescription

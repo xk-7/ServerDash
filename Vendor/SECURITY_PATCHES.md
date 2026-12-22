@@ -23,6 +23,23 @@ seconds by default) and report it as `AuthenticationTimeout`. This keeps a slow
 host-key decision or PAM-backed login distinct from a TCP connection timeout;
 the scheduled timeout is cancelled as soon as authentication finishes.
 
+## Failed client handshakes
+
+The local patch in `Vendor/Citadel/Sources/Citadel/ClientSession.swift` keeps ownership
+of the connected channel until SSH authentication succeeds. On rejection,
+timeout or cancellation it retires the pending trust decision, requests a
+channel close, waits asynchronously for `closeFuture` and reports the original
+error. A successful session retains its channel. This also keeps a mobile
+monitoring slot occupied until the old transport is closed. The ServerDash SPI
+is internal to this integration. The public connection API and version pins
+are unchanged.
+
+Run `MobileMonitorAdapterTests` and `MobileMonitorSchedulingTests` in the
+ServerDashMobile scheme's ServerDashMobileTests target. They exercise the same authentication completion
+path using in-memory NIO promises, with separate signals for initiating and
+completing a close. They require no host or credentials. The scheduling cases
+cover limits of one and three, including cancellation across backgrounding.
+
 ## PTY writer concurrency contract
 
 `TTYStdinWriter` has compiler-checked `Sendable` conformance. Its only stored

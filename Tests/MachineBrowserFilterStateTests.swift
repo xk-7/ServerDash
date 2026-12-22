@@ -72,6 +72,124 @@ final class MachineBrowserFilterStateTests: XCTestCase {
                        Set([legacy.id, whitespace.id]))
     }
 
+    func testAttentionRankBoundariesMatchOrderedReferenceAsMembershipChanges() {
+        let inputs = (0..<260).map { index in
+            DashboardServerMetadataInput(
+                id: UUID(), name: "Node \(index)", address: "192.0.2.1", username: "ops",
+                group: "", tagsText: "", notes: "", createdAt: .distantPast,
+                monitoringEnabled: !index.isMultiple(of: 13)
+            )
+        }
+        let order = inputs.indices.map { ($0 * 17 + 5) % inputs.count }
+        let unknown = UUID()
+        for size in [0, 1, 63, 64, 65, 127, 128, 129] {
+            let indices = Array(order.prefix(size))
+            let ids = indices.map { inputs[$0].id }
+            let scope = DashboardAttentionScope(inputs: inputs, indices: indices)
+            for turn in 0..<6 {
+                // Include out-of-scope hosts to exercise both rank and narrow-search paths.
+                let outside: Set<UUID> = turn == 3 ? Set(inputs.map(\.id)).subtracting(ids) : [unknown]
+                let marked = outside.union(ids.indices.filter {
+                    turn == 0 || (turn < 5 && ($0 + turn) % 3 != 0)
+                }.map { ids[$0] })
+                let eligible = outside.union(ids.indices.filter { ($0 + turn).isMultiple(of: 2) }.map { ids[$0] })
+                let busy = outside.union(ids.indices.filter { ($0 + turn).isMultiple(of: 5) }.map { ids[$0] })
+                let attention = indices.filter { inputs[$0].monitoringEnabled && marked.contains(inputs[$0].id) }
+
+                for mode in ["attention", "all", "enabled", "paused", "attention"] {
+                    let visible = mode == "attention" ? attention : indices.filter {
+                        mode == "all" || inputs[$0].monitoringEnabled == (mode == "enabled")
+                    }
+                    let retry = visible.filter { attention.contains($0) && eligible.contains(inputs[$0].id) }
+                    let result = scope.resolve(
+                        monitoring: mode, attentionIDs: marked, retryableIDs: eligible, busyIDs: busy
+                    )
+                    XCTAssertEqual(result.indices, visible)
+                    XCTAssertEqual(result.visibleIDs, visible.map { inputs[$0].id })
+                    XCTAssertEqual(result.attentionIDs, attention.map { inputs[$0].id })
+                    XCTAssertEqual(result.retryIDs, retry.map { inputs[$0].id }.filter { !busy.contains($0) })
+                    XCTAssertEqual(result.busyRetryCount, retry.filter { busy.contains(inputs[$0].id) }.count)
+                }
+            }
+        }
+    }
+
+    func testCatalogRefreshesOnTagOrGroupChangesAndReevaluatesTheSameQueryClosure() {
+        let parent = MachineBrowserGroup(id: UUID(), name: "Root", parentID: nil)
+        let child = MachineBrowserGroup(id: UUID(), name: "Child", parentID: parent.id)
+        let tagID = UUID()
+        let cache = MachineBrowserProjectionCache()
+        var inputs = ["Alpha", "Beta"].map { name in
+            DashboardServerMetadataInput(
+                id: UUID(), name: name, address: "192.0.2.1", username: "ops",
+                group: child.name, tagsText: name == "Alpha" ? "red" : "blue",
+                notes: "", createdAt: .distantPast, monitoringEnabled: true
+            )
+        }
+        var groups = [parent, child]
+        var tags = [DashboardCatalogTag(id: tagID, name: "red")]
+        var term = ""
+        var calls = 0
+        let query: (DashboardFilterCatalog) -> MachineBrowserQuery = { catalog in
+            calls += 1
+            return MachineBrowserQuery(
+                search: term, group: parent.name, tag: catalog.tag(id: tagID.uuidString)?.name ?? ""
+            )
+        }
+        func resolve() -> DashboardProjectionResult {
+            cache.resolveDashboardScope(inputs: inputs, groups: groups, tags: tags, query: query).projection
+        }
+        let first = resolve()
+        XCTAssertEqual(first.indices, [0])
+        term = "Beta"
+        XCTAssertTrue(resolve().indices.isEmpty)
+        XCTAssertEqual(cache.catalogBuildCount, 1)
+        tags = [DashboardCatalogTag(id: tagID, name: "blue")]
+        XCTAssertEqual(resolve().indices, [1])
+        XCTAssertEqual(cache.catalogBuildCount, 2)
+        XCTAssertEqual(cache.buildCount, 1)
+        inputs.reverse()
+        XCTAssertEqual(resolve().indices, [0])
+        groups[1] = MachineBrowserGroup(id: child.id, name: child.name, parentID: nil)
+        XCTAssertTrue(resolve().indices.isEmpty)
+        XCTAssertTrue(resolve().indices.isEmpty)
+        XCTAssertEqual(calls, 6)
+        XCTAssertEqual(cache.buildCount, 3)
+        XCTAssertEqual(cache.catalogBuildCount, 4)
+        XCTAssertEqual(cache.attentionScopeBuildCount, 5)
+        XCTAssertEqual(cache.filterCount, 5)
+        XCTAssertEqual(first.catalog.tag(id: tagID.uuidString)?.name, "red")
+        XCTAssertEqual(first.catalog.group(id: parent.id.uuidString)?.count, 2)
+    }
+
+    func testReplacedDashboardSnapshotsAndScopesAreReleased() {
+        weak var catalog: DashboardFilterCatalog?
+        weak var scope: DashboardAttentionScope?
+        weak var projection: MachineBrowserProjection?
+        do {
+            let cache = MachineBrowserProjectionCache()
+            for index in 0..<4 {
+                let input = DashboardServerMetadataInput(
+                    id: UUID(), name: "Host \(index)", address: "192.0.2.1", username: "ops",
+                    group: "", tagsText: "blue", notes: "", createdAt: .distantPast, monitoringEnabled: true
+                )
+                let current = cache.resolveDashboardScope(inputs: [input], groups: [], tags: []) { _ in .init() }
+                XCTAssertNil(catalog)
+                XCTAssertNil(scope)
+                catalog = current.projection.catalog
+                scope = current.scope
+                let cached = cache.resolveDashboardScope(inputs: [input], groups: [], tags: []) { _ in .init() }
+                XCTAssertTrue(cached.projection.catalog === catalog)
+                XCTAssertTrue(cached.scope === scope)
+            }
+            projection = cache.resolve(items: [], groups: [])
+            XCTAssertTrue(projection === cache.resolve(items: [], groups: []))
+            XCTAssertNil(catalog)
+        }
+        XCTAssertNil(projection)
+        XCTAssertNil(scope)
+    }
+
     private func catalog(groups: [MachineBrowserGroup], tags: [DashboardCatalogTag],
                          items: [MachineBrowserItem]) -> DashboardFilterCatalog {
         DashboardFilterCatalog(projection: MachineBrowserProjection(items: items, groups: groups),

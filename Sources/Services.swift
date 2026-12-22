@@ -54,30 +54,8 @@ enum KeychainService {
     }
 
     static func savePassword(_ password: String, for credentialID: UUID) throws {
-        let account = credentialID.uuidString
-        let data = Data(password.utf8)
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: serviceName,
-            kSecAttrAccount as String: account
-        ]
-
-        let attributes: [String: Any] = [
-            kSecValueData as String: data,
-            kSecAttrAccessible as String: accessibility,
-            kSecAttrSynchronizable as String: false
-        ]
-
-        let status: OSStatus
-        if SecItemCopyMatching(query as CFDictionary, nil) == errSecSuccess {
-            status = SecItemUpdate(query as CFDictionary, attributes as CFDictionary)
-        } else {
-            status = SecItemAdd(query.merging(attributes) { _, new in new } as CFDictionary, nil)
-        }
-
-        guard status == errSecSuccess else {
-            throw KeychainError.unexpectedStatus(status)
-        }
+        // Use the same account, attributes and revision ledger as all other SSH secrets.
+        try saveSecret(password, account: credentialID.uuidString)
     }
 
     static func password(for credentialID: UUID) throws -> String? {
@@ -787,7 +765,19 @@ enum SSHMonitoringService {
     printf "mem_total_kb=%s\nmem_available_kb=%s\nmem_free_kb=%s\nmem_cached_kb=%s\nmem_buffers_kb=%s\nswap_total_kb=%s\nswap_free_kb=%s\n" "$mem_total" "$mem_available" "$mem_free" "$mem_cached" "$mem_buffers" "$swap_total" "$swap_free"
     printf "disk_used=%s\ndisk_total=%s\n" "$disk_used" "$disk_total"
     printf "uptime=%s\ndistro=%s\nkernel=%s\nusers=%s\nprocesses=%s\n" "$uptime_text" "$distro" "$kernel" "$users" "$processes"
-    ps -eo pid=,user=,comm=,%cpu=,%mem=,nlwp=,args= --sort=-%cpu 2>/dev/null | awk "NR<=100 {cmd=\$7; for(i=8;i<=NF;i++) cmd=cmd \" \" \$i; gsub(/[|]/,\"/\",cmd); printf \"proc=%s|%s|%s|%s|%s|%s|%s\\n\", \$1, \$2, \$3, \$4, \$5, \$6, cmd}"
+    # Only the first four fields supply metrics. Repeat their tuple to delimit the three free-text columns.
+    ps -eo pid=,%cpu=,%mem=,nlwp=,user=,pid=,%cpu=,%mem=,nlwp=,comm=,pid=,%cpu=,%mem=,nlwp=,args= --sort=-%cpu 2>/dev/null | awk "NR<=100 {
+      gsub(/[|]/,\"/\")
+      marker=\$1 SUBSEP \$2 SUBSEP \$3 SUBSEP \$4
+      part=1; text[1]=text[2]=text[3]=\"\"
+      for(i=5;i<=NF;i++) {
+        if(part<3 && length(text[part]) && (\$i SUBSEP \$(i+1) SUBSEP \$(i+2) SUBSEP \$(i+3))==marker) {
+          part++; i+=3; continue
+        }
+        text[part]=text[part] (length(text[part])?\" \":\"\") \$i
+      }
+      printf \"proc=%s|%s|%s|%s|%s|%s|%s\\n\", \$1, text[1], text[2], \$2, \$3, \$4, text[3]
+    }"
     if [ -r /proc/sys/fs/file-nr ]; then
       awk "{printf \"file_handles_used=%.0f\\nfile_handles_limit=%s\\n\", \$1-\$2, \$3}" /proc/sys/fs/file-nr
     fi
@@ -895,7 +885,11 @@ enum SSHMonitoringService {
     printf "cpu=%s\ncores=%s\nload1=%s\nload5=%s\nload15=%s\n" "$cpu" "$cores" "$load1" "$load5" "$load15"
     printf "disk_used=%s\ndisk_total=%s\nnet_rx=%s\nnet_tx=%s\n" "$disk_used" "$disk_total" "$net_rx" "$net_tx"
     printf "uptime=%s\ndistro=%s\nkernel=%s\nusers=%s\nprocesses=%s\n" "$uptime_text" "$distro" "$kernel" "$users" "$processes"
-    ps -eo pid=,comm=,%cpu=,%mem= 2>/dev/null | sort -k3 -nr | awk "NR<=5 {printf \"proc=%s|%s|%s|%s\\n\", \$1, \$2, \$3, \$4}"
+    ps -eo pid=,%cpu=,%mem=,comm= 2>/dev/null | sort -k2,2nr | awk "NR<=5 {
+      gsub(/[|]/,\"/\")
+      name=\$4; for(i=5;i<=NF;i++) name=name \" \" \$i
+      printf \"proc=%s|%s|%s|%s\\n\", \$1, name, \$2, \$3
+    }"
     '
     """#
 
@@ -933,19 +927,27 @@ enum SSHMonitoringService {
     }
 
     static func collect(_ config: ServerConnectionConfig) async throws -> ServerSnapshot {
+        try await collect(serverID: config.id) { command in
+            try await run(config, command: command)
+        }
+    }
+
+    static func collect(
+        serverID: UUID, execute: @Sendable (String) async throws -> String
+    ) async throws -> ServerSnapshot {
         let interval = PerformanceTrace.begin(.monitorCollect)
         defer { PerformanceTrace.end(interval) }
-        if await MonitoringCompatibilityRegistry.shared.requiresFallback(for: config.id) {
-            let output = try await run(config, command: fallbackRemoteCommand)
+        if await MonitoringCompatibilityRegistry.shared.requiresFallback(for: serverID) {
+            let output = try await execute(fallbackRemoteCommand)
             return try MonitoringResponseParser.parse(output)
         }
 
         do {
-            let output = try await run(config, command: remoteCommand)
+            let output = try await execute(remoteCommand)
             return try MonitoringResponseParser.parse(output)
         } catch MonitoringError.invalidResponse {
-            await MonitoringCompatibilityRegistry.shared.markFallbackRequired(for: config.id)
-            let output = try await run(config, command: fallbackRemoteCommand)
+            await MonitoringCompatibilityRegistry.shared.markFallbackRequired(for: serverID)
+            let output = try await execute(fallbackRemoteCommand)
             return try MonitoringResponseParser.parse(output)
         }
     }
@@ -1030,23 +1032,23 @@ enum MonitoringResponseParser {
                 let fields = value.split(separator: "|", omittingEmptySubsequences: false)
                 if fields.count == 4 {
                     processes.append(
-                        ProcessMetric(
+                        try ProcessMetric(
                             name: String(fields[1]),
-                            pid: Int(fields[0]) ?? 0,
-                            cpu: Double(fields[2]) ?? 0,
-                            memory: Double(fields[3]) ?? 0
+                            pid: integer(fields[0]),
+                            cpu: number(fields[2]),
+                            memory: number(fields[3])
                         )
                     )
                 } else if fields.count >= 7 {
                     processes.append(
-                        ProcessMetric(
+                        try ProcessMetric(
                             name: String(fields[2]),
-                            pid: Int(fields[0]) ?? 0,
-                            cpu: Double(fields[3]) ?? 0,
-                            memory: Double(fields[4]) ?? 0,
+                            pid: integer(fields[0]),
+                            cpu: number(fields[3]),
+                            memory: number(fields[4]),
                             user: String(fields[1]),
                             arguments: fields.dropFirst(6).map(String.init).joined(separator: "|"),
-                            threadCount: Int(fields[5]) ?? 0
+                            threadCount: integer(fields[5])
                         )
                     )
                 }
@@ -1054,13 +1056,13 @@ enum MonitoringResponseParser {
                 let fields = value.split(separator: "|", omittingEmptySubsequences: false)
                 if fields.count == 6 {
                     cores.append(
-                        CPUCoreMetric(
-                            index: Int(fields[0]) ?? 0,
-                            user: Double(fields[1]) ?? 0,
-                            system: Double(fields[2]) ?? 0,
-                            nice: Double(fields[3]) ?? 0,
-                            ioWait: Double(fields[4]) ?? 0,
-                            steal: Double(fields[5]) ?? 0
+                        try CPUCoreMetric(
+                            index: integer(fields[0]),
+                            user: number(fields[1]),
+                            system: number(fields[2]),
+                            nice: number(fields[3]),
+                            ioWait: number(fields[4]),
+                            steal: number(fields[5])
                         )
                     )
                 }
@@ -1068,10 +1070,10 @@ enum MonitoringResponseParser {
                 let fields = value.split(separator: "|", omittingEmptySubsequences: false)
                 if fields.count == 3 {
                     interfaces.append(
-                        NetworkInterfaceMetric(
+                        try NetworkInterfaceMetric(
                             name: String(fields[0]),
-                            receivedBytes: Double(fields[1]) ?? 0,
-                            sentBytes: Double(fields[2]) ?? 0
+                            receivedBytes: number(fields[1]),
+                            sentBytes: number(fields[2])
                         )
                     )
                 }
@@ -1079,12 +1081,12 @@ enum MonitoringResponseParser {
                 let fields = value.split(separator: "|", omittingEmptySubsequences: false)
                 if fields.count >= 5 {
                     filesystems.append(
-                        FilesystemMetric(
+                        try FilesystemMetric(
                             device: String(fields[0]),
                             mountPoint: fields.dropFirst(4).map(String.init).joined(separator: "|"),
                             filesystemType: String(fields[1]),
-                            usedBytes: Double(fields[2]) ?? 0,
-                            totalBytes: Double(fields[3]) ?? 0
+                            usedBytes: number(fields[2]),
+                            totalBytes: number(fields[3])
                         )
                     )
                 }
@@ -1092,16 +1094,16 @@ enum MonitoringResponseParser {
                 let fields = value.split(separator: "|", omittingEmptySubsequences: false)
                 if fields.count == 9 {
                     diskIO.append(
-                        DiskIOMetric(
+                        try DiskIOMetric(
                             device: String(fields[0]),
-                            readBytesPerSecond: Double(fields[1]) ?? 0,
-                            writeBytesPerSecond: Double(fields[2]) ?? 0,
-                            readIOPS: Double(fields[3]) ?? 0,
-                            writeIOPS: Double(fields[4]) ?? 0,
-                            readLatencyMilliseconds: Double(fields[5]) ?? 0,
-                            writeLatencyMilliseconds: Double(fields[6]) ?? 0,
-                            lifetimeReadBytes: Double(fields[7]) ?? 0,
-                            lifetimeWriteBytes: Double(fields[8]) ?? 0
+                            readBytesPerSecond: number(fields[1]),
+                            writeBytesPerSecond: number(fields[2]),
+                            readIOPS: number(fields[3]),
+                            writeIOPS: number(fields[4]),
+                            readLatencyMilliseconds: number(fields[5]),
+                            writeLatencyMilliseconds: number(fields[6]),
+                            lifetimeReadBytes: number(fields[7]),
+                            lifetimeWriteBytes: number(fields[8])
                         )
                     )
                 }
@@ -1109,13 +1111,13 @@ enum MonitoringResponseParser {
                 let fields = value.split(separator: "|", omittingEmptySubsequences: false)
                 if fields.count == 10 {
                     gpus.append(
-                        GPUMetric(
-                            index: Int(fields[0]) ?? 0,
+                        try GPUMetric(
+                            index: integer(fields[0]),
                             uuid: String(fields[1]),
                             name: String(fields[2]),
-                            utilization: Double(fields[3]) ?? 0,
-                            memoryUsedBytes: (Double(fields[4]) ?? 0) * 1_048_576,
-                            memoryTotalBytes: (Double(fields[5]) ?? 0) * 1_048_576,
+                            utilization: number(fields[3]),
+                            memoryUsedBytes: number(fields[4], multiplier: 1_048_576),
+                            memoryTotalBytes: number(fields[5], multiplier: 1_048_576),
                             fanPercent: optionalNumber(fields[6]),
                             temperatureCelsius: optionalNumber(fields[7]),
                             powerWatts: optionalNumber(fields[8]),
@@ -1127,11 +1129,11 @@ enum MonitoringResponseParser {
                 let fields = value.split(separator: "|", omittingEmptySubsequences: false)
                 if fields.count == 4 {
                     gpuProcesses.append(
-                        GPUProcessMetric(
+                        try GPUProcessMetric(
                             gpuID: String(fields[0]),
-                            pid: Int(fields[1]) ?? 0,
+                            pid: integer(fields[1]),
                             name: String(fields[2]),
-                            memoryBytes: (Double(fields[3]) ?? 0) * 1_048_576
+                            memoryBytes: number(fields[3], multiplier: 1_048_576)
                         )
                     )
                 }
@@ -1163,13 +1165,22 @@ enum MonitoringResponseParser {
             )
         }
 
-        let memoryTotal = number(values["mem_total_kb"]) * 1024
-        let memoryAvailable = number(values["mem_available_kb"]) * 1024
-        let memoryFree = number(values["mem_free_kb"]) * 1024
-        let memoryCached = number(values["mem_cached_kb"]) * 1024
-        let memoryBuffers = number(values["mem_buffers_kb"]) * 1024
-        let swapTotal = number(values["swap_total_kb"]) * 1024
-        let swapFree = number(values["swap_free_kb"]) * 1024
+        let memoryTotal = try number(values["mem_total_kb"], multiplier: 1024)
+        // The fallback prints zero when /proc/meminfo is unavailable. Both
+        // collectors need a usable total before this can count as a sample.
+        guard memoryTotal > 0 else {
+            throw MonitoringError.invalidResponse("")
+        }
+        // Missing CPU is supported. An explicit reading must be usable.
+        guard let cpu = try optionalNumber(values["cpu"] ?? "0") else {
+            throw MonitoringError.invalidResponse("")
+        }
+        let memoryAvailable = try number(values["mem_available_kb"], multiplier: 1024)
+        let memoryFree = try number(values["mem_free_kb"], multiplier: 1024)
+        let memoryCached = try number(values["mem_cached_kb"], multiplier: 1024)
+        let memoryBuffers = try number(values["mem_buffers_kb"], multiplier: 1024)
+        let swapTotal = try number(values["swap_total_kb"], multiplier: 1024)
+        let swapFree = try number(values["swap_free_kb"], multiplier: 1024)
         let hasDetailedMemory = memoryFree + memoryCached + memoryBuffers > 0
         let memoryUsed = hasDetailedMemory
             ? max(0, memoryTotal - memoryFree - memoryCached - memoryBuffers)
@@ -1183,9 +1194,9 @@ enum MonitoringResponseParser {
         let vnStatHistory = VnStatPayloadParser.parse(values["vnstat_json"])
         let vnStatAvailable = boolean(values["vnstat_available"])
 
-        return ServerSnapshot(
+        let snapshot = try ServerSnapshot(
             capturedAt: .now,
-            cpuUsage: number(values["cpu"]),
+            cpuUsage: cpu,
             coreCount: integer(values["cores"]),
             load1: number(values["load1"]),
             load5: number(values["load5"]),
@@ -1209,7 +1220,7 @@ enum MonitoringResponseParser {
             cpuModel: values["cpu_model"] ?? "",
             cpuTemperatureCelsius: optionalNumber(values["cpu_temp"]),
             cpuCores: cores.sorted { $0.index < $1.index },
-            memoryCachedBytes: memoryCached + memoryBuffers,
+            memoryCachedBytes: checkedQuantity(memoryCached + memoryBuffers),
             memoryFreeBytes: hasDetailedMemory ? memoryFree : memoryAvailable,
             memoryBuffersBytes: memoryBuffers,
             activeNetworkInterface: activeInterface,
@@ -1232,41 +1243,70 @@ enum MonitoringResponseParser {
             cpuUserPercent: optionalNumber(values["cpu_user"]),
             cpuSystemPercent: optionalNumber(values["cpu_system"]),
             cpuIOWaitPercent: optionalNumber(values["cpu_iowait"]),
-            sockets: values["socket_total"].flatMap(Int.init).map {
-                SocketSummaryMetric(total: $0, tcp: Int(values["socket_tcp"] ?? "") ?? 0,
-                    udp: Int(values["socket_udp"] ?? "") ?? 0, listening: Int(values["socket_listening"] ?? "") ?? 0,
-                    timeWait: Int(values["socket_timewait"] ?? "") ?? 0)
+            sockets: optionalInteger(values["socket_total"]).map {
+                try SocketSummaryMetric(total: $0, tcp: integer(values["socket_tcp"]),
+                    udp: integer(values["socket_udp"]), listening: integer(values["socket_listening"]),
+                    timeWait: integer(values["socket_timewait"]))
             },
             listeningPorts: listeners,
             listeningPortsAvailable: boolean(values["listeners_available"]),
             listeningPortsError: values["listeners_error"],
-            fileHandlesUsed: Int(values["file_handles_used"] ?? ""),
-            fileHandlesLimit: Int(values["file_handles_limit"] ?? "")
+            fileHandlesUsed: optionalInteger(values["file_handles_used"]),
+            fileHandlesLimit: optionalInteger(values["file_handles_limit"])
         )
+        guard Int(exactly: snapshot.diskUsage.rounded()) != nil,
+              snapshot.filesystems.allSatisfy({ Int(exactly: $0.usage.rounded()) != nil }) else {
+            throw MonitoringError.invalidResponse("")
+        }
+        return snapshot
     }
 
-    private static func number(_ value: String?) -> Double {
-        Double(value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0
+    // Check after scaling. Double(Int64.max) rounds up to 2^63, so equality
+    // is already outside the byte formatter's representable range.
+    private static func checkedQuantity(_ value: Double) throws -> Double {
+        guard value.isFinite, value >= 0, value < Double(Int64.max) else {
+            throw MonitoringError.invalidResponse("")
+        }
+        return value
     }
 
-    private static func integer(_ value: String?) -> Int {
-        Int(value?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "") ?? 0
+    private static func number<S: StringProtocol>(_ value: S?, multiplier: Double = 1) throws -> Double {
+        try checkedQuantity((optionalNumber(value) ?? 0) * multiplier)
+    }
+
+    private static func integer<S: StringProtocol>(_ value: S?) throws -> Int {
+        try optionalInteger(value) ?? 0
+    }
+
+    private static func optionalInteger<S: StringProtocol>(_ value: S?) throws -> Int? {
+        guard let value, !value.isEmpty else { return nil }
+        if let parsed = Int(value) { return parsed }
+        let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return nil }
+        guard let parsed = Int(text) else { throw MonitoringError.invalidResponse("") }
+        return parsed
     }
 
     private static func boolean(_ value: String?) -> Bool {
         value == "1" || value?.lowercased() == "true"
     }
 
-    private static func optionalNumber<S: StringProtocol>(_ value: S?) -> Double? {
-        guard let value else { return nil }
-        let text = String(value).trimmingCharacters(in: .whitespacesAndNewlines)
-        guard
-              !text.isEmpty,
-              text.lowercased() != "n/a",
-              let number = Double(text) else {
-            return nil
+    private static func optionalNumber<S: StringProtocol>(_ value: S?) throws -> Double? {
+        guard let value, !value.isEmpty else { return nil }
+        let parsed: Double
+        if let direct = Double(value) {
+            parsed = direct
+        } else {
+            // Empty fields and unsupported GPU sensors occur in real output.
+            let text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty, !["n/a", "[n/a]", "[not supported]"].contains(text.lowercased()) else { return nil }
+            guard let number = Double(text) else { throw MonitoringError.invalidResponse("") }
+            parsed = number
         }
-        return number
+        guard parsed.isFinite, abs(parsed) < Double(Int64.max) else {
+            throw MonitoringError.invalidResponse("")
+        }
+        return parsed
     }
 }
 
@@ -1353,13 +1393,13 @@ enum VnStatPayloadParser {
     }
 
     private static func numeric(_ value: Any?) -> Double? {
-        if let value = value as? NSNumber { return value.doubleValue }
-        if let value = value as? String { return Double(value) }
-        return nil
+        let number = (value as? NSNumber)?.doubleValue ?? (value as? String).flatMap(Double.init)
+        guard let number, number.isFinite, abs(number) < Double(Int64.max) else { return nil }
+        return number
     }
 
     private static func integer(_ value: Any?) -> Int? {
-        numeric(value).map(Int.init)
+        numeric(value).flatMap { Int(exactly: $0.rounded(.towardZero)) }
     }
 }
 
@@ -1373,7 +1413,7 @@ enum GeoPayloadParser {
         }
         let coordinates = (payload["loc"] as? String)?
             .split(separator: ",")
-            .compactMap { Double($0) }
+            .compactMap { Double($0) }.filter(\.isFinite)
         return ServerGeoLocation(
             publicIP: ip,
             city: payload["city"] as? String ?? "",

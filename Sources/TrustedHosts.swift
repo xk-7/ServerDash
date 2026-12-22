@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import SwiftData
 
@@ -38,6 +39,76 @@ final class TrustedHostKey {
     }
 }
 
+/// One concrete endpoint on one known_hosts line. The original line and its
+/// position distinguish duplicate keys and let a stale selection fail closed.
+struct TrustedHostRow: Identifiable, Hashable {
+    let host: String
+    let port: Int
+    let rawAlgorithm: String
+    let fingerprint: String
+    fileprivate let line: String
+    fileprivate let position: Int
+
+    var id: Self { self }
+    var algorithm: String { TrustedHostStore.algorithmDisplayName(rawAlgorithm) }
+    var lookupHost: String { port == 22 ? host : "[\(host)]:\(port)" }
+
+    func matches(_ record: TrustedHostKey) -> Bool {
+        guard host.caseInsensitiveCompare(record.host) == .orderedSame, port == record.port,
+              algorithm == record.algorithm || rawAlgorithm == record.algorithm,
+              fingerprint == record.fingerprint else { return false }
+        // The catalog stores the original probe, before default-port aliases
+        // and whitespace are normalized in the file.
+        return Self.rows(in: record.keyLine, position: 0).contains {
+            $0.host.caseInsensitiveCompare(host) == .orderedSame && $0.port == port &&
+                $0.rawAlgorithm == rawAlgorithm && $0.fingerprint == fingerprint
+        }
+    }
+
+    fileprivate static func rows(in line: String, position: Int) -> [Self] {
+        guard let key = TrustedHostStore.parsedKey(from: line),
+              let names = line.split(whereSeparator: \.isWhitespace).first else { return [] }
+        var rows: [Self] = []
+        var seen = Set<String>()
+        for name in names.split(separator: ",", omittingEmptySubsequences: false) {
+            // Patterns, hashes and malformed aliases cannot be safely split.
+            guard let (host, port) = endpoint(name) else { return [] }
+            guard seen.insert("[\(host.lowercased())]:\(port)").inserted else { continue }
+            rows.append(Self(
+                host: host, port: port, rawAlgorithm: key.algorithm, fingerprint: key.fingerprint,
+                line: line, position: position
+            ))
+        }
+        return rows
+    }
+
+    private static func endpoint(_ marker: Substring) -> (String, Int)? {
+        let host: Substring
+        let port: Int
+        if marker.hasPrefix("[") {
+            guard let separator = marker.range(of: "]:"),
+                  let value = UInt16(marker[separator.upperBound...]), value != 0,
+                  marker[separator.upperBound...] == String(value) else { return nil }
+            host = marker[marker.index(after: marker.startIndex)..<separator.lowerBound]
+            port = Int(value)
+        } else {
+            host = marker
+            port = 22
+        }
+        guard !host.isEmpty, !host.contains(where: { "[]|*?!#@\\\0".contains($0) }) else { return nil }
+        if host.contains(":") {
+            var address = in6_addr()
+            let literal = host.prefix { $0 != "%" }
+            guard inet_pton(AF_INET6, String(literal), &address) == 1 else { return nil }
+        }
+        return (String(host), port)
+    }
+
+    static var unavailable: SSHValidationError {
+        .hostKeyUnavailable("无法确认选中的可信主机记录，请刷新后重试。")
+    }
+}
+
 /// Lock-protected operations for one OpenSSH known-hosts file. Production uses
 /// one shared instance; tests inject instances backed by isolated temporary URLs.
 final class TrustedHostFileStore: @unchecked Sendable {
@@ -61,13 +132,52 @@ final class TrustedHostFileStore: @unchecked Sendable {
         host: String,
         port: Int
     ) -> [(algorithm: String, fingerprint: String, line: String)] {
-        locked {
-            TrustedHostStore.existingKeys(host: host, port: port, at: knownHostsURL)
+        // Best-effort diagnostics only. Trust decisions must distinguish an
+        // absent record from a record we could not read.
+        (try? keysForValidation(host: host, port: port)) ?? []
+    }
+
+    func keysForValidation(
+        host: String,
+        port: Int
+    ) throws -> [(algorithm: String, fingerprint: String, line: String)] {
+        try locked {
+            try TrustedHostStore.existingKeys(host: host, port: port, at: knownHostsURL)
         }
     }
 
     func allKeys() -> [(algorithm: String, fingerprint: String, line: String)] {
         locked { TrustedHostStore.allKeys(at: knownHostsURL) }
+    }
+
+    func rows() -> [TrustedHostRow] {
+        snapshot().rows
+    }
+
+    struct Snapshot {
+        var rows: [TrustedHostRow] = []
+        var isComplete = true
+    }
+
+    /// A missing file is empty. A read error or an unresolvable line must not
+    /// tell the user that all trusted keys have been removed.
+    func snapshot() -> Snapshot {
+        locked {
+            let contents: String
+            do {
+                contents = try TrustedHostStore.readContents(at: knownHostsURL) ?? ""
+            } catch {
+                return Snapshot(isComplete: false)
+            }
+            var result = Snapshot()
+            for (index, line) in contents.split(whereSeparator: \.isNewline).enumerated() {
+                guard let first = line.first(where: { !$0.isWhitespace }), first != "#" else { continue }
+                let rows = TrustedHostRow.rows(in: String(line), position: index)
+                if rows.isEmpty { result.isComplete = false }
+                result.rows.append(contentsOf: rows)
+            }
+            return result
+        }
     }
 
     func existingFingerprint(host: String, port: Int) -> String? {
@@ -77,7 +187,7 @@ final class TrustedHostFileStore: @unchecked Sendable {
     func hasUsableHostName(host: String, port: Int) -> Bool {
         let expected = port == 22 ? host : "[\(host)]:\(port)"
         return existingKeys(host: host, port: port).contains { key in
-            let names = key.line.split(separator: " ").first.map(String.init)?
+            let names = key.line.split(whereSeparator: \.isWhitespace).first.map(String.init)?
                 .split(separator: ",").map(String.init) ?? []
             return names.contains(expected)
         }
@@ -104,7 +214,7 @@ final class TrustedHostFileStore: @unchecked Sendable {
         let interval = PerformanceTrace.begin(.hostKeyInspect)
         defer { PerformanceTrace.end(interval) }
         return try await Task.detached(priority: .utility) { [self] in
-            let stored = existingKeys(host: config.host, port: config.port)
+            let stored = try keysForValidation(host: config.host, port: config.port)
             if !forceScan, let probe = TrustedHostStore.probeFromStoredKeys(
                 stored,
                 host: config.host,
@@ -134,16 +244,22 @@ final class TrustedHostFileStore: @unchecked Sendable {
         }.value
     }
 
-    func trust(_ probe: SSHHostKeyProbe, replacing: Bool = false) throws {
+    static let didChange = Notification.Name("TrustedHostFileStore.didChange")
+
+    func trust(_ probe: SSHHostKeyProbe, replacing: Bool = false, expectedFingerprint: String? = nil) throws {
         try locked {
-            try TrustedHostStore.trust(probe, replacing: replacing, at: knownHostsURL)
+            try TrustedHostStore.trust(
+                probe, replacing: replacing, expectedFingerprint: expectedFingerprint, at: knownHostsURL
+            )
         }
+        NotificationCenter.default.post(name: Self.didChange, object: self)
     }
 
-    func remove(host: String, port: Int) throws {
+    func remove(_ row: TrustedHostRow) throws {
         try locked {
-            try TrustedHostStore.remove(host: host, port: port, at: knownHostsURL)
+            try TrustedHostStore.remove(row, at: knownHostsURL)
         }
+        NotificationCenter.default.post(name: Self.didChange, object: self)
     }
 
     private func locked<T>(_ operation: () throws -> T) rethrows -> T {
@@ -157,8 +273,8 @@ enum TrustedHostStore {
     static let knownHostsURL = TrustedHostFileStore.production.knownHostsURL
 
     static func fingerprint(for keyLine: String) -> String? {
-        let fields = keyLine.split(separator: " ")
-        guard fields.count >= 3, let keyData = Data(base64Encoded: String(fields[2])) else {
+        let fields = keyLine.split(whereSeparator: \.isWhitespace)
+        guard fields.count >= 3, let keyData = Data(base64Encoded: String(fields[2])), !keyData.isEmpty else {
             return nil
         }
         let digest = SHA256.hash(data: keyData)
@@ -195,21 +311,36 @@ enum TrustedHostStore {
         TrustedHostFileStore.production.existingKeys(host: host, port: port)
     }
 
+    fileprivate static func readContents(at url: URL) throws -> String? {
+        do {
+            return try String(contentsOf: url, encoding: .utf8)
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return nil
+        } catch {
+            throw SSHValidationError.hostKeyUnavailable("无法读取本地可信主机记录。")
+        }
+    }
+
+    private static func matchingKeys(
+        host: String, port: Int, in contents: String
+    ) throws -> [(algorithm: String, fingerprint: String, line: String)] {
+        try contents.split(whereSeparator: \.isNewline).compactMap { raw in
+            let line = String(raw)
+            guard matches(host: host, port: port, line: line) else { return nil }
+            guard let key = parsedKey(from: line) else {
+                throw SSHValidationError.hostKeyUnavailable("本地可信主机记录已损坏。")
+            }
+            return key
+        }
+    }
+
     fileprivate static func existingKeys(
         host: String,
         port: Int,
         at knownHostsURL: URL
-    ) -> [(algorithm: String, fingerprint: String, line: String)] {
-        guard let contents = try? String(contentsOf: knownHostsURL, encoding: .utf8) else {
-            return []
-        }
-        let parsed = contents
-            .split(whereSeparator: \.isNewline)
-            .map(String.init)
-            .compactMap { line -> (algorithm: String, fingerprint: String, line: String)? in
-                guard matches(host: host, port: port, line: line) else { return nil }
-                return parsedKey(from: line)
-            }
+    ) throws -> [(algorithm: String, fingerprint: String, line: String)] {
+        guard let contents = try readContents(at: knownHostsURL) else { return [] }
+        let parsed = try matchingKeys(host: host, port: port, in: contents)
         if !parsed.isEmpty {
             return parsed
         }
@@ -336,7 +467,7 @@ enum TrustedHostStore {
     }
 
     static func rawAlgorithm(from probe: SSHHostKeyProbe) -> String {
-        probe.keyLine.split(separator: " ").dropFirst().first.map(String.init) ?? probe.algorithm
+        probe.keyLine.split(whereSeparator: \.isWhitespace).dropFirst().first.map(String.init) ?? probe.algorithm
     }
 
     static func trust(_ probe: SSHHostKeyProbe, replacing: Bool = false) throws {
@@ -346,15 +477,25 @@ enum TrustedHostStore {
     fileprivate static func trust(
         _ probe: SSHHostKeyProbe,
         replacing: Bool,
+        expectedFingerprint: String?,
         at knownHostsURL: URL
     ) throws {
-        var contents = (try? String(contentsOf: knownHostsURL, encoding: .utf8)) ?? ""
-        contents = contents
-            .split(whereSeparator: \.isNewline)
-            .map(String.init)
-            .filter { !matches(host: probe.host, port: probe.port, line: $0) }
-            .joined(separator: "\n")
-        if !contents.isEmpty && !contents.hasSuffix("\n") {
+        // Validate the exact contents being rewritten while the store is locked.
+        // A first-use approval cannot replace a key restored after the prompt.
+        var contents = try readContents(at: knownHostsURL) ?? ""
+        let stored = try matchingKeys(host: probe.host, port: probe.port, in: contents)
+        if replacing, let expectedFingerprint {
+            let old = stored.first { $0.algorithm == rawAlgorithm(from: probe) } ?? stored.first
+            guard old?.fingerprint == expectedFingerprint else { throw SSHValidationError.invalidHostKey }
+        } else if !replacing, !stored.isEmpty {
+            // An alias repair may rewrite an identical key set without changing trust.
+            let offered = ([probe.keyLine] + probe.additionalKeyLines).compactMap(parsedKey(from:))
+            guard stored.allSatisfy({ old in
+                offered.contains { $0.algorithm == old.algorithm && $0.fingerprint == old.fingerprint }
+            }) else { throw SSHValidationError.invalidHostKey }
+        }
+        contents = try removingAliases(host: probe.host, port: probe.port, from: contents)
+        if let last = contents.last, !last.isNewline {
             contents.append("\n")
         }
         var seen = Set<String>()
@@ -364,7 +505,6 @@ enum TrustedHostStore {
             contents.append(normalized)
             contents.append("\n")
         }
-        _ = replacing
         try contents.write(to: knownHostsURL, atomically: true, encoding: .utf8)
         try FileManager.default.setAttributes(
             [.posixPermissions: 0o600],
@@ -372,20 +512,45 @@ enum TrustedHostStore {
         )
     }
 
-    static func remove(host: String, port: Int) throws {
-        try TrustedHostFileStore.production.remove(host: host, port: port)
+    fileprivate static func remove(_ row: TrustedHostRow, at knownHostsURL: URL) throws {
+        guard let contents = try readContents(at: knownHostsURL) else { throw TrustedHostRow.unavailable }
+        let updated = try removingAliases(host: row.host, port: row.port, from: contents, selected: row)
+        try updated.write(to: knownHostsURL, atomically: true, encoding: .utf8)
     }
 
-    fileprivate static func remove(host: String, port: Int, at knownHostsURL: URL) throws {
-        guard FileManager.default.fileExists(atPath: knownHostsURL.path) else { return }
-        let contents = try String(contentsOf: knownHostsURL, encoding: .utf8)
-        let filtered = contents
-            .split(whereSeparator: \.isNewline)
-            .map(String.init)
-            .filter { !matches(host: host, port: port, line: $0) }
-            .joined(separator: "\n")
-        try (filtered + (filtered.isEmpty ? "" : "\n"))
-            .write(to: knownHostsURL, atomically: true, encoding: .utf8)
+    /// Replacement and alias repair detach the endpoint from every old key.
+    /// Explicit removal applies only to the selected line. Preserve every
+    /// other alias, key, comment and line ending verbatim.
+    private static func removingAliases(
+        host: String, port: Int, from contents: String, selected: TrustedHostRow? = nil
+    ) throws -> String {
+        let markers = hostMarkers(host, port: port).map { $0.lowercased() }
+        var result = ""
+        var cursor = contents.startIndex
+        for (position, line) in contents.split(whereSeparator: \.isNewline).enumerated() {
+            if let selected, selected.position != position { continue }
+            let raw = String(line)
+            guard matches(host: host, port: port, line: raw) else { continue }
+            guard let names = line.split(whereSeparator: \.isWhitespace).first,
+                  let target = TrustedHostRow.rows(in: raw, position: position).first(where: {
+                      $0.host.lowercased() == host.lowercased() && $0.port == port
+                  }) else { throw TrustedHostRow.unavailable }
+            if let selected, target != selected || !line.utf8.elementsEqual(selected.line.utf8) {
+                throw TrustedHostRow.unavailable
+            }
+            let remaining = names.split(separator: ",").filter { !markers.contains($0.lowercased()) }
+            if remaining.isEmpty {
+                result += contents[cursor..<line.startIndex]
+                cursor = line.endIndex == contents.endIndex ? line.endIndex : contents.index(after: line.endIndex)
+            } else {
+                result += contents[cursor..<names.startIndex]
+                result += remaining.joined(separator: ",")
+                cursor = names.endIndex
+            }
+        }
+        if selected != nil, cursor == contents.startIndex { throw TrustedHostRow.unavailable }
+        result += contents[cursor...]
+        return result
     }
 
     static func normalizedKeyLine(_ line: String, host: String, port: Int) -> String {
@@ -397,15 +562,15 @@ enum TrustedHostStore {
         return "\(ordered.joined(separator: ",")) \(fields[1]) \(fields[2])"
     }
 
-    private static func parsedKey(from line: String) -> (algorithm: String, fingerprint: String, line: String)? {
+    fileprivate static func parsedKey(from line: String) -> (algorithm: String, fingerprint: String, line: String)? {
         guard !line.hasPrefix("#") else { return nil }
-        let fields = line.split(separator: " ")
+        let fields = line.split(whereSeparator: \.isWhitespace)
         guard fields.count >= 3, let digest = fingerprint(for: line) else { return nil }
         return (String(fields[1]), digest, line)
     }
 
     private static func matches(host: String, port: Int, line: String) -> Bool {
-        guard !line.hasPrefix("#"), let names = line.split(separator: " ").first else { return false }
+        guard !line.hasPrefix("#"), let names = line.split(whereSeparator: \.isWhitespace).first else { return false }
         let markers = hostMarkers(host, port: port)
         return String(names).split(separator: ",").contains { name in
             markers.contains { marker in
@@ -526,8 +691,12 @@ final class HostTrustCoordinator {
     private var queue: [QueuedRequest] = []
     private let inspector: Inspector
     private let truster: Truster
+    private let hasUsableHostName: @Sendable (String, Int) -> Bool
 
     init(
+        hasUsableHostName: @escaping @Sendable (String, Int) -> Bool = { host, port in
+            TrustedHostStore.hasUsableHostName(host: host, port: port)
+        },
         inspector: @escaping Inspector = { config, forceScan in
             try await SSHConnectionValidator.inspect(config, forceScan: forceScan)
         },
@@ -535,6 +704,7 @@ final class HostTrustCoordinator {
             try await SSHConnectionValidator.trust(probe, replacing: replacing)
         }
     ) {
+        self.hasUsableHostName = hasUsableHostName
         self.inspector = inspector
         self.truster = truster
     }
@@ -563,7 +733,7 @@ final class HostTrustCoordinator {
         case .trusted(let probe):
             // Background monitoring must never write trust data, including
             // alias repairs. OpenSSH still enforces the existing known hosts.
-            if interactive, !TrustedHostStore.hasUsableHostName(host: config.host, port: config.port) {
+            if interactive, !hasUsableHostName(config.host, config.port) {
                 try await truster(probe, false)
             }
         case .unknown(let probe):

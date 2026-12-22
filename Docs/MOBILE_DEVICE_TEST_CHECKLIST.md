@@ -17,6 +17,18 @@
 
 ## Connection and security
 
+- [ ] In the 1.0.10 candidate, check an unknown or changed key on automatic
+  refresh, pull-to-refresh, Refresh All and a one-host Retry Failed batch.
+  None may prompt, store trust or send a collection command.
+- [ ] Open that host's details without making a connection. Refresh the
+  individual host to reject, allow once, save or explicitly replace the key.
+  Allowing once leaves the previous trust record intact.
+- [ ] Check that a rejected credential or locked Keychain pauses automatic and
+  bulk attempts across foreground transitions. An intervening timeout on a
+  single-host retry must keep the hold until a valid sample arrives.
+- [ ] Change an address, shared identity or password while queued and during
+  collection. Old requests and old trust responses must not change the
+  replacement target. Check that unrelated hosts can still refresh.
 - [ ] Password authentication to a test SSH host.
 - [ ] Imported unencrypted Ed25519 private key.
 - [ ] Imported encrypted RSA private key and passphrase.
@@ -48,6 +60,14 @@
 
 ## Adaptive UI and accessibility
 
+- [ ] On the dashboard card and detail screen, confirm VoiceOver reads the
+  reason, last successful check and recovery action. Check the action with
+  accessibility text sizes and in each supported orientation.
+- [ ] Check 5/15/30/60-second automatic refresh settings. A previous sample
+  becomes overdue at 60/60/90/180 seconds, including equality. Returning to
+  the foreground gives the same grace period. Failures appear immediately.
+  Manual mode never flags age alone. A paused monitor stays paused after a
+  successful one-off refresh.
 - [ ] Verify dashboard and machine search, group/tag/monitoring filters, sorting,
   and clear-filter actions, including an empty result.
 - [ ] Switch tabs during foreground monitoring; collection continues and does
@@ -66,3 +86,18 @@
 
 Record device models, OS versions, SSH server versions, key algorithms, and any
 failed rows before a physical-device build is considered release-ready.
+
+## Reproducing the 1.0.10 candidate layout checks
+
+Run `ServerDashMobileTests/MobileMonitoringLayoutTests` on the iPhone and
+iPad Simulator destinations. `testNarrowPhoneMonitoringLayout` constrains the
+production views to 320 × 568 points. `testSplitWidthPadMonitoringLayout`
+uses 507 × 768 points. Each checks the card and detail view at the default
+and Accessibility 3 text sizes. An in-memory store, temporary trust file and
+scripted connection yield one valid sample followed by an authentication
+failure. The two presentations must not start further attempts.
+
+Review the `SD110_MOBILE_LAYOUT` measurements and the test attachments for
+text height, ordering, overlap and scrolling to the recovery control.
+Constrained containers do not exercise real iPad Split View, rotation,
+physical touch or VoiceOver. Those items remain on the manual checklist.

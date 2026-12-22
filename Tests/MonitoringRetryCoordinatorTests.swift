@@ -2,6 +2,52 @@ import XCTest
 @testable import ServerDash
 
 final class MonitoringRetryCoordinatorTests: XCTestCase {
+    func testDashboardReservationCannotAdoptAnAutomaticResultThatWasAlreadyRunning() async throws {
+        let id = UUID()
+        let probe = RetryCoordinatorProbe()
+        let coordinator = MonitoringCoordinator(jitter: { _ in 0 }) { serverID, origin, generation in
+            await probe.hold(serverID, origin, generation)
+        }
+        addTeardownBlock {
+            await coordinator.stop()
+            await probe.finishAll()
+        }
+        await coordinator.configure(targets: [.init(serverID: id, enabled: true, generation: 1)], interval: 5)
+        try await Self.wait { await probe.origins == [.automatic] }
+        let result = await coordinator.refreshOutcomes(
+            serverIDs: [id], generations: [id: 1], reservationID: UUID()
+        )
+        XCTAssertEqual(result, [id: .busy])
+        XCTAssertNil(result[id]?.retryResult)
+        let joined = await coordinator.waiterCount(for: id)
+        XCTAssertEqual(joined, 0)
+        await probe.finish(1, outcome: .success)
+        try await Self.wait { await coordinator.activeCount == 0 }
+        let starts = await probe.origins
+        XCTAssertEqual(starts, [.automatic])
+    }
+
+    func testPromotionOfQueuedAutomaticRefreshDeliversTheSubmittingReservation() async throws {
+        let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 1_000))
+        let id = UUID(), owner = UUID()
+        let coordinator = MonitoringCoordinator(clock: clock, jitter: { $0.upperBound }) {
+            serverID, origin, generation, reservationID in
+            XCTAssertEqual(serverID, id)
+            XCTAssertEqual(origin, .manual)
+            XCTAssertEqual(generation, 7)
+            XCTAssertEqual(reservationID, owner)
+            return .success
+        }
+        addTeardownBlock { await coordinator.stop() }
+        await coordinator.configure(targets: [.init(serverID: id, enabled: true, generation: 7)], interval: 5)
+        let queued = await coordinator.queuedCount
+        XCTAssertEqual(queued, 1)
+        let result = await coordinator.refreshOutcomes(
+            serverIDs: [id, id], generations: [id: 7], reservationID: owner
+        )
+        XCTAssertEqual(result, [id: .success])
+    }
+
     func testProtectedHostsReleaseSlotsAndStayStoppedThroughReconfigureWakeAndNetworkRecovery() async throws {
         let clock = ManualMonitoringClock(now: Date(timeIntervalSince1970: 1_000))
         let protected = (0..<6).map { _ in UUID() }

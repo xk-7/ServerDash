@@ -26,6 +26,12 @@ struct MobileDashboardView: View {
     var body: some View {
         let visibleServers = query.apply(to: servers)
         let summary = MobileFleetSummary(servers: servers, statuses: runtime.statuses)
+        let needsReview = servers.count { $0.enableDashboardMonitor && runtime.manualFailures[$0.id] != nil }
+        let canRetry = servers.contains { runtime.canRetryMonitor($0) }
+        let canRefresh = servers.contains {
+            $0.enableDashboardMonitor && runtime.manualFailures[$0.id] == nil
+                && !runtime.refreshingServerIDs.contains($0.id)
+        }
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 20) {
                 VStack(alignment: .leading, spacing: 16) {
@@ -41,12 +47,18 @@ struct MobileDashboardView: View {
                         Label(refreshInterval > 0 ? "前台自动刷新" : "手动刷新", systemImage: refreshInterval > 0 ? "clock" : "pause.circle")
                             .font(.caption).foregroundStyle(.secondary)
                     }
-                    if summary.issues > 0 {
+                    if needsReview > 0 {
+                        Label("自动和批量刷新会跳过 \(needsReview) 台机器。请打开各自的详情，选择“刷新这台服务器”。",
+                              systemImage: "hand.raised")
+                            .font(.subheadline)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                    if canRetry {
                         Button("重试异常机器", systemImage: "arrow.clockwise") {
                             Task { await refreshAll(failedOnly: true) }
                         }
                         .buttonStyle(.bordered).frame(minHeight: 44)
-                        .disabled(runtime.isBackgrounded || !runtime.refreshingServerIDs.isEmpty)
+                        .accessibilityHint("跳过已暂停、忙碌和需要单独处理的机器")
                     }
                 }
                 .padding(20)
@@ -88,7 +100,9 @@ struct MobileDashboardView: View {
                                     MobileServerStatusCard(server: server, snapshot: runtime.snapshots[server.id],
                                                            status: runtime.statuses[server.id] ?? .unknown,
                                                            error: runtime.errors[server.id],
-                                                           isRefreshing: runtime.refreshingServerIDs.contains(server.id))
+                                                           isRefreshing: runtime.refreshingServerIDs.contains(server.id),
+                                                           manualFailure: runtime.manualFailures[server.id],
+                                                           foregroundedAt: runtime.foregroundedAt)
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -109,7 +123,7 @@ struct MobileDashboardView: View {
                     Image(systemName: "arrow.clockwise").frame(minWidth: 44, minHeight: 44)
                 }
                 .accessibilityLabel("刷新全部监控").keyboardShortcut("r", modifiers: .command)
-                .disabled(runtime.isBackgrounded || !runtime.refreshingServerIDs.isEmpty)
+                .disabled(runtime.isBackgrounded || !canRefresh)
                 Button { showingNewServer = true } label: {
                     Image(systemName: "plus").frame(minWidth: 44, minHeight: 44)
                 }
@@ -137,7 +151,10 @@ struct MobileDashboardView: View {
     }
 
     private func refreshAll(failedOnly: Bool = false) async {
-        await runtime.refreshAll(servers: servers, identities: identities, keys: keys, routes: routes, failedOnly: failedOnly)
+        // Pull-to-refresh, the toolbar and retry are always batch operations,
+        // even when filtering leaves only one eligible host.
+        await runtime.refreshAll(servers: servers, identities: identities, keys: keys, routes: routes,
+                                 failedOnly: failedOnly, automatic: false)
     }
 
     private func clearFilters() { search = ""; group = ""; tag = ""; monitoring = "all" }
@@ -181,33 +198,24 @@ struct MobileServerStatusCard: View {
     let server: ServerRecord
     let snapshot: ServerSnapshot?
     let status: ServerConnectionStatus
-    let error: String?
+    let error: MobileMonitoringFailure?
     var isRefreshing = false
+    var manualFailure: MobileMonitoringFailure?
+    var foregroundedAt: Date?
+    var isDetail = false
     @Environment(\.dynamicTypeSize) private var typeSize
     @AppStorage("hideIPInformation") private var hideIPInformation = false
     @AppStorage("mobileRefreshInterval") private var refreshInterval = 15
 
     var body: some View {
+        let monitoring = MobileMonitoringPresentation(
+            enabled: server.enableDashboardMonitor, status: status, sample: snapshot?.capturedAt,
+            persistedSuccess: server.lastSuccessfulMonitorAt, interval: refreshInterval,
+            foregroundedAt: foregroundedAt, manualFailure: manualFailure, error: error
+        )
         VStack(alignment: .leading, spacing: 16) {
-            (typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
-             : AnyLayout(HStackLayout(spacing: 12))) {
-                Image(systemName: "server.rack")
-                    .font(.system(size: 20)).foregroundStyle(.tint)
-                    .frame(width: 44, height: 44)
-                    .background(Color.appAccent.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
-                    .accessibilityHidden(true)
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(hideIPInformation && server.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                         ? "未命名服务器" : server.displayName).font(.headline).lineLimit(2)
-                    Text(hideIPInformation ? "[地址已隐藏]" : "\(server.username)@\(server.host):\(server.port)")
-                        .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                Label(server.enableDashboardMonitor ? status.title : "已暂停", systemImage: statusSymbol)
-                    .font(.caption.weight(.semibold)).foregroundStyle(statusColor)
-                    .padding(.horizontal, 10).padding(.vertical, 8)
-                    .background(statusColor.opacity(0.1), in: Capsule())
-            }
+            header(monitoring)
+            monitoringDetails(monitoring)
             if let snapshot {
                 (typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(spacing: 12)) : AnyLayout(HStackLayout(spacing: 12))) {
                     metric("CPU", snapshot.cpuUsage)
@@ -219,56 +227,97 @@ struct MobileServerStatusCard: View {
                     VStack(alignment: .leading, spacing: 8) { networkMetrics(snapshot) }
                 }
                 .font(.caption).monospacedDigit().foregroundStyle(.secondary)
-                TimelineView(.periodic(from: .now, by: 15)) { context in
-                    let stale = context.date.timeIntervalSince(snapshot.capturedAt) > Double(max(45, refreshInterval * 3))
-                    Label {
-                        if stale || status == .failed || status == .offline {
-                            Text("数据已过期 · 保留上次结果")
-                        } else {
-                            Text("更新于 \(snapshot.capturedAt.formatted(date: .omitted, time: .shortened))")
-                        }
-                    } icon: { Image(systemName: stale ? "clock.badge.exclamationmark" : "clock") }
-                    .font(.caption).foregroundStyle(stale ? Color.appWarning : .secondary)
-                }
-            } else {
-                Label(server.enableDashboardMonitor ? (isRefreshing ? "正在采集资源…" : "等待首次监控采集") : "自动监控已暂停，可手动刷新",
-                      systemImage: isRefreshing ? "arrow.triangle.2.circlepath" : "clock")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-            if let error {
-                Label(hideIPInformation ? "连接失败，请检查连接配置后重试。" : error, systemImage: "exclamationmark.circle")
-                    .font(.caption).foregroundStyle(Color.appError).lineLimit(3)
             }
             HStack {
-                Label(server.groupName, systemImage: "folder").lineLimit(1)
+                Label(hideIPInformation ? DiagnosticRedactor.redact(server.groupName) : server.groupName,
+                      systemImage: "folder").lineLimit(1)
                 Spacer(minLength: 8)
                 if isRefreshing { ProgressView().controlSize(.small).accessibilityLabel("正在刷新") }
-                Image(systemName: "chevron.right").accessibilityHidden(true)
+                if !isDetail { Image(systemName: "chevron.right").accessibilityHidden(true) }
             }
             .font(.caption).foregroundStyle(.secondary)
         }
         .applePanel(padding: 18, radius: 20)
+        .multilineTextAlignment(.leading)
         .contentShape(RoundedRectangle(cornerRadius: 20))
         .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("mobile.monitor.card.\(server.id.uuidString)")
     }
 
-    private var statusColor: Color {
-        guard server.enableDashboardMonitor else { return .secondary }
-        switch status {
-        case .online: return .appLive
-        case .failed, .offline: return .appError
-        case .connecting: return .appAccent
-        case .unknown: return .secondary
+    private func header(_ monitoring: MobileMonitoringPresentation) -> some View {
+        let now = Date.now
+        return (typeSize.isAccessibilitySize ? AnyLayout(VStackLayout(alignment: .leading, spacing: 12))
+                : AnyLayout(HStackLayout(spacing: 12))) {
+            Image(systemName: "server.rack")
+                .font(.system(size: 20)).foregroundStyle(.tint)
+                .frame(width: 44, height: 44)
+                .background(Color.appAccent.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(MobileMonitoringPresentation.displayName(
+                    name: server.name, host: server.host, hideIP: hideIPInformation
+                ))
+                .font(.headline).lineLimit(typeSize.isAccessibilitySize ? nil : 2)
+                Text(hideIPInformation ? "[地址已隐藏]" : "\(server.username)@\(server.host):\(server.port)")
+                    .font(.caption.monospaced()).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            if let deadline = monitoring.expiresAt, deadline > now {
+                // A single scheduled update avoids rounding to a polling interval.
+                TimelineView(.explicit([now, deadline])) { context in
+                    badge(monitoring.state(at: context.date))
+                }
+                .id(deadline)
+            } else {
+                badge(monitoring.state(at: now))
+            }
         }
     }
 
-    private var statusSymbol: String {
-        guard server.enableDashboardMonitor else { return "pause.circle" }
-        switch status {
-        case .online: return "checkmark.circle"
-        case .failed, .offline: return "exclamationmark.circle"
-        case .connecting: return "arrow.triangle.2.circlepath"
-        case .unknown: return "clock"
+    private func badge(_ state: MobileMonitoringPresentation.State) -> some View {
+        let style: (title: String, symbol: String, color: Color) = switch state {
+        case .paused: ("已暂停", "pause.circle", .secondary)
+        case .pending: ("待检测", "clock", .secondary)
+        case .current: ("在线", "checkmark.circle", .appLive)
+        case .updating: ("正在更新", "arrow.triangle.2.circlepath", .appAccent)
+        case .stale: ("数据已过期", "clock.badge.exclamationmark", .appWarning)
+        case .failed: ("采集失败", "exclamationmark.circle", .appError)
+        case .offline: ("离线", "exclamationmark.circle", .appError)
+        }
+        return Label(style.title, systemImage: style.symbol)
+            .font(.caption.weight(.semibold)).foregroundStyle(style.color)
+            .fixedSize(horizontal: !typeSize.isAccessibilitySize, vertical: true)
+            .padding(.horizontal, 10).padding(.vertical, 8)
+            .background(style.color.opacity(0.1), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    @ViewBuilder
+    private func monitoringDetails(_ monitoring: MobileMonitoringPresentation) -> some View {
+        if let reason = monitoring.reason {
+            Label {
+                Text(reason).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                    .monitoringLayoutProbe(.reason, text: reason)
+            } icon: { Image(systemName: "exclamationmark.circle") }
+            .font(.subheadline.weight(.medium)).foregroundStyle(Color.appError)
+        }
+        if let latest = monitoring.latestAttemptText {
+            Text(latest).font(.subheadline).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+        }
+        if let timestamp = monitoring.lastSuccessText {
+            Label {
+                Text(timestamp).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                    .monitoringLayoutProbe(.lastSuccess, text: timestamp)
+            } icon: { Image(systemName: "clock") }
+            .font(.caption).foregroundStyle(.secondary)
+        } else if !server.enableDashboardMonitor {
+            Text("自动监控已暂停，可手动刷新").font(.caption).foregroundStyle(.secondary)
+        }
+        if !isDetail, let action = monitoring.openDetailText {
+            Label {
+                Text(action).lineLimit(nil).fixedSize(horizontal: false, vertical: true)
+                    .monitoringLayoutProbe(.openDetail, text: action)
+            } icon: { Image(systemName: "arrow.right.circle") }
+            .font(.subheadline.weight(.semibold)).foregroundStyle(.tint)
         }
     }
 

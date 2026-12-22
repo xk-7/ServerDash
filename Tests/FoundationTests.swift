@@ -317,6 +317,245 @@ final class TrustedHostStoreTests: XCTestCase {
         )
     }
 
+    func testDamagedKnownHostsCannotBeScannedAsNewOrRewritten() async throws {
+        let config = makeConfig(host: "fixture.example.test", port: 22)
+        let new = SSHHostKeyProbe(
+            host: config.host, port: config.port, algorithm: "ED25519", fingerprint: "unused-by-store",
+            keyLine: "\(config.host) ssh-ed25519 bmV3"
+        )
+        let other = "other.example.test ssh-ed25519 b3RoZXI=\n"
+        for bytes in [
+            Data((other + "\(config.host) ssh-ed25519 b2xk\n").utf8) + Data([0xff]),
+            Data((other + "\(config.host) ssh-ed25519 !broken!\n").utf8)
+        ] {
+            try bytes.write(to: temporaryURL)
+            do {
+                _ = try await store.inspect(config, forceScan: false) { _, _, _ in
+                    XCTFail("Local trust could not be read")
+                    return new
+                }
+                XCTFail("A damaged trust file cannot establish first use")
+            } catch SSHValidationError.hostKeyUnavailable {}
+            for replacing in [false, true] {
+                try bytes.write(to: temporaryURL)
+                XCTAssertThrowsError(try store.trust(new, replacing: replacing))
+                XCTAssertEqual(try Data(contentsOf: temporaryURL), bytes)
+            }
+        }
+    }
+
+    func testTrustWriterRechecksRestoredKeyAndAllowsIdenticalAliasRepair() throws {
+        let host = "fixture.example.test"
+        let initial = Data("[\(host)]:22\tssh-ed25519\tb2xk\n".utf8)
+        try initial.write(to: temporaryURL)
+        let previous = try XCTUnwrap(store.existingFingerprint(host: host, port: 22))
+        let new = SSHHostKeyProbe(
+            host: host, port: 22, algorithm: "ED25519", fingerprint: "unused-by-store",
+            keyLine: "\(host) ssh-ed25519 bmV3"
+        )
+        XCTAssertThrowsError(try store.trust(new))
+        XCTAssertThrowsError(try store.trust(new, replacing: true, expectedFingerprint: "stale"))
+        XCTAssertEqual(try Data(contentsOf: temporaryURL), initial)
+        try store.trust(SSHHostKeyProbe(
+            host: host, port: 22, algorithm: "ED25519", fingerprint: previous,
+            keyLine: "\(host) ssh-ed25519 b2xk"
+        ))
+        XCTAssertTrue(store.hasUsableHostName(host: host, port: 22))
+        try store.trust(new, replacing: true, expectedFingerprint: previous)
+        XCTAssertEqual(store.existingFingerprint(host: host, port: 22), TrustedHostStore.fingerprint(for: new.keyLine))
+    }
+
+    func testCatalogDeletionKeepsOtherAliasesPortsAlgorithmsAndFingerprints() throws {
+        let context = try makeCatalogContext()
+        let keyLine = "a ssh-ed25519 bmV3"
+        let record = TrustedHostKey(
+            host: "a", port: 22, algorithm: "ED25519",
+            fingerprint: try XCTUnwrap(TrustedHostStore.fingerprint(for: keyLine)), keyLine: keyLine
+        )
+        context.insert(record)
+        try context.save()
+        let prefix = "# header\r\n\r\n[a]:2222\tssh-ed25519\tbmV3\r\n"
+        let suffix = "\tssh-ed25519\tbmV3 note\r\na ssh-rsa bmV3\na ssh-ed25519 b2xk\nb ssh-rsa b2xk"
+        try Data((prefix + "  alias,A,[a]:22,[a]:2223" + suffix).utf8).write(to: temporaryURL)
+
+        let deletion = try TrustedHostCatalog.Deletion(record, store: store)
+        try deletion.confirm(in: context)
+
+        XCTAssertEqual(try Data(contentsOf: temporaryURL), Data((prefix + "  alias,[a]:2223" + suffix).utf8))
+        XCTAssertTrue(try context.fetch(FetchDescriptor<TrustedHostKey>()).isEmpty)
+    }
+
+    func testCatalogDeletionRejectsUnresolvedAmbiguousOrChangedSelectionWithoutDeletingRecord() throws {
+        let context = try makeCatalogContext()
+        let keyLine = "[a]:2222\tssh-ed25519\tbmV3"
+        let record = TrustedHostKey(
+            host: "a", port: 2222, algorithm: "ED25519",
+            fingerprint: try XCTUnwrap(TrustedHostStore.fingerprint(for: keyLine)), keyLine: keyLine
+        )
+        context.insert(record)
+        try context.save()
+        let other = "a ssh-rsa b2xk\n"
+        for candidate in [
+            "[a]:bad ssh-ed25519 bmV3", "[b]:2222 ssh-ed25519 bmV3", "[a]:2222 ssh-rsa bmV3",
+            "[a]:2222 ssh-ed25519 b2xk", "\(keyLine)\n\(keyLine)"
+        ] {
+            let bytes = Data((other + candidate).utf8)
+            try bytes.write(to: temporaryURL)
+            XCTAssertThrowsError(try TrustedHostCatalog.Deletion(record, store: store))
+            XCTAssertEqual(try Data(contentsOf: temporaryURL), bytes)
+        }
+        let original = Data((other + keyLine).utf8)
+        try original.write(to: temporaryURL)
+        let deletion = try TrustedHostCatalog.Deletion(record, store: store)
+        record.port = 22
+        XCTAssertThrowsError(try deletion.confirm(in: context))
+        XCTAssertEqual(try Data(contentsOf: temporaryURL), original)
+        record.port = 2222
+        let changed = Data((other + "[a]:2222 ssh-ed25519 b2xk").utf8)
+        try changed.write(to: temporaryURL)
+        XCTAssertThrowsError(try deletion.confirm(in: context))
+        XCTAssertEqual(try Data(contentsOf: temporaryURL), changed)
+        XCTAssertEqual(try context.fetch(FetchDescriptor<TrustedHostKey>()).map(\.id), [record.id])
+
+        try original.write(to: temporaryURL)
+        try TrustedHostCatalog.Deletion(record, store: store).confirm(in: context)
+        XCTAssertEqual(try Data(contentsOf: temporaryURL), Data(other.utf8))
+        XCTAssertTrue(try context.fetch(FetchDescriptor<TrustedHostKey>()).isEmpty)
+    }
+
+    @MainActor
+    func testCatalogListsAndRevokesAdditionalScannedKeysAfterReopening() async throws {
+        let context = try makeCatalogContext()
+        let probe = try TrustedHostStore.parseScanOutput(
+            output: "a ssh-rsa b2xk\na ssh-ed25519 bmV3\n",
+            error: "", host: "a", port: 22, preferredAlgorithm: nil
+        )
+        try store.trust(probe)
+        TrustedHostCatalog.upsert(probe: probe, in: context)
+        let records = try context.fetch(FetchDescriptor<TrustedHostKey>(sortBy: [SortDescriptor(\.host)]))
+        XCTAssertEqual(records.map(\.fingerprint), [probe.fingerprint])
+        let initial = try catalogListing(in: context)
+        XCTAssertTrue(initial.isComplete)
+        XCTAssertEqual(initial.keys.map(\.row.algorithm), ["ED25519", "RSA"])
+        XCTAssertEqual(initial.keys.compactMap(\.record), records)
+        try TrustedHostCatalog.Deletion(try XCTUnwrap(initial.keys.first), store: store).confirm(in: context)
+        XCTAssertTrue(try context.fetch(FetchDescriptor<TrustedHostKey>()).isEmpty)
+        XCTAssertEqual(try catalogListing(in: context).keys.map(\.row.algorithm), ["RSA"])
+        let decision = try await store.inspect(makeConfig(host: "a", port: 22), forceScan: false) { _, _, _ in
+            XCTFail("An additional saved key should still be trusted without scanning")
+            return probe
+        }
+        guard case let .trusted(remaining) = decision else { return XCTFail("Expected the RSA key") }
+        XCTAssertEqual(remaining.algorithm, "RSA")
+        let reopened = ModelContext(context.container)
+        let listed = try catalogListing(in: reopened)
+        XCTAssertEqual(listed.keys.map(\.row.fingerprint), [remaining.fingerprint])
+        let key = try XCTUnwrap(listed.keys.first)
+        XCTAssertNil(key.record)
+        try TrustedHostCatalog.Deletion(key, store: store).confirm(in: reopened)
+        XCTAssertTrue(try catalogListing(in: ModelContext(context.container)).isEmpty)
+        let afterRemoval = try await store.inspect(makeConfig(host: "a", port: 22), forceScan: false) { _, _, _ in
+            remaining
+        }
+        guard case .unknown = afterRemoval else { return XCTFail("No key should still be trusted") }
+    }
+
+    func testCatalogFileOnlyRevocationConfirmsOneFingerprintAndPreservesAliasesAndPorts() throws {
+        let context = try makeCatalogContext()
+        let host = "private.example.test"
+        let prefix = "# preserved\r\n[\(host)]:2222\tssh-rsa\tb2xk\r\n"
+        let suffix = "\tssh-rsa\tb2xk note\r\n\(host) ssh-ed25519 bmV3\n"
+        try Data((prefix + "alias,\(host),[\(host)]:22" + suffix).utf8).write(to: temporaryURL)
+        let primary = try TrustedHostStore.parseScanOutput(
+            output: "\(host) ssh-ed25519 bmV3", error: "", host: host, port: 22, preferredAlgorithm: nil
+        )
+        TrustedHostCatalog.upsert(probe: primary, in: context)
+        let listing = try catalogListing(in: context)
+        let selected = try XCTUnwrap(listing.keys.first { $0.row.lookupHost == host && $0.row.algorithm == "RSA" })
+        XCTAssertNil(selected.record)
+        let deletion = TrustedHostCatalog.Deletion(selected, store: store)
+        let visible = deletion.message(hideIPInformation: false)
+        XCTAssertTrue(visible.contains("\(host):22"))
+        let masked = deletion.message(hideIPInformation: true)
+        XCTAssertFalse(masked.contains(host))
+        XCTAssertTrue(masked.contains("[IP]:22"))
+        for message in [visible, masked] {
+            XCTAssertTrue(message.contains("RSA"))
+            XCTAssertTrue(message.contains(selected.row.fingerprint))
+            XCTAssertFalse(message.contains("alias"))
+        }
+        try deletion.confirm(in: context)
+        XCTAssertEqual(try Data(contentsOf: temporaryURL), Data((prefix + "alias" + suffix).utf8))
+        let reopened = try catalogListing(in: ModelContext(context.container))
+        XCTAssertEqual(reopened.keys.compactMap { $0.record?.fingerprint }, [primary.fingerprint])
+        XCTAssertEqual(reopened.keys.map(\.row.lookupHost), ["alias", host, "[\(host)]:2222"])
+        XCTAssertEqual(reopened.keys.map(\.row.algorithm), ["RSA", "ED25519", "RSA"])
+    }
+
+    func testCatalogRejectsStaleSelectionsAndListsOnlyCurrentScannedKeysAfterReplacement() throws {
+        let context = try makeCatalogContext()
+        let first = try TrustedHostStore.parseScanOutput(
+            output: "a ssh-ed25519 bmV3\na ssh-rsa b2xk", error: "", host: "a", port: 22, preferredAlgorithm: nil
+        )
+        try store.trust(first)
+        TrustedHostCatalog.upsert(probe: first, in: context)
+        let pending = try catalogListing(in: context).keys.map { TrustedHostCatalog.Deletion($0, store: store) }
+        XCTAssertEqual(pending.count, 2)
+        let next = try TrustedHostStore.parseScanOutput(
+            output: "a ssh-ed25519 YQ==\na ssh-rsa Yg==", error: "", host: "a", port: 22, preferredAlgorithm: nil
+        )
+        try store.trust(next, replacing: true, expectedFingerprint: first.fingerprint)
+        TrustedHostCatalog.upsert(probe: next, in: context)
+        let changed = try Data(contentsOf: temporaryURL)
+        for deletion in pending {
+            XCTAssertThrowsError(try deletion.confirm(in: context))
+            XCTAssertEqual(try Data(contentsOf: temporaryURL), changed)
+        }
+        let current = try catalogListing(in: ModelContext(context.container))
+        XCTAssertTrue(current.isComplete)
+        XCTAssertEqual(current.keys.map(\.row.fingerprint), [
+            next.fingerprint, try XCTUnwrap(TrustedHostStore.fingerprint(for: "a ssh-rsa Yg=="))
+        ])
+        XCTAssertEqual(current.keys.compactMap { $0.record?.fingerprint }, [next.fingerprint])
+    }
+
+    func testCatalogDoesNotReportEmptyForUnreadableMalformedOrUnmatchedKeys() throws {
+        let context = try makeCatalogContext()
+        XCTAssertTrue(try catalogListing(in: context).isEmpty)
+        for bytes in [Data([0xff]), Data("a ssh-rsa !broken!".utf8)] {
+            try bytes.write(to: temporaryURL)
+            let listing = try catalogListing(in: context)
+            XCTAssertFalse(listing.isComplete)
+            XCTAssertFalse(listing.isEmpty)
+            XCTAssertTrue(listing.keys.isEmpty)
+            XCTAssertEqual(try Data(contentsOf: temporaryURL), bytes)
+        }
+        try Data("# preserved\n \na ssh-rsa !broken!\nb ssh-ed25519 bmV3\n".utf8).write(to: temporaryURL)
+        let mixed = try catalogListing(in: context)
+        XCTAssertFalse(mixed.isComplete)
+        XCTAssertEqual(mixed.keys.map(\.row.host), ["b"])
+        try Data("# preserved\n \n".utf8).write(to: temporaryURL)
+        XCTAssertTrue(try catalogListing(in: context).isEmpty)
+        let probe = try TrustedHostStore.parseScanOutput(
+            output: "a ssh-rsa b2xk", error: "", host: "a", port: 22, preferredAlgorithm: nil
+        )
+        TrustedHostCatalog.upsert(probe: probe, in: context)
+        let unmatched = try catalogListing(in: context)
+        XCTAssertFalse(unmatched.isEmpty)
+        XCTAssertEqual(unmatched.unverified.map(\.fingerprint), [probe.fingerprint])
+        XCTAssertTrue(unmatched.keys.isEmpty)
+    }
+
+    private func catalogListing(in context: ModelContext) throws -> TrustedHostCatalog.Listing {
+        let records = try context.fetch(FetchDescriptor<TrustedHostKey>(sortBy: [SortDescriptor(\.host)]))
+        return TrustedHostCatalog.Listing(records: records, snapshot: store.snapshot())
+    }
+
+    private func makeCatalogContext() throws -> ModelContext {
+        let configuration = ModelConfiguration(isStoredInMemoryOnly: true, cloudKitDatabase: .none)
+        return ModelContext(try ModelContainer(for: TrustedHostKey.self, configurations: configuration))
+    }
+
     func testClassifyUsesStoredFingerprintAsOldValue() throws {
         let old = SSHHostKeyProbe(
             host: "changed.example.com",
@@ -590,6 +829,48 @@ final class TrustedHostStoreTests: XCTestCase {
 
 @MainActor
 final class HostTrustCoordinatorTests: XCTestCase {
+    func testInteractiveAliasRepairPreservesOtherHostKeyAndCommentAndRefusesUnsafeSplits() async throws {
+        let url = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: url) }
+        let store = TrustedHostFileStore(knownHostsURL: url)
+        let config = makeConfig("a.example")
+        let coordinator = HostTrustCoordinator(
+            hasUsableHostName: { store.hasUsableHostName(host: $0, port: $1) },
+            inspector: { config, forceScan in
+                try await store.inspect(config, forceScan: forceScan) { _, _, _ in
+                    XCTFail("The existing key should be used without scanning")
+                    throw SSHValidationError.invalidHostKey
+                }
+            },
+            truster: { probe, replacing in
+                XCTAssertFalse(replacing)
+                try store.trust(probe, replacing: replacing)
+            }
+        )
+        for separator in [" ", "\t"] {
+            let fields = "\(separator)ssh-ed25519\(separator)b2xk note for B\r\n"
+            let initial = Data(("b.example,[a.example]:22" + fields).utf8)
+            try initial.write(to: url)
+            let old = try XCTUnwrap(store.existingFingerprint(host: "b.example", port: 22))
+            try await coordinator.authorize(config, source: .monitoring, interactive: false)
+            XCTAssertEqual(try Data(contentsOf: url), initial)
+            try await coordinator.authorize(config, source: .terminal)
+            XCTAssertNil(coordinator.current)
+            XCTAssertTrue(store.hasUsableHostName(host: config.host, port: config.port))
+            XCTAssertEqual(store.existingFingerprint(host: config.host, port: config.port), old)
+            XCTAssertEqual(store.existingKeys(host: "b.example", port: 22).map(\.fingerprint), [old])
+            XCTAssertTrue(try Data(contentsOf: url).starts(with: ("b.example" + fields).utf8))
+
+            let unsafe = Data(("b.example,[bad]:oops,[a.example]:22" + fields).utf8)
+            try unsafe.write(to: url)
+            do {
+                try await coordinator.authorize(config, source: .terminal)
+                XCTFail("An unresolved alias cannot be rewritten")
+            } catch SSHValidationError.hostKeyUnavailable {}
+            XCTAssertEqual(try Data(contentsOf: url), unsafe)
+        }
+    }
+
     func testConcurrentRequestsStayFIFOAndResumeTheirOwnOperations() async throws {
         let configs = ["first.test", "second.test", "third.test"].map(makeConfig)
         let coordinator = HostTrustCoordinator(

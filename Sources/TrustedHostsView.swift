@@ -4,11 +4,13 @@ import SwiftUI
 struct TrustedHostsView: View {
     @AppStorage("hideIPInformation") private var hideIPInformation = false
     @Environment(\.modelContext) private var modelContext
-    @Query(sort: \TrustedHostKey.host) private var hosts: [TrustedHostKey]
+    @Query(sort: \TrustedHostKey.host) private var records: [TrustedHostKey]
+    @State private var snapshot = TrustedHostFileStore.Snapshot(isComplete: false)
     @State private var errorMessage: String?
-    @State private var hostPendingDeletion: TrustedHostKey?
+    @State private var hostPendingDeletion: TrustedHostCatalog.Deletion?
 
     var body: some View {
+        let listing = TrustedHostCatalog.Listing(records: records, snapshot: snapshot)
         GeometryReader { geometry in
             let metrics = MacWorkspaceMetrics(size: geometry.size)
             ScrollView {
@@ -17,10 +19,14 @@ struct TrustedHostsView: View {
                         title: "可信主机", subtitle: "核验服务器指纹，管理已建立的信任。",
                         symbol: "checkmark.shield"
                     ) {
-                        Text("\(DisplayFormat.integer(hosts.count)) 条记录")
+                        Text(listing.isComplete ? "\(DisplayFormat.integer(listing.keys.count)) 把密钥" : "记录待核对")
                             .font(.callout).foregroundStyle(.secondary)
                     }
-                    if hosts.isEmpty {
+                    if !listing.isComplete {
+                        Label("部分可信主机记录无法核对，列表可能不完整。", systemImage: "exclamationmark.triangle")
+                            .foregroundStyle(.secondary)
+                    }
+                    if listing.isEmpty {
                         ContentUnavailableView {
                             Label("还没有可信主机", systemImage: "checkmark.shield")
                         } description: {
@@ -28,32 +34,51 @@ struct TrustedHostsView: View {
                         }
                         .frame(maxWidth: .infinity, minHeight: metrics.isCompact ? 240 : 320)
                         .applePanel()
-                    } else {
+                    } else if !listing.keys.isEmpty {
                         AppleUnifiedPanel {
-                            ForEach(Array(hosts.enumerated()), id: \.element.id) { index, host in
-                                hostRow(host, metrics: metrics)
-                                if index < hosts.count - 1 { Divider() }
+                            ForEach(Array(listing.keys.enumerated()), id: \.element.row) { index, key in
+                                hostRow(key, metrics: metrics)
+                                if index < listing.keys.count - 1 { Divider() }
                             }
                         }
+                    }
+                    ForEach(listing.unverified) { record in
+                        VStack(alignment: .leading, spacing: AppleDesign.Spacing.xxs) {
+                            Text("\(hideIPInformation ? "[IP]" : record.host):\(record.port) · 无法核对")
+                            Text("\(record.algorithm) · \(record.fingerprint)").font(.caption.monospaced())
+                        }
+                        .foregroundStyle(.secondary)
                     }
                 }
                 .macPageContent(metrics: metrics, maximumWidth: AppleDesign.Layout.readingWidth)
             }
         }
+        .onAppear { snapshot = TrustedHostFileStore.production.snapshot() }
+        .onReceive(NotificationCenter.default.publisher(for: TrustedHostFileStore.didChange)
+            .receive(on: RunLoop.main)) { notification in
+            guard notification.object as? TrustedHostFileStore === TrustedHostFileStore.production else { return }
+            snapshot = TrustedHostFileStore.production.snapshot()
+        }
         .confirmationDialog(
-            "删除可信主机？",
+            "撤销对这把密钥的信任？",
             isPresented: Binding(
                 get: { hostPendingDeletion != nil },
                 set: { if !$0 { hostPendingDeletion = nil } }
-            )
-        ) {
-            Button("删除记录", role: .destructive) {
-                guard let host = hostPendingDeletion else { return }
-                try? TrustedHostStore.remove(host: host.host, port: host.port)
-                modelContext.delete(host)
-                try? modelContext.save()
-                hostPendingDeletion = nil
+            ),
+            titleVisibility: .visible,
+            presenting: hostPendingDeletion
+        ) { deletion in
+            Button("撤销此密钥的信任", role: .destructive) {
+                defer { hostPendingDeletion = nil }
+                do {
+                    try deletion.confirm(in: modelContext)
+                } catch {
+                    snapshot = TrustedHostFileStore.production.snapshot()
+                    errorMessage = error.localizedDescription
+                }
             }
+        } message: { deletion in
+            Text(verbatim: deletion.message(hideIPInformation: hideIPInformation))
         }
         .alert("无法更新可信主机", isPresented: Binding(
             get: { errorMessage != nil },
@@ -65,7 +90,8 @@ struct TrustedHostsView: View {
         }
     }
 
-    private func hostRow(_ host: TrustedHostKey, metrics: MacWorkspaceMetrics) -> some View {
+    private func hostRow(_ key: TrustedHostCatalog.Key, metrics: MacWorkspaceMetrics) -> some View {
+        let host = key.row
         let layout = metrics.isNarrow
             ? AnyLayout(VStackLayout(alignment: .leading, spacing: metrics.cardContentSpacing))
             : AnyLayout(HStackLayout(spacing: AppleDesign.Spacing.md))
@@ -89,16 +115,23 @@ struct TrustedHostsView: View {
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             HStack(spacing: AppleDesign.Spacing.sm) {
-                Button("重新扫描") { rescan(host) }
+                if let record = key.record {
+                    Button("重新扫描") { rescan(record, row: host) }
+                }
                 Menu {
-                    Button("替换为扫描结果") { replace(host) }
-                    Divider()
-                    Button("删除", role: .destructive) { hostPendingDeletion = host }
+                    if let record = key.record {
+                        Button("用扫描结果替换此端口的全部密钥") { replace(record, row: host) }
+                        Divider()
+                    }
+                    Button("撤销此密钥的信任", role: .destructive) {
+                        hostPendingDeletion = TrustedHostCatalog.Deletion(key)
+                    }
                 } label: {
                     Image(systemName: "ellipsis.circle")
                 }
                 .fixedSize()
                 .accessibilityLabel("可信主机操作")
+                .accessibilityValue("\(host.algorithm) · \(host.fingerprint)")
             }
             .padding(.leading, metrics.isNarrow ? 30 + AppleDesign.Spacing.sm : 0)
             .fixedSize(horizontal: true, vertical: false)
@@ -106,9 +139,10 @@ struct TrustedHostsView: View {
         .padding(metrics.cardPadding)
     }
 
-    private func rescan(_ host: TrustedHostKey) {
+    private func rescan(_ host: TrustedHostKey, row: TrustedHostRow) {
         do {
-            let probe = try TrustedHostStore.scan(host: host.host, port: host.port)
+            guard row.matches(host) else { throw TrustedHostRow.unavailable }
+            let probe = try TrustedHostStore.scan(host: row.host, port: row.port, preferredAlgorithm: row.rawAlgorithm)
             if probe.fingerprint != host.fingerprint {
                 errorMessage = "指纹已变化。旧：\(host.fingerprint)\n新：\(probe.fingerprint)\n确认后请删除并重新信任。"
             } else {
@@ -120,10 +154,11 @@ struct TrustedHostsView: View {
         }
     }
 
-    private func replace(_ host: TrustedHostKey) {
+    private func replace(_ host: TrustedHostKey, row: TrustedHostRow) {
         do {
-            let probe = try TrustedHostStore.scan(host: host.host, port: host.port)
-            try TrustedHostStore.trust(probe, replacing: true)
+            guard row.matches(host) else { throw TrustedHostRow.unavailable }
+            let probe = try TrustedHostStore.scan(host: row.host, port: row.port, preferredAlgorithm: row.rawAlgorithm)
+            try TrustedHostFileStore.production.trust(probe, replacing: true, expectedFingerprint: row.fingerprint)
             host.algorithm = probe.algorithm
             host.fingerprint = probe.fingerprint
             host.keyLine = probe.keyLine
@@ -136,6 +171,64 @@ struct TrustedHostsView: View {
 }
 
 enum TrustedHostCatalog {
+    struct Key {
+        let row: TrustedHostRow
+        let record: TrustedHostKey?
+    }
+
+    /// SwiftData remembers the preferred key. The managed file can also trust
+    /// additional algorithms and remains authoritative after that key is removed.
+    struct Listing {
+        let keys: [Key]
+        let unverified: [TrustedHostKey]
+        let isComplete: Bool
+        var isEmpty: Bool { isComplete && keys.isEmpty }
+
+        init(records: [TrustedHostKey], snapshot: TrustedHostFileStore.Snapshot) {
+            let byFingerprint = Dictionary(grouping: records, by: \.fingerprint)
+            keys = snapshot.rows.sorted { ($0.host, $0.port) < ($1.host, $1.port) }.map { row in
+                Key(row: row, record: byFingerprint[row.fingerprint]?.first(where: row.matches))
+            }
+            let verified = Set(keys.compactMap { $0.record?.id })
+            unverified = records.filter { !verified.contains($0.id) }
+            isComplete = snapshot.isComplete && unverified.isEmpty
+        }
+    }
+
+    struct Deletion {
+        private let key: Key
+        private let store: TrustedHostFileStore
+
+        init(_ key: Key, store: TrustedHostFileStore = .production) {
+            self.key = key
+            self.store = store
+        }
+
+        init(_ host: TrustedHostKey, store: TrustedHostFileStore = .production) throws {
+            let matches = store.rows().filter { $0.matches(host) }
+            guard matches.count == 1, let row = matches.first else { throw TrustedHostRow.unavailable }
+            self.init(Key(row: row, record: host), store: store)
+        }
+
+        func message(hideIPInformation: Bool) -> String {
+            let row = key.row
+            let name = hideIPInformation ? "[IP]" : row.host
+            return "\(name):\(row.port) · \(row.algorithm)\n\(row.fingerprint)\n仅移除这条记录，不影响同一主机的其他密钥。"
+        }
+
+        func confirm(in context: ModelContext) throws {
+            if let host = key.record {
+                guard host.modelContext === context, !host.isDeleted, key.row.matches(host) else {
+                    throw TrustedHostRow.unavailable
+                }
+            }
+            try store.remove(key.row)
+            guard let host = key.record else { return }
+            context.delete(host)
+            try context.save()
+        }
+    }
+
     static func upsert(probe: SSHHostKeyProbe, in context: ModelContext) {
         let existing = try? context.fetch(
             FetchDescriptor<TrustedHostKey>()

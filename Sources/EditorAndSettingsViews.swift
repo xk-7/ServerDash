@@ -185,6 +185,48 @@ struct ServerEditorRecordConflictError: LocalizedError {
     }
 }
 
+/// The persistence boundary shared by ordinary saves and validated edits.
+/// Never retire a live reservation until the model commit has succeeded.
+@MainActor
+enum ServerEditorPersistence {
+    /// Neither pressing Save nor testing SSH collects a monitoring sample.
+    /// Keep these editor actions separate from a validated monitor result.
+    static func saveEditor(
+        _ record: ServerRecord, status: ServerVerificationStatus, advanced: SSHAdvancedSettingsDraft,
+        config: @autoclosure () -> ServerConnectionConfig, credentialsChanged: Bool,
+        context: ModelContext, appState: AppState
+    ) throws {
+        record.verificationStatus = status
+        try save(
+            record, advanced: advanced, config: config(), credentialsChanged: credentialsChanged,
+            snapshot: nil, generation: nil, context: context, appState: appState
+        )
+    }
+
+    static func save(
+        _ record: ServerRecord, advanced: SSHAdvancedSettingsDraft,
+        config: @autoclosure () -> ServerConnectionConfig, credentialsChanged: Bool,
+        snapshot: ServerSnapshot?, generation: UInt64?, context: ModelContext, appState: AppState
+    ) throws {
+        try SSHAdvancedSettingsRecord.upsert(serverID: record.id, settings: advanced, in: context)
+        try MachineOrganization.include(names: [record.groupName], tags: record.tags, context: context)
+        try context.save()
+
+        // Existing terminal and file sessions consume this configuration on
+        // their next connection. An SSH-only test supplies no monitor sample.
+        appState.cacheConfig(
+            config(), validating: snapshot.map { $0.capturedAt != .distantPast } == true ? record : nil,
+            credentialsChanged: credentialsChanged
+        )
+        if let snapshot {
+            appState.applyValidatedSnapshot(snapshot, to: record, generation: generation)
+            try? context.save()
+        } else {
+            appState.initializeRuntime(for: record)
+        }
+    }
+}
+
 struct ServerEditorView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.modelContext) private var modelContext
@@ -564,7 +606,7 @@ struct ServerEditorView: View {
                     credentialMutations,
                     coordinationKeys: credentialCoordinationKeys
                 ) {
-                    try commit(snapshot: nil, status: .unverified)
+                    try commit(status: .unverified)
                 }
             } catch {
                 errorMessage = error.localizedDescription
@@ -594,7 +636,7 @@ struct ServerEditorView: View {
                 credentialMutations,
                 coordinationKeys: credentialCoordinationKeys
             ) {
-                try commit(snapshot: nil, status: .unverified)
+                try commit(status: .unverified)
             }
         case .testSSH:
             let testedConfig = draftConfig
@@ -613,7 +655,7 @@ struct ServerEditorView: View {
                     try await SSHConnectionTester.test(testedConfig)
                 }
                 try validateConnectionDependencies(expectedVersion)
-                try commit(snapshot: nil, status: .sshReady)
+                try commit(status: .sshReady)
                 return elapsed
             }
             statusNote = "SSH 测试成功，配置已保存。"
@@ -704,7 +746,7 @@ struct ServerEditorView: View {
         )
     }
 
-    private func commit(snapshot: ServerSnapshot?, status: ServerVerificationStatus) throws {
+    private func commit(status: ServerVerificationStatus) throws {
         try advanced.validate()
         let record: ServerRecord
         if let server {
@@ -737,7 +779,6 @@ struct ServerEditorView: View {
             record.identityID = selectedIdentityID
             record.enableDashboardMonitor = enableDashboardMonitor
             record.defaultSFTPPath = defaultSFTPPath.isEmpty ? "." : defaultSFTPPath
-            record.verificationStatus = status
         } else {
             record = ServerRecord(
                 id: draftID,
@@ -751,7 +792,6 @@ struct ServerEditorView: View {
                 tagsText: tagsText,
                 notes: notes,
                 identityID: selectedIdentityID,
-                verificationStatus: status,
                 enableDashboardMonitor: enableDashboardMonitor,
                 defaultSFTPPath: defaultSFTPPath.isEmpty ? "." : defaultSFTPPath
             )
@@ -759,21 +799,13 @@ struct ServerEditorView: View {
         }
 
         do {
-            try SSHAdvancedSettingsRecord.upsert(serverID: record.id, settings: advanced, in: modelContext)
-            try MachineOrganization.include(names: [record.groupName], tags: record.tags, context: modelContext)
-            try modelContext.save()
+            try ServerEditorPersistence.saveEditor(
+                record, status: status, advanced: advanced, config: draftConfig,
+                credentialsChanged: !credentialMutations.isEmpty,
+                context: modelContext, appState: appState
+            )
             baseline = ServerEditorBaseline(record)
             advancedBaseline = advanced
-            // Update only cached configuration and monitoring membership after
-            // persistence succeeds. Existing terminal/session controllers keep
-            // their current generation and consume this on the next connection.
-            appState.cacheConfig(draftConfig)
-            if let snapshot {
-                appState.applyValidatedSnapshot(snapshot, to: record)
-                try? modelContext.save()
-            } else {
-                appState.initializeRuntime(for: record)
-            }
             if pendingAction == .save {
                 onSave?(record)
                 dismiss()

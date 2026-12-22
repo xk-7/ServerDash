@@ -4,6 +4,8 @@
 
 ServerDash 是一款面向 Linux VPS 的原生 macOS、iPhone 与 iPad 监控、SSH 终端和 SFTP 客户端。应用基于 SwiftUI 构建，最低支持 macOS 14 或 iOS/iPadOS 18，不需要在服务器安装 Agent。
 
+**1.0.10（Build 15）正在开发，尚未发布。** 移动端监控与 Mac 逐台重试结果详见[候选版说明](Docs/RELEASE_NOTES_1.0.10.md)。以下下载均为 1.0.9。
+
 ## 下载 [ServerDash 1.0.9](https://github.com/xk-7/ServerDash/releases/tag/v1.0.9)（Build 14）
 
 **[macOS 通用安装包（DMG）](https://github.com/xk-7/ServerDash/releases/download/v1.0.9/ServerDash-1.0.9-macOS.dmg)** · [SHA-256 校验清单](https://github.com/xk-7/ServerDash/releases/download/v1.0.9/ServerDash-1.0.9-SHA256SUMS.txt) · [离线发布说明](https://github.com/xk-7/ServerDash/releases/download/v1.0.9/ServerDash-1.0.9-Release-Notice.md)
@@ -67,12 +69,15 @@ shasum -a 256 -c --ignore-missing ServerDash-1.0.9-SHA256SUMS.txt
 - 可排序、可隐藏的监控卡片；不可用能力自动隐藏。
 - 三端仪表盘和机器页共用搜索、分组、标签与监控开关筛选，支持名称、分组和添加时间排序。空格分隔的关键词可跨名称、地址、用户名、标签与备注组合匹配；筛选不改变监控范围。Mac 工具栏支持仅重试失败监控（`⌘⇧R`）。
 - Mac 仪表盘的**需要处理**筛选统计当前分组、子组、标签与搜索结果中已启用监控且采集失败或数据过期的 SSH 主机。可单台重试，也可在筛选范围内批量重试。范围重试与两个全局快捷键都跳过忙碌、认证或钥匙串异常和需核对指纹的主机。“刷新全部服务器”（⌘R）会一次性刷新暂停的主机。“仅重试失败的监控”（⇧⌘R）只重试已启用监控且实际采集失败的主机。
+- 1.0.10 候选版可从摘要“查看明细”，逐台核对当时的结果及跳过原因。切换筛选或从详情返回后，可在“更多刷新选项”中重开“上次重试结果”。每个窗口只在内存保留最近提交的一批。再次重试请从当前仪表盘发起。
 - Mac 仪表盘与机器页可用 `⌘F` 聚焦搜索，缩放窗口保留搜索输入与焦点。多选机器后可批量暂停或启用 SSH 自动监控；暂停保留快照、历史和会话，并允许单次手动刷新。
 - 能力探测、SSH 延迟、最后成功时间、数据年龄和过期提示。
 - Mac 中央监控调度器负责每服务器去重、优先级、封顶退避、低电量策略，以及 1–60 秒自动刷新或手动模式。
 - 每服务器独立运行时状态、增量舰队汇总、首次快照等待界面；采集失败后保留最后成功数据。
 - 移动端仪表盘区分在线、需关注、待检测和暂停监控；支持下拉刷新、仅重试异常机器、直接添加机器、网络速率和数据过期提示。iPad 使用自适应多列网格，辅助功能大字号下卡片纵向排列。
-- 移动端由根页面统一管理前台监控，切换功能页面不会停止自动采集；最多并行 3 台，每台去重，完成连接关闭后才释放容量。设置可选手动模式，或每轮完成后 5 / 15 / 30 / 60 秒继续刷新；失败重试间隔最高 5 分钟，手动刷新可跳过等待。
+- 移动端切换功能页面时前台采集继续，最多并行 3 台，每台去重，连接关闭后才释放名额。设置可选手动模式，或每轮完成后 5 / 15 / 30 / 60 秒继续刷新。临时故障的重试间隔最高 5 分钟。
+- 1.0.10 候选版的自动和批量采集（含下拉刷新）遇到首次信任或指纹变化时会静默中止。需要核实指纹、凭据或钥匙串的主机将暂停自动和批量重试。核实后在详情中“刷新这台服务器”，取得有效样本才会解除保护。编辑连接或共享凭据会让相关主机的旧请求和确认提示失效。
+- 移动端开启自动监控时，样本达到 60 秒和三个有效刷新周期中的较大值才会提示过期。回到前台后留出同样长的等待时间，实际失败立即显示。手动模式保留上次成功时间，不随时间新增异常。
 - 移动端编辑器支持暂停单台自动监控；删除机器会取消排队和运行中的监控并清理会话，旧结果不会重新写回。取消主机信任请求会关闭对应提示，不阻塞其他机器。
 
 ### 本地监控历史与 Data Gap
@@ -211,6 +216,8 @@ shasum -a 256 -c --ignore-missing ServerDash-1.0.9-SHA256SUMS.txt
 
 ## 开发与验证状态
 
+**1.0.10（Build 15，未发布）** 为移动监控增加单台恢复流程，Mac 仪表盘可按窗口查看最近一批范围重试的逐台结果。本版不改变存储结构、凭据格式或固定依赖版本。
+
 **1.0.9（Build 14）** 在 Mac 仪表盘增加“需要处理”筛选和范围重试。Mac 终端会先显示本地 Shell 的最后一段输出，再报告退出状态。已停止会话中待发送的输入不会传入新会话。发布脚本在编译前检查两种模拟器目的地，并为 ZIP 中的中文文件名标记 UTF-8 编码。详见 [1.0.9 发布说明](Docs/RELEASE_NOTES_1.0.9.md)。
 
 1.0.8（Build 13）改善了 Mac 小窗口中连接路线、SSH 隧道、批量执行命令和导出 GIF 面板的布局，为终端工作区、外观设置和预览添加了独立的辅助功能标签。制作 DMG 和模拟器 ZIP 时，打包脚本统一设置副本的文件权限。移动端功能和 Mac 版 RDP 依赖与 1.0.7 相同。详见 [1.0.8 发布说明](Docs/RELEASE_NOTES_1.0.8.md)。
@@ -221,7 +228,7 @@ shasum -a 256 -c --ignore-missing ServerDash-1.0.9-SHA256SUMS.txt
 
 1.0.5（Build 10）完善了 macOS 原生紧凑布局、稳定分组／标签筛选、SFTP 选择与滚动保留、编辑器搜索／撤销和本地 Shell 校验。批量启动查询、分批历史维护及浏览／搜索／高亮缓存减少重复计算，保留监控频率与连接生命周期。Swift 5.9、完整严格并发检查、SwiftData V5 和移动端功能保持不变；RDP 仍为开发中。详见 [1.0.5 发布通知](Docs/RELEASE_NOTES_1.0.5.md)、[分项性能结果](Docs/MAC_PERFORMANCE_QA.md)和[macOS 工作台验收记录](Docs/WORKBENCH_UI_QA.md)。
 
-通用 `ServerDashMobile` Target 已通过 iPhone 与 iPad Simulator 构建。移动端专项套件现有 65 项测试，其中 41 项为三端共用的会话迁移测试，覆盖格式映射、畸形输入处理、重复识别、跳过原因、ZIP 路径穿越与符号链接防护、敏感信息排除、Keychain 授权、取消与事务回滚；其余用例覆盖连接协议、本地 Citadel 密码/密钥/PTY 集成、可操作的认证错误映射、主机信任及取消、监控并发与退避、后台恢复和删除清理、跨字段筛选、状态汇总、卡片截图、平台能力门控和凭据脱敏。Vendored NIOSSH 另有两项畸形 ECDSA 签名安全回归测试。实体设备 SSH/SFTP 与辅助功能检查尚未执行，详见[移动端实机检查清单](Docs/MOBILE_DEVICE_TEST_CHECKLIST.md)。
+`ServerDashMobile` 测试覆盖共享会话迁移及终端行为、Citadel 连接、主机信任、前台监控、编辑与自适应布局。1.0.9 基线含 106 项移动测试。独立的 357 项 NIOSSH 测试已包含两项畸形 ECDSA 签名回归。实体设备 SSH/SFTP 和 VoiceOver 检查仍需单独执行，详见[移动端实机检查清单](Docs/MOBILE_DEVICE_TEST_CHECKLIST.md)。
 
 已有 macOS S11 专业 SSH 路线与隧道保持可用，并继续使用系统 OpenSSH。生产多跳、认证代理、Remote Forward、硬件密钥和长时间稳定性仍需隔离环境或实机验证。
 
@@ -305,13 +312,13 @@ DMG 脚本默认要求工作区干净、用于 Apple 构建且包含本地已知
 `SERVERDASH_RELEASE_USE_SHARED_RDP_CACHE=1`。分离 HEAD、Windows 分支和旧式
 工作区的低频覆盖项可通过 `./Scripts/dev-doctor.sh --help` 查看。
 
-构建正式 GitHub Release 的 macOS、iPhone Simulator、iPad Simulator 产物，并验证无签名 iOS Device Release 编译：
+按上述发布检查构建 macOS、iPhone Simulator、iPad Simulator 候选测试包，并验证无签名 iOS Device Release 编译。此命令不会对外发布。
 
 ```bash
-./Scripts/build-release-artifacts.sh 1.0.9
+./Scripts/build-release-artifacts.sh 1.0.10
 ```
 
-构建需要兼容 iOS 运行时上的 **iPhone 17 Pro** 和 **iPad Air 11-inch (M3)** 模拟器。脚本按 UDID 选择两种可用目的地，缺少任意一种时会停止。产物和 SHA-256 校验文件输出到 `dist/v1.0.9/`。详见[模拟器安装说明](Docs/SIMULATOR_INSTALL.md)和 [1.0.9 发布说明](Docs/RELEASE_NOTES_1.0.9.md)。
+构建需要兼容 iOS 运行时上的 **iPhone 17 Pro** 和 **iPad Air 11-inch (M3)** 模拟器。脚本按 UDID 选择两种可用目的地，缺少任意一种时会停止。默认版本为 1.0.10，产物和 SHA-256 校验文件输出到 `dist/v1.0.10/`。详见[模拟器安装说明](Docs/SIMULATOR_INSTALL.md)和[候选版说明](Docs/RELEASE_NOTES_1.0.10.md)。
 
 ## 项目结构
 

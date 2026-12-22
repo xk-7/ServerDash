@@ -15,10 +15,13 @@ struct DashboardOverviewView: View {
     @Query(sort: \MachineTagRecord.name) private var tags: [MachineTagRecord]
     @State private var projectionCache = MachineBrowserProjectionCache()
     @State private var historyTarget: DashboardHistoryTarget?
+    @State private var showingRetryDetails = false
+    @State private var retryDestination: DashboardRetryDestination?
     @FocusState private var searchFocused: Bool
 
     let servers: [ServerRecord]
     @Binding var scrollAnchor: UUID?
+    @Binding var retries: DashboardRetryState
     let onSelect: (ServerRecord) -> Void
     let onOpenTerminal: (ServerRecord) -> Void
     let onCheckCredentials: (ServerRecord) -> Void
@@ -61,14 +64,14 @@ struct DashboardOverviewView: View {
             DashboardLiveResults(
                 clock: appState.attentionClock,
                 scope: result.scope
-            ) { selection, monitoring, retries in
+            ) { selection, monitoring in
                 page(
                     metrics: metrics,
                     catalog: catalog,
                     hasFilters: result.projection.query.hasFilters || monitoring.wrappedValue != ServerMonitorFilter.all.rawValue,
+                    scope: result.scope,
                     selection: selection,
-                    monitoring: monitoring,
-                    retries: retries
+                    monitoring: monitoring
                 )
             }
             .onAppear { reconcileStoredFilters(with: catalog) }
@@ -84,18 +87,47 @@ struct DashboardOverviewView: View {
             MonitoringHistoryView(serverID: target.id, serverName: target.name, runtime: target.runtime)
                 .environmentObject(appState)
         }
+        .sheet(isPresented: $showingRetryDetails, onDismiss: followRetryDestination) {
+            DashboardRetryDetails(retries: $retries, servers: servers) { destination in
+                retryDestination = destination
+                showingRetryDetails = false
+            }
+        }
         .focusedSceneValue(\.browserSearchActions, servers.isEmpty ? nil : BrowserSearchActions {
             searchFocused = true
         })
+    }
+
+    // Dismiss before opening an editor or history sheet. Check again here:
+    // this window's batch or the target may have changed during dismissal.
+    private func followRetryDestination() {
+        guard let destination = retryDestination else { return }
+        retryDestination = nil
+        guard let record = retries.latest, record.id == destination.batchID,
+              let server = servers.first(where: { !$0.isDeleted && $0.id == destination.serverID }),
+              let generation = appState.confirmedMonitoringGeneration(for: server),
+              let presentation = destination.resolve(
+                in: record, server: server, generation: generation,
+                hideIPInformation: PrivacySettings.hideIPInformation
+              ) else { return }
+        switch destination.action {
+        case .detail: onSelect(server)
+        case .history:
+            historyTarget = DashboardHistoryTarget(
+                id: server.id, name: presentation.name, runtime: appState.runtime(for: server)
+            )
+        case .credentials: onCheckCredentials(server)
+        case .trustedHosts: onReviewTrustedHosts(server)
+        }
     }
 
     private func page(
         metrics: MacWorkspaceMetrics,
         catalog: DashboardFilterCatalog,
         hasFilters: Bool,
+        scope: DashboardAttentionScope,
         selection: DashboardAttentionSelection,
-        monitoring: Binding<String>,
-        retries: Binding<DashboardRetryState>
+        monitoring: Binding<String>
     ) -> some View {
         let visibleServers = selection.indices.map { servers[$0] }
         let clock = appState.attentionClock
@@ -108,6 +140,7 @@ struct DashboardOverviewView: View {
                 ) { EmptyView() }
 
                 if servers.isEmpty {
+                    retrySummary
                     ContentUnavailableView {
                         Label("连接你的第一台服务器", systemImage: "server.rack")
                     } description: {
@@ -140,20 +173,7 @@ struct DashboardOverviewView: View {
                         compact: metrics.isNarrow, focus: $searchFocused
                     )
 
-                    if let summary = retries.wrappedValue.summary {
-                        HStack {
-                            Text("上次批量重试 · 成功 \(summary.succeeded) 台 · 未成功 \(summary.unsuccessful) 台 · 跳过 \(summary.skipped) 台")
-                                .accessibilityIdentifier("dashboard.attention.result")
-                            Spacer(minLength: AppleDesign.Spacing.xs)
-                            Button("关闭重试摘要", systemImage: "xmark") {
-                                retries.wrappedValue.dismissSummary()
-                            }
-                            .buttonStyle(.borderless)
-                            .labelStyle(.iconOnly)
-                        }
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    }
+                    retrySummary
 
                     HStack {
                         Text("服务器概览")
@@ -191,8 +211,9 @@ struct DashboardOverviewView: View {
                                 onSelect: { onSelect(server) },
                                 onOpenTerminal: { onOpenTerminal(server) },
                                 onRetry: {
+                                    guard let generation = appState.monitoringGeneration(for: server) else { return }
                                     let id = server.id
-                                    Task { await appState.retryMonitoring(serverIDs: [id]) }
+                                    Task { await appState.retryMonitoring(serverIDs: [id], generations: [id: generation]) }
                                 },
                                 onCheckCredentials: { onCheckCredentials(server) },
                                 onReviewTrustedHosts: { onReviewTrustedHosts(server) },
@@ -259,25 +280,51 @@ struct DashboardOverviewView: View {
         }
         .scrollPosition(id: $scrollAnchor, anchor: .center)
         .toolbar {
-            dashboardToolbar(compact: metrics.isCompact, selection: selection, monitoring: monitoring, retries: retries)
+            dashboardToolbar(compact: metrics.isCompact, scope: scope, selection: selection, monitoring: monitoring)
         }
         .onChange(of: selection.visibleIDs) { _, ids in
             if let scrollAnchor, !ids.contains(scrollAnchor) { self.scrollAnchor = ids.first }
         }
     }
 
+    @ViewBuilder private var retrySummary: some View {
+        if let record = retries.latest, record.isRunning || retries.summary != nil {
+            HStack(spacing: AppleDesign.Spacing.sm) {
+                Text(verbatim: "上次批量重试 · \(record.resultText)")
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .accessibilityIdentifier("dashboard.attention.result")
+                Spacer(minLength: AppleDesign.Spacing.xs)
+                Button("查看明细") { showingRetryDetails = true }
+                    .fixedSize()
+                    .accessibilityIdentifier("dashboard.retry.details.open")
+                if !record.isRunning {
+                    Button("关闭重试摘要", systemImage: "xmark") { retries.dismissSummary() }
+                        .labelStyle(.iconOnly)
+                        .help("关闭摘要，可在更多刷新选项中重看结果")
+                        .accessibilityIdentifier("dashboard.retry.details.dismissSummary")
+                }
+            }
+            .buttonStyle(.borderless)
+            .font(.callout)
+        }
+    }
+
     @ToolbarContentBuilder
     private func dashboardToolbar(
         compact: Bool,
+        scope: DashboardAttentionScope,
         selection: DashboardAttentionSelection,
-        monitoring: Binding<String>,
-        retries: Binding<DashboardRetryState>
+        monitoring: Binding<String>
     ) -> some ToolbarContent {
         ToolbarItemGroup(placement: .primaryAction) {
             if !servers.isEmpty {
                 DashboardAttentionButton(count: selection.attentionIDs.count, compact: compact, monitoring: monitoring)
                 DashboardRetryButton(
-                    retries: retries,
+                    retries: $retries,
+                    servers: servers,
+                    scope: scope,
+                    monitoring: monitoring.wrappedValue,
                     selection: selection,
                     compact: compact,
                     isSuspended: appState.attentionClock.isSuspended
@@ -300,6 +347,9 @@ struct DashboardOverviewView: View {
                     Task { await appState.refreshAll(servers, failedOnly: true) }
                 }
                 .disabled(servers.isEmpty || appState.attentionClock.isSuspended)
+                Button("上次重试结果", systemImage: "list.bullet.rectangle") { showingRetryDetails = true }
+                    .disabled(retries.latest == nil)
+                    .accessibilityIdentifier("dashboard.retry.details.reopen")
                 if compact {
                     Divider()
                     Button("添加服务器", systemImage: "plus", action: onAdd)
@@ -307,7 +357,7 @@ struct DashboardOverviewView: View {
             } label: {
                 Label("更多刷新选项", systemImage: "ellipsis.circle")
             }
-            .disabled(servers.isEmpty && !compact)
+            .disabled(servers.isEmpty && !compact && retries.latest == nil)
             .labelStyle(.iconOnly)
             .help("更多刷新选项")
             .accessibilityLabel("更多刷新选项")
@@ -346,14 +396,13 @@ private final class DashboardGridUpdates: ObservableObject {
 private struct DashboardLiveResults<Content: View>: View {
     @StateObject private var updates: DashboardGridUpdates
     @SceneStorage("dashboard.filter.monitoring") private var monitoring = ServerMonitorFilter.all.rawValue
-    @State private var retries = DashboardRetryState()
     let scope: DashboardAttentionScope
-    let content: @MainActor (DashboardAttentionSelection, Binding<String>, Binding<DashboardRetryState>) -> Content
+    let content: @MainActor (DashboardAttentionSelection, Binding<String>) -> Content
 
     init(
         clock: MonitoringAttentionClock,
         scope: DashboardAttentionScope,
-        content: @escaping @MainActor (DashboardAttentionSelection, Binding<String>, Binding<DashboardRetryState>) -> Content
+        content: @escaping @MainActor (DashboardAttentionSelection, Binding<String>) -> Content
     ) {
         _updates = StateObject(wrappedValue: DashboardGridUpdates(clock: clock))
         self.scope = scope
@@ -361,14 +410,7 @@ private struct DashboardLiveResults<Content: View>: View {
     }
 
     var body: some View {
-        let clock = updates.clock
-        let selection = scope.resolve(
-            monitoring: monitoring,
-            attentionIDs: clock.attentionIDs,
-            retryableIDs: clock.retryableIDs,
-            busyIDs: clock.busyAttentionIDs
-        )
-        content(selection, $monitoring, $retries)
+        content(scope.selection(monitoring: monitoring, clock: updates.clock), $monitoring)
     }
 }
 
@@ -409,6 +451,9 @@ private struct DashboardAttentionButton: View {
 private struct DashboardRetryButton: View {
     @EnvironmentObject private var appState: AppState
     @Binding var retries: DashboardRetryState
+    let servers: [ServerRecord]
+    let scope: DashboardAttentionScope
+    let monitoring: String
     let selection: DashboardAttentionSelection
     let compact: Bool
     let isSuspended: Bool
@@ -417,13 +462,7 @@ private struct DashboardRetryButton: View {
         let targets = isSuspended ? [] : retries.availableIDs(in: selection)
         let busy = !isSuspended && (selection.busyRetryCount > 0 || targets.count < selection.retryIDs.count)
         let title = compact ? "范围重试" : "重试当前范围"
-        Button {
-            guard let batch = retries.begin(selection, suspended: appState.attentionClock.isSuspended) else { return }
-            Task {
-                let results = await appState.retryMonitoring(serverIDs: batch.serverIDs)
-                retries.finish(batch, results: results)
-            }
-        } label: {
+        Button(action: submit) {
             Text(verbatim: busy && targets.isEmpty ? "重试中" : "\(title)（\(targets.count)）")
                 .monospacedDigit()
                 .fixedSize()
@@ -433,6 +472,20 @@ private struct DashboardRetryButton: View {
         .accessibilityLabel(Text(verbatim: "重试当前范围（\(targets.count)）"))
         .accessibilityValue(Text(verbatim: String(targets.count)))
         .accessibilityIdentifier("dashboard.attention.retry")
+    }
+
+    private func submit() {
+        let inspection = MonitoringRetryInspection()
+        guard let batch = retries.prepare(
+            scope: scope, monitoring: monitoring, servers: servers, clock: appState.attentionClock,
+            generation: { appState.monitoringGeneration(for: $0, inspecting: inspection) }
+        ) else { return }
+        Task { [appState, state = $retries] in
+            let outcomes = await appState.retryMonitoring(batch: batch) {
+                state.wrappedValue.accept(batch)
+            }
+            state.wrappedValue.finish(batch, outcomes: outcomes)
+        }
     }
 }
 

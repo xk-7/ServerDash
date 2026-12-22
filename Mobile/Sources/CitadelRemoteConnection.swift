@@ -1,4 +1,4 @@
-@preconcurrency import Citadel
+@_spi(ServerDash) @preconcurrency import Citadel
 import Crypto
 import Foundation
 import NIOCore
@@ -19,44 +19,57 @@ struct CitadelRemoteConnectionEngine: RemoteConnectionEngine {
         }
         let host = config.host.trimmingCharacters(in: .whitespacesAndNewlines)
         let username = config.username.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !config.identityReferenceMissing, !host.isEmpty, !username.isEmpty else {
+        guard !config.identityReferenceMissing else {
             throw RemoteConnectionFailure.missingCredential
         }
+        guard !host.isEmpty, !username.isEmpty, (1...65535).contains(config.port) else {
+            throw ConnectionRouteError.invalidEndpoint("服务器")
+        }
 
+        try Task.checkCancellation()
         let authentication = try MobileSSHKeyCodec.authenticationFactory(
             for: config,
             username: username
         )
-        let validator = SSHHostKeyValidator.custom(
-            CitadelHostKeyValidator(
-                host: host,
-                port: config.port,
-                trustHandler: trustHandler
-            )
-        )
+        let validator = CitadelHostKeyValidator(host: host, port: config.port, trustHandler: trustHandler)
         var settings = SSHClientSettings(
             host: host,
             port: config.port,
             authenticationMethod: authentication.make,
-            hostKeyValidator: validator
+            hostKeyValidator: .custom(validator)
         )
         settings.connectTimeout = .seconds(Int64(max(5, config.connectTimeout.rounded(.up))))
         settings.authenticationTimeout = .seconds(
             Int64(max(60, config.connectTimeout.rounded(.up) + 30))
         )
         settings.algorithms = authentication.algorithms
+        settings.onAuthenticationFailure = { validator.cancel() }
 
         do {
-            let client = try await SSHClient.connect(to: settings)
+            let client = try await withTaskCancellationHandler {
+                try Task.checkCancellation()
+                return try await SSHClient.connect(to: settings)
+            } onCancel: {
+                validator.cancel()
+            }
+            guard !Task.isCancelled else {
+                try? await client.close()
+                throw CancellationError()
+            }
             EventLogStore.append(
                 serverID: config.id,
                 module: .ssh,
                 message: "移动端原生 SSH 连接成功"
             )
             return CitadelRemoteSession(client: client)
-        } catch let error as RemoteConnectionFailure {
-            throw error
         } catch {
+            // A handshake timeout can end connect() while a trust prompt is
+            // still waiting. Retire the independent validation task as well.
+            validator.cancel()
+            try Task.checkCancellation()
+            if error is RemoteConnectionFailure || error is MobileMonitoringFailure || error is CancellationError {
+                throw error
+            }
             EventLogStore.append(
                 serverID: config.id,
                 module: .ssh,
@@ -68,6 +81,7 @@ struct CitadelRemoteConnectionEngine: RemoteConnectionEngine {
     }
 
     static func map(_ error: Error) -> RemoteConnectionFailure {
+        if let failure = error as? RemoteConnectionFailure { return failure }
         if error is AuthenticationTimeout {
             return .authenticationTimedOut
         }
@@ -86,15 +100,13 @@ struct CitadelRemoteConnectionEngine: RemoteConnectionEngine {
                 return .transport("无法建立 SSH 通道。")
             }
         }
-        let message = error.localizedDescription
-        let lowered = message.lowercased()
-        if lowered.contains("timed out") || lowered.contains("timeout") {
+        if let channelError = error as? ChannelError, case .connectTimeout = channelError {
             return .timedOut
         }
-        if error is InvalidHostKey || lowered.contains("host key") {
+        if error is InvalidHostKey {
             return .hostKeyRejected
         }
-        return .transport(message)
+        return .transport(error.localizedDescription)
     }
 }
 
@@ -120,8 +132,9 @@ enum MobileSSHKeyCodec {
         username: String? = nil
     ) throws -> MobileAuthenticationFactory {
         let username = username ?? config.username.trimmingCharacters(in: .whitespacesAndNewlines)
-        let password = try KeychainService.password(for: config.credentialID)
-        let key: ParsedPrivateKey? = try loadPrivateKey(for: config)
+        // Check for an unfinished password edit before even loading a fallback key.
+        let password = try MobilePasswordCredential.read(for: config)
+        let key = config.authentication.usesPrivateKey ? try loadPrivateKey(for: config) : nil
         let algorithms = key?.requiresRSARegistration == true ? rsaAlgorithms() : SSHAlgorithms()
 
         switch config.authentication {
@@ -293,15 +306,19 @@ private final class MobileAuthenticationDelegate: NIOSSHClientUserAuthentication
     }
 }
 
-private final class CitadelHostKeyValidator: NIOSSHClientServerAuthenticationDelegate, @unchecked Sendable {
+private final class CitadelHostKeyValidator: NIOSSHClientServerAuthenticationDelegate, Sendable {
     let host: String
     let port: Int
-    let trustHandler: RemoteHostTrustHandler
+    private let validation: MobileHostKeyValidation
 
     init(host: String, port: Int, trustHandler: @escaping RemoteHostTrustHandler) {
         self.host = host
         self.port = port
-        self.trustHandler = trustHandler
+        self.validation = MobileHostKeyValidation(trustHandler: trustHandler)
+    }
+
+    func cancel() {
+        validation.cancel()
     }
 
     func validateHostKey(
@@ -321,16 +338,10 @@ private final class CitadelHostKeyValidator: NIOSSHClientServerAuthenticationDel
             algorithm: algorithm,
             keyBlob: blob
         )
-        Task {
-            do {
-                switch try await trustHandler(presentation) {
-                case .trustOnce, .trustAndStore:
-                    validationCompletePromise.succeed(())
-                case .reject:
-                    validationCompletePromise.fail(RemoteConnectionFailure.hostKeyRejected)
-                }
-            } catch {
-                validationCompletePromise.fail(error)
+        validation.validate(presentation) { result in
+            switch result {
+            case .success: validationCompletePromise.succeed(())
+            case .failure(let error): validationCompletePromise.fail(error)
             }
         }
     }
